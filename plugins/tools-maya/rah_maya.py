@@ -197,23 +197,33 @@ def validate_arguments(name, args, tools):
             or not set(spec["input_schema"]["required"]) <= args.keys()):
         raise InvalidInput("Expected exactly these fields: " + ", ".join(fields))
     for key, value in args.items():
-        schema = fields[key]
-        if schema["type"] == "integer":
-            if type(value) is not int:
-                raise InvalidInput(key + " must be an integer")
-        elif schema["type"] == "number":
-            if type(value) not in (float, int) or abs(value) > sys.float_info.max or not math.isfinite(value):
-                raise InvalidInput(key + " must be a finite number")
-        elif not isinstance(value, str) or not value.strip() or len(value) > schema.get("maxLength", 1024):
-            raise InvalidInput(key + " must be a nonempty string within the length limit")
-        if "pattern" in schema and not re.fullmatch(schema["pattern"], value):
-            raise InvalidInput(key + " has an invalid name or path")
-        if "enum" in schema and value not in schema["enum"]:
-            raise InvalidInput(key + " must be one of: " + ", ".join(schema["enum"]))
-        if "minimum" in schema and value < schema["minimum"]:
-            raise InvalidInput(f'{key} must be at least {schema["minimum"]}')
-        if "maximum" in schema and value > schema["maximum"]:
-            raise InvalidInput(f'{key} must be at most {schema["maximum"]}')
+        validate_field(key, value, fields[key])
+
+
+def validate_field(key, value, schema):
+    kind = schema["type"]
+    if kind == "array":
+        if not isinstance(value, list) or not schema["minItems"] <= len(value) <= schema["maxItems"]:
+            raise InvalidInput(f'{key} must contain {schema["minItems"]} to {schema["maxItems"]} items')
+        for item in value:
+            validate_field(key, item, schema["items"])
+        return
+    if kind == "integer":
+        if type(value) is not int:
+            raise InvalidInput(key + " must be an integer")
+    elif kind == "number":
+        if type(value) not in (float, int) or abs(value) > sys.float_info.max or not math.isfinite(value):
+            raise InvalidInput(key + " must be a finite number")
+    elif not isinstance(value, str) or not value.strip() or len(value) > schema.get("maxLength", 1024):
+        raise InvalidInput(key + " must be a nonempty string within the length limit")
+    if "pattern" in schema and not re.fullmatch(schema["pattern"], value):
+        raise InvalidInput(key + " has an invalid name or path")
+    if "enum" in schema and value not in schema["enum"]:
+        raise InvalidInput(key + " must be one of: " + ", ".join(schema["enum"]))
+    if "minimum" in schema and value < schema["minimum"]:
+        raise InvalidInput(f'{key} must be at least {schema["minimum"]}')
+    if "maximum" in schema and value > schema["maximum"]:
+        raise InvalidInput(f'{key} must be at most {schema["maximum"]}')
 
 
 def compile_mel(name, args):
@@ -533,6 +543,8 @@ def call_maya(name, args, port, scene=None):
         encoded = base64.b64encode(zlib.compress(expr.encode("ascii"))).decode("ascii")
         expr = "eval(__import__('zlib').decompress(__import__('base64').b64decode('" + encoded + "')))"
         request = "python(" + json.dumps(expr) + ");\n"
+    if handler is not None and len(request) > 4095:
+        raise InvalidInput("Maya request is too large; use fewer paths or shorter unambiguous names")
     if port is None:
         port = desktop_port()
     try:

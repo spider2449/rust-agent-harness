@@ -108,6 +108,11 @@ pub const FEATURES: [Feature; 15] = [
             ("maya.scene_info", "read"),
             ("maya.scene_nodes", "read"),
             ("maya.mesh_info", "read"),
+            ("maya.get_attribute", "read"),
+            ("maya.group_nodes", "write"),
+            ("maya.reparent_node", "write"),
+            ("maya.extrude_faces", "write"),
+            ("maya.bevel_edges", "write"),
             ("maya.materials", "read"),
             ("maya.create_material", "write"),
             ("maya.assign_material", "write"),
@@ -657,12 +662,17 @@ mod tests {
             "scene_info",
             "scene_nodes",
             "mesh_info",
+            "get_attribute",
             "materials",
             "keyframes",
         ] {
             assert_eq!(tools[&format!("maya.{name}")], "read");
         }
         for name in [
+            "group_nodes",
+            "reparent_node",
+            "extrude_faces",
+            "bevel_edges",
             "create_material",
             "assign_material",
             "set_playback_range",

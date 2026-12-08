@@ -61,6 +61,18 @@ $env:RAH_MAYA_PORT_NAME = 'rahMaya2023'
 
 例如要做彈跳動畫，建立球體後在第 1、12、24 幀把 `translateY` 分別設為 0、5、0。用 `maya.keyframes` 核對三個鍵，再設定播放範圍。場景與節點查詢、材質和關鍵影格工具參考了 [dcc-mcp-maya 工具指南](https://github.com/dcc-mcp/dcc-mcp-maya/blob/main/docs/guide/mcp-tools.md)。
 
+## 屬性、階層與網格編輯
+
+| 工具 | 輸入範例 | 用途 |
+| --- | --- | --- |
+| `maya.get_attribute` | `{"node":"box","attribute":"translateY"}` | 讀取單一屬性的值、類型與鎖定狀態。查詢 shape 屬性時傳入 shape 路徑。 |
+| `maya.group_nodes` | `{"name":"assembly","nodes":["\|box","\|ball"]}` | 將最多 16 個 transform 放進場景根層的新群組，保留當下的世界變換。回傳群組及直接子節點的實際路徑。 |
+| `maya.reparent_node` | `{"node":"\|box","parent":"\|assembly"}` | 重設非 instance transform 的父節點，保留當下的世界變換。省略 `parent` 即移到場景根層。用回傳的路徑繼續操作。 |
+| `maya.extrude_faces` | `{"node":"box","faces":[0,1],"distance":0.5,"divisions":2}` | 沿面的局部 Z 軸擠出，距離使用場景單位，預設一段。 |
+| `maya.bevel_edges` | `{"node":"box","edges":[0,1],"fraction":0.2,"segments":2}` | 對指定邊倒角，寬度採 Maya 的比例模式，預設一段。 |
+
+面與邊的索引從 0 開始，每次最多 64 個。擠出與倒角保留目前的選取，並回傳網格路徑與 Maya 建立的 construction history。共用該 mesh shape 的 instances 會一併更新。這些操作參考 [PatrickPalmer/MayaMCP](https://github.com/PatrickPalmer/MayaMCP)。
+
 ## 開發與測試自己的 Maya 外掛
 
 1. 呼叫 `maya.plugin_guide {}` 取得 Python API 2.0 指令外掛範本，將 `python_source` 存成該工具回傳的檔名。已有外掛時，直接使用你要驗證的檔案。

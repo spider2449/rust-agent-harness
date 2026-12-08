@@ -306,11 +306,111 @@ class MayaIntegration(unittest.TestCase):
                 ("scene_nodes", {"limit": True}),
                 ("materials", {"offset": -1}),
                 ("mesh_info", {"node": "*"}),
+                ("get_attribute", {"node": "box", "attribute": "colors[*]"}),
+                ("group_nodes", {"name": "group", "nodes": []}),
+                ("group_nodes", {"name": "group", "nodes": ["*"]}),
+                ("extrude_faces", {"node": "box", "faces": [True], "distance": 1}),
+                ("bevel_edges", {"node": "box", "edges": [-1], "fraction": 0.2}),
                 ("create_material", {"name": "red", "r": 2, "g": 0, "b": 0}),
                 ("keyframes", {"node": "|box", "channel": "script"}),
             ]:
                 with self.subTest(name=name), self.assertRaises(rah_maya.InvalidInput):
                     rah_maya.call_maya("maya." + name, args, None, SCENE_TOOLS)
+
+    def test_hierarchy_and_attribute_workflow(self):
+        cmds.file(new=True, force=True)
+        self.addCleanup(cmds.file, new=True, force=True)
+        cube = cmds.polyCube(name="part")[0]
+        cmds.move(3, 2, 1, cube)
+        cmds.setAttr(cube + ".visibility", lock=True)
+        cmds.createNode("transform", name="holder")
+        cmds.createNode("transform", name="part", parent="holder")
+        shared = cmds.createNode("transform", name="shared", parent="holder")
+        cmds.createNode("transform", name="otherHolder")
+        instanced = cmds.parent(shared, "|otherHolder", addObject=True)[0].rpartition("|")[2]
+        original_instance = "|holder|" + instanced
+        added_instance = "|otherHolder|" + instanced
+
+        def call(tool_name, **args):
+            return ("tools/call", {"name": "maya." + tool_name, "arguments": args})
+
+        replies = self.rpc([
+            ("initialize", {"config": {"port": self.port}}),
+            call("get_attribute", node="|part", attribute="visibility"),
+            call("get_attribute", node="|part|partShape", attribute="intermediateObject"),
+            call("get_attribute", node="time1", attribute="outTime"),
+            call("group_nodes", name="assembly", nodes=["|part"]),
+            call("group_nodes", name="badGroup", nodes=["|assembly", "|assembly|part"]),
+            call("reparent_node", node="|assembly", parent="|assembly|part"),
+            call("reparent_node", node="|assembly|part", parent="|holder"),
+            call("reparent_node", node=original_instance),
+        ])
+
+        def result(i):
+            self.assertNotIn("error", replies[i])
+            return replies[i]["result"]["content"][0]["json"]["result"]
+
+        self.assertEqual(result(1), dict(plug="|part.visibility", type="bool", value=True, locked=True))
+        self.assertFalse(result(2)["value"])
+        self.assertEqual(result(3)["plug"], "time1.outTime")
+        self.assertEqual(result(4), dict(path="|assembly", children=["|assembly|part"]))
+        self.assertIn("without their descendants", replies[5]["error"]["message"])
+        self.assertFalse(cmds.objExists("badGroup"))
+        self.assertIn("descendants", replies[6]["error"]["message"])
+        moved = result(7)
+        self.assertEqual(moved["parent"], "|holder")
+        self.assertNotEqual(moved["path"], "|holder|part")
+        self.assertEqual(cmds.xform(moved["path"], query=True, worldSpace=True, translation=True), [3, 2, 1])
+        self.assertIn("non-instanced transform", replies[8]["error"]["message"])
+        self.assertTrue(cmds.objExists(original_instance))
+        self.assertTrue(cmds.objExists(added_instance))
+
+        _, root, _ = self.rpc([
+            ("initialize", {"config": {"port": self.port}}),
+            call("reparent_node", node=moved["path"]),
+        ])
+        self.assertNotIn("error", root)
+        now = root["result"]["content"][0]["json"]["result"]
+        self.assertIsNone(now["parent"])
+        self.assertEqual(cmds.xform(now["path"], query=True, worldSpace=True, translation=True), [3, 2, 1])
+
+    def test_mesh_edit_workflow_targets_explicit_components(self):
+        cmds.file(new=True, force=True)
+        self.addCleanup(cmds.file, new=True, force=True)
+        undo_enabled = cmds.undoInfo(query=True, state=True)
+        self.addCleanup(cmds.undoInfo, state=undo_enabled)
+        cmds.undoInfo(state=True)
+        cmds.polyCube(name="extruded")
+        cmds.polyCube(name="beveled")
+        cmds.select("|beveled")
+
+        def call(tool_name, **args):
+            return ("tools/call", {"name": "maya." + tool_name, "arguments": args})
+
+        _, invalid, extrude, bevel, _ = self.rpc([
+            ("initialize", {"config": {"port": self.port}}),
+            call("extrude_faces", node="extruded", faces=[999], distance=1),
+            call("extrude_faces", node="extruded", faces=[0, 0], distance=1, divisions=2),
+            call("bevel_edges", node="beveled", edges=[0], fraction=0.2, segments=2),
+        ])
+        self.assertIn("Face index out of range", invalid["error"]["message"])
+        for response, shape, history_type in [
+            (extrude, "|extruded|extrudedShape", "polyExtrudeFace"),
+            (bevel, "|beveled|beveledShape", "polyBevel3"),
+        ]:
+            self.assertNotIn("error", response)
+            result = response["result"]["content"][0]["json"]["result"]
+            self.assertEqual(result["path"], shape)
+            history = cmds.listHistory(shape) or []
+            self.assertEqual(sum(cmds.nodeType(node) == history_type for node in history), 1)
+            self.assertGreater(cmds.polyEvaluate(shape, face=True), 6)
+        self.assertEqual(cmds.ls(selection=True, long=True), ["|beveled"])
+        beveled_faces = cmds.polyEvaluate("|beveled|beveledShape", face=True)
+        cmds.undo()
+        self.assertEqual(cmds.polyEvaluate("|beveled|beveledShape", face=True), 6)
+        self.assertGreater(cmds.polyEvaluate("|extruded|extrudedShape", face=True), 6)
+        cmds.redo()
+        self.assertEqual(cmds.polyEvaluate("|beveled|beveledShape", face=True), beveled_faces)
 
     def test_typed_scene_handles_namespaces_instances_and_ambiguous_names(self):
         cmds.file(new=True, force=True)

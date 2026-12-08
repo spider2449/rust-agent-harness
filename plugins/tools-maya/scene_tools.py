@@ -11,6 +11,11 @@ def describe(tool, ident, node):
     ]}
     page = {"offset": {"type": "integer", "minimum": 0},
             "limit": {"type": "integer", "minimum": 1, "maximum": 100}}
+    attribute_part = rf"{ident}(?:\[[0-9]{{1,10}}\])?"
+    attribute = {"type": "string", "pattern": rf"^{attribute_part}(?:\.{attribute_part})*$"}
+    indices = {"type": "array", "minItems": 1, "maxItems": 64,
+               "items": {"type": "integer", "minimum": 0, "maximum": 2147483647}}
+    steps = {"type": "integer", "minimum": 1, "maximum": 32}
     return [
         tool("scene_info", "Read the scene file, modified state, units, up axis, current frame and playback range.",
              "read"),
@@ -19,6 +24,23 @@ def describe(tool, ident, node):
              node_type={"type": "string", "enum": ["transform", "joint", "mesh", "camera"]}, **page),
         tool("mesh_info", "Read polygon counts for one mesh shape or a transform with one non-intermediate mesh shape. "
              "Use the full shape path if several shapes share a transform.", "read", node=node_field),
+        tool("get_attribute", "Read a single Maya node attribute's value, type and lock state. Pass the exact "
+             "transform, shape or dependency node that owns the attribute.", "read",
+             node=node_field, attribute=attribute),
+        tool("group_nodes", "Group transforms at the scene root, preserving their current world transforms. "
+             "Returns the group's path and its direct children's paths.", "write", name=name_field,
+             nodes={"type": "array", "minItems": 1, "maxItems": 16, "items": node_field}),
+        tool("reparent_node", "Move a non-instanced transform under a new parent, preserving its current world transform. "
+             "Omit parent to move to the scene root. Returns the actual new path.", "write", required=["node"],
+             node=node_field, parent=node_field),
+        tool("extrude_faces", "Extrude mesh faces by zero-based indices along their local Z. "
+             "Positive or negative distance is in scene units. Defaults to one division.", "write",
+             required=["node", "faces", "distance"], node=node_field, faces=indices,
+             distance=number, divisions=steps),
+        tool("bevel_edges", "Bevel mesh edges by zero-based indices. Fraction is a fraction of neighboring edge "
+             "length. Defaults to one segment.", "write", required=["node", "edges", "fraction"],
+             node=node_field, edges=indices, fraction={"type": "number", "minimum": 0.001, "maximum": 1},
+             segments=steps),
         tool("materials", "Page through scene materials and their shading groups (default limit 50).",
              "read", required=[], **page),
         tool("create_material", "Create a Lambert material and shading group. RGB channels range from 0 to 1. "
@@ -39,11 +61,13 @@ def describe(tool, ident, node):
     ]
 
 
-COMMON = '''from maya import cmds
+COMMON = '''from contextlib import contextmanager
+from maya import cmds
 
 
-def unique_node(name, node_type):
-    matches = cmds.ls(name, long=True, allPaths=True, type=node_type) or []
+def unique_node(name, node_type=None):
+    filters = {"type": node_type} if node_type else {}
+    matches = cmds.ls(name, long=True, allPaths=True, **filters) or []
     if "|" in name:
         # With allPaths, Maya can return sibling instance paths even for a full name.
         path = name.replace("|:", "|").lstrip(":")
@@ -65,6 +89,24 @@ def mesh_shape(name):
     if len(shapes) != 1:
         raise ValueError(f"Expected one non-intermediate mesh shape; pass its full DAG path: {name}")
     return shapes[0]
+
+
+def mesh_components(path, indices, flag, component):
+    count = cmds.polyEvaluate(path, **{flag: True})
+    if max(indices) >= count:
+        raise ValueError(f"{flag.capitalize()} index out of range for {path}; count is {count}")
+    return [f"{path}.{component}[{index}]" for index in sorted(set(indices))]
+
+
+@contextmanager
+def preserve_selection():
+    from maya.api.OpenMaya import MGlobal
+
+    selection = MGlobal.getActiveSelectionList()
+    try:
+        yield
+    finally:
+        MGlobal.setActiveSelectionList(selection)
 
 
 def page(items, args):
@@ -114,6 +156,69 @@ def operation(args):
     counts = cmds.polyEvaluate(path, vertex=True, edge=True, face=True, triangle=True, uvcoord=True)
     return dict(path=path, vertices=counts["vertex"], edges=counts["edge"],
                 faces=counts["face"], triangles=counts["triangle"], uvs=counts["uvcoord"])
+''',
+    "maya.get_attribute": '''
+def operation(args):
+    node = unique_node(args["node"])
+    plug = node + "." + args["attribute"]
+    if not cmds.objExists(plug):
+        raise ValueError(f"No matching attribute: {plug}")
+    return dict(plug=plug, value=cmds.getAttr(plug), type=cmds.getAttr(plug, type=True),
+                locked=cmds.getAttr(plug, lock=True))
+''',
+    "maya.group_nodes": '''
+def operation(args):
+    nodes = [unique_node(name, "transform") for name in args["nodes"]]
+    if len(set(nodes)) != len(nodes) or any(
+        child.startswith(parent + "|") for parent in nodes for child in nodes
+    ):
+        raise ValueError("Group distinct transforms without their descendants")
+    group = cmds.group(nodes, name=args["name"], world=True, absolute=True)
+    path = "|" + group.lstrip("|")
+    return dict(path=path, children=sorted(cmds.listRelatives(path, children=True, fullPath=True) or []))
+''',
+    "maya.reparent_node": '''
+def operation(args):
+    from maya.api.OpenMaya import MSelectionList
+
+    node = unique_node(args["node"], "transform")
+    parent = unique_node(args["parent"], "transform") if "parent" in args else None
+    if parent == node or (parent and parent.startswith(node + "|")):
+        raise ValueError("Cannot parent a node to itself or one of its descendants")
+    if parent == (node.rpartition("|")[0] or None):
+        return dict(path=node, parent=parent)
+    selection = MSelectionList()
+    selection.add(node)
+    if selection.getDagPath(0).isInstanced():
+        raise ValueError("Reparenting requires a non-instanced transform")
+    uuid, = cmds.ls(node, uuid=True)
+    if parent is None:
+        cmds.parent(node, world=True, absolute=True)
+    else:
+        cmds.parent(node, parent, absolute=True)
+    path, = cmds.ls(uuid, long=True) or []
+    return dict(path=path, parent=path.rpartition("|")[0] or None)
+''',
+    "maya.extrude_faces": '''
+def operation(args):
+    path = mesh_shape(args["node"])
+    distance = args["distance"]
+    if distance == 0:
+        raise ValueError("Extrusion distance must be nonzero")
+    faces = mesh_components(path, args["faces"], "face", "f")
+    with preserve_selection():
+        history = cmds.polyExtrudeFacet(faces, localTranslateZ=distance, divisions=args.get("divisions", 1),
+                                       keepFacesTogether=True, constructionHistory=True)
+    return dict(path=path, history=history)
+''',
+    "maya.bevel_edges": '''
+def operation(args):
+    path = mesh_shape(args["node"])
+    edges = mesh_components(path, args["edges"], "edge", "e")
+    with preserve_selection():
+        history = cmds.polyBevel3(edges, offsetAsFraction=True, offset=args["fraction"],
+                                 segments=args.get("segments", 1), constructionHistory=True)
+    return dict(path=path, history=history)
 ''',
     "maya.materials": '''
 def operation(args):
