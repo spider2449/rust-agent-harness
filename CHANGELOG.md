@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## v0.45.46 (2026-12-08)
+
+- Expand the Maya plugin with scene hierarchy and mesh inspection, attribute
+  reads, Lambert material creation and assignment, and timeline and keyframe tools.
+- Add Maya tools to group and reparent transforms, extrude polygon faces, and
+  bevel edges. Verify the command-port workflows on Maya 2023 and 2025.
+- Resolve inherited Qt callbacks across indexed Python files, including aliased
+  base imports, and preserve source locations for unresolved callbacks.
+
 ## v0.45.45 (2026-11-27)
 
 - Preserve the current turn's context and images when the user adds guidance.
