@@ -42,6 +42,25 @@ $env:RAH_MAYA_PORT_NAME = 'rahMaya2023'
 
 範例設定允許查詢，修改場景和執行自訂 MEL 或 Python 需經 RAH 確認。本機其他程式也能連線到 command port，Maya 會顯示連線指令的核准視窗。請只允許預期的指令。若執行中斷或報錯，先查場景再決定下一步，部分指令可能已生效。
 
+## 場景檢查、材質與動畫
+
+| 工具 | 輸入範例 | 用途 |
+| --- | --- | --- |
+| `maya.scene_info` | `{}` | 讀取場景路徑、未儲存變更、場景單位、向上軸、目前影格與播放範圍。 |
+| `maya.scene_nodes` | `{"node_type":"mesh","limit":20}` | 分頁列出 DAG 完整路徑、直接父節點與節點類型。同一個 instance 的不同路徑各自列出。 |
+| `maya.mesh_info` | `{"node":"box"}` | 查詢頂點、邊、面、三角面及 UV 數量。若 transform 下有多個網格，傳入指定 shape 的完整路徑。 |
+| `maya.materials` | `{}` | 分頁列出材質、類型與其 shading groups。 |
+| `maya.create_material` | `{"name":"red","r":1,"g":0.15,"b":0.05}` | 建立 Lambert 材質與 shading group。RGB 各通道介於 0 和 1。 |
+| `maya.assign_material` | `{"node":"box","shading_group":"redSG"}` | 將指定 shading group 套用到整個網格，使用上一步回傳的實際名稱。 |
+| `maya.set_playback_range` | `{"start":1,"end":48}` | 設定播放範圍，包含起訖影格。 |
+| `maya.set_current_frame` | `{"frame":12}` | 跳到指定影格，可用小數表示子影格。 |
+| `maya.set_keyframe` | `{"node":"box","channel":"translateY","frame":12,"value":5}` | 設定一個局部位移、旋轉或縮放通道的關鍵影格。 |
+| `maya.keyframes` | `{"node":"box","channel":"translateY"}` | 分頁查詢指定通道的關鍵影格和值。 |
+
+分頁結果含有 `items`、`total`、`offset`、`next_offset`。預設每頁 50 筆，可用 `limit` 調整至 1–100 筆。查下一頁時保留原本的篩選條件並將 `next_offset` 傳入 `offset`，直到回傳 `null`。查詢中若場景有變動，從第一頁重新查詢。
+
+例如要做彈跳動畫，建立球體後在第 1、12、24 幀把 `translateY` 分別設為 0、5、0。用 `maya.keyframes` 核對三個鍵，再設定播放範圍。場景與節點查詢、材質和關鍵影格工具參考了 [dcc-mcp-maya 工具指南](https://github.com/dcc-mcp/dcc-mcp-maya/blob/main/docs/guide/mcp-tools.md)。
+
 ## 開發與測試自己的 Maya 外掛
 
 1. 呼叫 `maya.plugin_guide {}` 取得 Python API 2.0 指令外掛範本，將 `python_source` 存成該工具回傳的檔名。已有外掛時，直接使用你要驗證的檔案。

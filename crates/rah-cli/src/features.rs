@@ -105,6 +105,16 @@ pub const FEATURES: [Feature; 15] = [
             ("maya.session", "read"),
             ("maya.list", "read"),
             ("maya.inspect", "read"),
+            ("maya.scene_info", "read"),
+            ("maya.scene_nodes", "read"),
+            ("maya.mesh_info", "read"),
+            ("maya.materials", "read"),
+            ("maya.create_material", "write"),
+            ("maya.assign_material", "write"),
+            ("maya.set_playback_range", "write"),
+            ("maya.set_current_frame", "write"),
+            ("maya.set_keyframe", "write"),
+            ("maya.keyframes", "read"),
             ("maya.select", "write"),
             ("maya.plugin_status", "read"),
             ("maya.help", "read"),
@@ -306,6 +316,7 @@ fn maya_launch() -> Value {
                         "RAH_MAYA_EXE", "RAH_MAYA_PORT_NAME", "MAYA_LOCATION", "MAYA_APP_DIR",
                         "MAYA_MODULE_PATH", "ADSKFLEX_LICENSE_FILE"],
         "args": ["-I", "-B", "-c", include_str!("../../../plugins/tools-maya/rah_maya.py")],
+        "plugin": {"scene_tools": include_str!("../../../plugins/tools-maya/scene_tools.py")},
     })
 }
 
@@ -627,6 +638,7 @@ mod tests {
             .find(|p| p.id.as_deref() == Some("tools-maya"))
             .unwrap();
         assert_eq!(maya.kind, crate::PROCESS_PLUGIN);
+        assert!(maya.config["plugin"]["scene_tools"].is_string());
         assert_eq!(policy(&distribution)["tools"]["maya.plugin_guide"], "read");
         assert_eq!(policy(&distribution)["tools"]["maya.session"], "read");
         assert_eq!(policy(&distribution)["tools"]["maya.inspect"], "read");
@@ -640,6 +652,25 @@ mod tests {
             "execute"
         );
         assert_eq!(policy(&distribution)["tools"]["maya.python_paths"], "read");
+        let tools = &policy(&distribution)["tools"];
+        for name in [
+            "scene_info",
+            "scene_nodes",
+            "mesh_info",
+            "materials",
+            "keyframes",
+        ] {
+            assert_eq!(tools[&format!("maya.{name}")], "read");
+        }
+        for name in [
+            "create_material",
+            "assign_material",
+            "set_playback_range",
+            "set_current_frame",
+            "set_keyframe",
+        ] {
+            assert_eq!(tools[&format!("maya.{name}")], "write");
+        }
     }
 
     #[test]

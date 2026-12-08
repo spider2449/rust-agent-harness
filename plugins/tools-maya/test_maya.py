@@ -23,6 +23,8 @@ except ImportError:
     from PySide6.QtCore import QCoreApplication
 
 PLUGIN = Path(__file__).with_name("rah_maya.py").resolve()
+SCENE_SOURCE = PLUGIN.with_name("scene_tools.py").read_text(encoding="utf-8")
+SCENE_TOOLS = rah_maya.load_scene_tools(SCENE_SOURCE)
 
 
 class DesktopRouting(unittest.TestCase):
@@ -150,10 +152,13 @@ class MayaIntegration(unittest.TestCase):
 
     def rpc(self, messages):
         output = tempfile.TemporaryFile()
-        proc = subprocess.Popen([sys.executable, "-B", str(PLUGIN)], stdin=subprocess.PIPE,
+        proc = subprocess.Popen([sys.executable, "-I", "-B", "-c", PLUGIN.read_text(encoding="utf-8")],
+                                stdin=subprocess.PIPE,
                                 stdout=output, stderr=subprocess.PIPE)
         try:
             for i, (method, params) in enumerate(messages + [("shutdown", {})]):
+                if method == "initialize":
+                    params = {**params, "config": {**params.get("config", {}), "scene_tools": SCENE_SOURCE}}
                 proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": i, "method": method,
                                               "params": params}) + "\n").encode())
             proc.stdin.close()
@@ -191,7 +196,7 @@ class MayaIntegration(unittest.TestCase):
             return replies[i]["result"]["content"][0]["json"]["result"]
 
         self.assertEqual({t["name"] for t in replies[0]["result"]["tools"]},
-                         {t["name"] for t in rah_maya.TOOLS})
+                         {t["name"] for t in rah_maya.TOOLS + SCENE_TOOLS["TOOLS"]})
         self.assertEqual(result(1)[0], "rahBox")
         self.assertIn("|rahBox", result(2))
         self.assertEqual(result(4), [1, -2, 3.5])
@@ -246,6 +251,102 @@ class MayaIntegration(unittest.TestCase):
         info = replies[3]["result"]["content"][0]["json"]["result"]
         self.assertAlmostEqual(info["world_rotation"][1], 30)
         self.assertEqual(info["local_scale"], [2, 3, 1])
+
+    def test_typed_scene_workflow(self):
+        def call(tool_name, **args):
+            return ("tools/call", {"name": "maya." + tool_name, "arguments": args})
+
+        replies = self.rpc([
+            ("initialize", {"config": {"port": self.port}}),
+            call("eval_python", python="from maya import cmds; cmds.file(new=True, force=True)"),
+            call("create", shape="cube", name="rahMesh"),
+            call("mesh_info", node="|rahMesh"),
+            call("scene_nodes", node_type="mesh", limit=1),
+            call("create_material", name="rahRed", r=1, g=0.25, b=0),
+            call("assign_material", node="|rahMesh", shading_group="rahRedSG"),
+            call("materials", limit=100),
+            call("set_playback_range", start=301, end=325),
+            call("set_keyframe", node="|rahMesh", channel="translateY", frame=301, value=0),
+            call("set_keyframe", node="|rahMesh", channel="translateY", frame=312.5, value=5),
+            call("set_current_frame", frame=312.5),
+            call("keyframes", node="|rahMesh", channel="translateY", limit=1),
+            call("keyframes", node="|rahMesh", channel="translateY", limit=1, offset=1),
+            call("scene_info"),
+        ])
+        self.addCleanup(cmds.file, new=True, force=True)
+        for reply in replies:
+            self.assertNotIn("error", reply)
+
+        def result(i):
+            return replies[i]["result"]["content"][0]["json"]["result"]
+
+        shape = "|rahMesh|rahMeshShape"
+        self.assertEqual(result(3), dict(path=shape, vertices=8, edges=12, faces=6, triangles=12, uvs=14))
+        self.assertEqual(result(4)["items"], [dict(path=shape, parent="|rahMesh", type="mesh")])
+        self.assertIsNone(result(4)["next_offset"])
+        self.assertEqual(result(5), dict(material="rahRed", shading_group="rahRedSG"))
+        self.assertEqual(result(6), dict(path=shape, shading_group="rahRedSG"))
+        self.assertTrue(cmds.sets(shape, isMember="rahRedSG"))
+        self.assertIn(dict(material="rahRed", type="lambert", shading_groups=["rahRedSG"]), result(7)["items"])
+        self.assertEqual(result(8), dict(start=301, end=325))
+        self.assertEqual(cmds.getAttr("rahMesh.translateY"), 5)
+        self.assertEqual(result(12)["items"], [dict(frame=301, value=0)])
+        self.assertEqual(result(12)["total"], 2)
+        self.assertEqual(result(12)["next_offset"], 1)
+        self.assertEqual(result(13)["items"], [dict(frame=312.5, value=5)])
+        self.assertIsNone(result(13)["next_offset"])
+        self.assertEqual(result(14)["current_frame"], 312.5)
+        self.assertEqual(result(14)["playback_start"], 301)
+        self.assertEqual(result(14)["playback_end"], 325)
+        self.assertTrue(result(14)["modified"])
+
+    def test_typed_scene_rejects_invalid_arguments_before_connection(self):
+        with patch.object(rah_maya, "desktop_port", side_effect=AssertionError):
+            for name, args in [
+                ("scene_nodes", {"limit": True}),
+                ("materials", {"offset": -1}),
+                ("mesh_info", {"node": "*"}),
+                ("create_material", {"name": "red", "r": 2, "g": 0, "b": 0}),
+                ("keyframes", {"node": "|box", "channel": "script"}),
+            ]:
+                with self.subTest(name=name), self.assertRaises(rah_maya.InvalidInput):
+                    rah_maya.call_maya("maya." + name, args, None, SCENE_TOOLS)
+
+    def test_typed_scene_handles_namespaces_instances_and_ambiguous_names(self):
+        cmds.file(new=True, force=True)
+        self.addCleanup(cmds.file, new=True, force=True)
+        cmds.namespace(add="asset")
+        cmds.group(empty=True, name="one")
+        cmds.group(empty=True, name="two")
+        cmds.parent(cmds.polyCube(name="asset:part")[0], "one")
+        cmds.parent(cmds.polyCube(name="asset:part")[0], "two")
+        instance = cmds.instance("|one|asset:part", name="instance")[0]
+        instance_path = cmds.ls(instance, long=True)[0]
+        instanced_shape = cmds.listRelatives(instance_path, shapes=True, fullPath=True)[0]
+
+        def call(tool_name, **args):
+            return ("tools/call", {"name": "maya." + tool_name, "arguments": args})
+
+        _, page, ambiguous, qualified, ambiguous_shape, qualified_shape, invalid, timeline, _ = self.rpc([
+            ("initialize", {"config": {"port": self.port}}),
+            call("scene_nodes", node_type="mesh"),
+            call("mesh_info", node="asset:part"),
+            call("mesh_info", node="|two|asset:part"),
+            call("mesh_info", node=instanced_shape.rpartition("|")[2]),
+            call("mesh_info", node=instanced_shape),
+            call("set_playback_range", start=20, end=1),
+            call("scene_info"),
+        ])
+        paths = {item["path"] for item in page["result"]["content"][0]["json"]["result"]["items"]}
+        self.assertTrue(any(path.startswith(instance_path + "|") for path in paths), paths)
+        self.assertTrue(any(path.startswith("|one|asset:part|") for path in paths), paths)
+        self.assertIn("Ambiguous node", ambiguous["error"]["message"])
+        self.assertTrue(qualified["result"]["content"][0]["json"]["result"]["path"].startswith("|two|asset:part|"))
+        self.assertIn("Ambiguous node", ambiguous_shape["error"]["message"])
+        self.assertEqual(qualified_shape["result"]["content"][0]["json"]["result"]["path"], instanced_shape)
+        self.assertIn("start must be less than or equal to end", invalid["error"]["message"])
+        self.assertEqual(timeline["result"]["content"][0]["json"]["result"]["playback_start"],
+                         cmds.playbackOptions(query=True, minTime=True))
 
     def test_evaluators_and_module_paths(self):
         def call(name, **arguments):

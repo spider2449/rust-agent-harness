@@ -188,8 +188,8 @@ def plugin_guide(topic):
     }
 
 
-def compile_mel(name, args):
-    spec = next((t for t in TOOLS if t["name"] == name), None)
+def validate_arguments(name, args, tools):
+    spec = next((t for t in tools if t["name"] == name), None)
     if not spec:
         raise InvalidInput("Unknown Maya tool")
     fields = spec["input_schema"]["properties"]
@@ -198,15 +198,26 @@ def compile_mel(name, args):
         raise InvalidInput("Expected exactly these fields: " + ", ".join(fields))
     for key, value in args.items():
         schema = fields[key]
-        if schema["type"] == "number":
+        if schema["type"] == "integer":
+            if type(value) is not int:
+                raise InvalidInput(key + " must be an integer")
+        elif schema["type"] == "number":
             if type(value) not in (float, int) or abs(value) > sys.float_info.max or not math.isfinite(value):
                 raise InvalidInput(key + " must be a finite number")
         elif not isinstance(value, str) or not value.strip() or len(value) > schema.get("maxLength", 1024):
             raise InvalidInput(key + " must be a nonempty string within the length limit")
-        if "pattern" in schema and not re.fullmatch(IDENT, value):
-            raise InvalidInput(key + " must be an identifier, e.g. box1")
+        if "pattern" in schema and not re.fullmatch(schema["pattern"], value):
+            raise InvalidInput(key + " has an invalid name or path")
         if "enum" in schema and value not in schema["enum"]:
             raise InvalidInput(key + " must be one of: " + ", ".join(schema["enum"]))
+        if "minimum" in schema and value < schema["minimum"]:
+            raise InvalidInput(f'{key} must be at least {schema["minimum"]}')
+        if "maximum" in schema and value > schema["maximum"]:
+            raise InvalidInput(f'{key} must be at most {schema["maximum"]}')
+
+
+def compile_mel(name, args):
+    validate_arguments(name, args, TOOLS)
     if name in ("maya.eval_mel", "maya.eval_python"):
         language = name.removeprefix("maya.eval_")
         if args[language].lstrip().startswith("```"):
@@ -485,8 +496,13 @@ def reply(action, args):
 '''
 
 
-def call_maya(name, args, port):
-    script = compile_mel(name, args)
+def call_maya(name, args, port, scene=None):
+    handler = scene["HANDLERS"].get(name) if scene else None
+    if handler is None:
+        script = compile_mel(name, args)
+    else:
+        validate_arguments(name, args, scene["TOOLS"])
+        script = None
     if name == "maya.locate":
         return {"content": [{"type": "json", "json": locate()}]}
     if name == "maya.plugin_guide":
@@ -502,8 +518,9 @@ def call_maya(name, args, port):
                 "module=m, loaded=m in s.modules, file=vars(s.modules[m]).get('__file__') "
                 "if s.modules.get(m) is not None else None)}))(__import__('sys'),"
                 + ascii(args.get("module")) + ")")
-    elif name in STRUCTURED_TOOLS:
-        expr = ("(lambda g: (exec(" + ascii(STRUCTURED) + ",g),g['reply']("
+    elif name in STRUCTURED_TOOLS or handler is not None:
+        source = STRUCTURED if handler is None else scene["COMMON"] + handler
+        expr = ("(lambda g: (exec(" + ascii(source) + ",g),g['reply']("
                 + repr(name) + "," + ascii(args) + "))[1])({})")
     else:
         expr = ("__import__('json').dumps({'value': "
@@ -511,7 +528,8 @@ def call_maya(name, args, port):
     request = "python(" + json.dumps(expr) + ");\n"
     # Preserve room for source that fit the port before output capture added
     # a wrapper. Decide the encoding before sending the command exactly once.
-    if len(request) > 4095 and (name in STRUCTURED_TOOLS or name in ("maya.eval_python", "maya.eval_mel")):
+    if len(request) > 4095 and (handler is not None or name in STRUCTURED_TOOLS
+                                or name in ("maya.eval_python", "maya.eval_mel")):
         encoded = base64.b64encode(zlib.compress(expr.encode("ascii"))).decode("ascii")
         expr = "eval(__import__('zlib').decompress(__import__('base64').b64decode('" + encoded + "')))"
         request = "python(" + json.dumps(expr) + ");\n"
@@ -570,8 +588,18 @@ def call_maya(name, args, port):
     return {"content": [{"type": "json", "json": payload}]}
 
 
+def load_scene_tools(source):
+    # The host supplies this bundled source in initialization configuration.
+    # Tool arguments only reach the fixed Maya handlers as data.
+    namespace = {}
+    exec(compile(source, "scene_tools.py", "exec"), namespace)
+    namespace["TOOLS"] = namespace["describe"](tool, IDENT, NODE)
+    return namespace
+
+
 def run():
     port = None
+    scene = None
     for line in sys.stdin.buffer:
         msg = json.loads(line)
         if "id" not in msg:
@@ -584,13 +612,17 @@ def run():
                 port = config.get("port")
                 if port is not None and (type(port) is not int or not 1 <= port <= 65535):
                     raise InvalidInput("port must be an integer from 1 to 65535")
+                source = config.get("scene_tools")
+                if source is None and "__file__" in globals():
+                    source = Path(__file__).with_name("scene_tools.py").read_text(encoding="utf-8")
+                scene = load_scene_tools(source) if source else None
                 response["result"] = {"protocol": 2, "version": "0.1.0", "provides": ["tools"],
-                                      "requires": [], "tools": TOOLS}
+                                      "requires": [], "tools": TOOLS + (scene["TOOLS"] if scene else [])}
             elif method == "shutdown":
                 response["result"] = {}
             elif method == "tools/call":
                 params = msg["params"]
-                response["result"] = call_maya(params["name"], params.get("arguments", {}), port)
+                response["result"] = call_maya(params["name"], params.get("arguments", {}), port, scene)
             else:
                 response["error"] = {"code": -32601, "message": "unknown method"}
         except (InvalidInput, NotStarted) as exc:
