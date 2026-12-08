@@ -12,17 +12,20 @@ import re
 import socket
 import struct
 import sys
+from tempfile import TemporaryDirectory
 import time
 import zlib
 
 LIMIT = 128 * 1024
+MAX_IMAGE_DATA = 4 * 1024 * 1024  # ADR 0037 base64 limit.
 PRIMITIVES = {"cube": "polyCube", "sphere": "polySphere", "cylinder": "polyCylinder",
               "plane": "polyPlane", "cone": "polyCone"}
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
 NODE = rf"\|?(?::?{IDENT}(?::{IDENT})*)(?:\|:?{IDENT}(?::{IDENT})*)*"
 MIN_MAYA_VERSION = 2023
 DEFAULT_PORT_NAME = "commandportDefault"
-STRUCTURED_TOOLS = {"maya.inspect", "maya.select", "maya.plugin_status"}
+STRUCTURED_TOOLS = {"maya.inspect", "maya.select", "maya.plugin_status", "maya.api_help", "maya.doctor",
+                    "maya.capture_viewport"}
 TRANSFORM_FLAGS = {
     "maya.move": "-worldSpace -translation",
     "maya.rotate": "-worldSpace -rotation",
@@ -45,11 +48,23 @@ TOOLS = [
     tool("locate", "Find Maya and its adjacent mayapy without launching Maya. Prefer a running Maya "
          "in the current Windows session, then search installed Maya. If none is found, ask the user "
          "for the Maya installation directory and show the returned setup instructions.", "read"),
+    tool("doctor", "Diagnose Maya installations, the existing command port, and optional plug-in and "
+         "Python dependency resolution. Never starts Maya or loads the plug-in. Pass an absolute plug-in "
+         "path and/or a top-level Python module name.", "read", required=[],
+         plugin={"type": "string"}, module={"type": "string", "pattern": "^" + IDENT + "$"}),
     tool("plugin_guide", "Start here to write or test a Maya plug-in. Omit topic for a Python API 2.0 "
          "command example and GUI test. Use topic=standalone for an isolated mayapy test script.", "read",
          required=[], topic={"type": "string", "enum": ["command", "standalone"]}),
+    tool("validate_python", "Check Maya plug-in Python source for syntax and compile-time errors without "
+         "running it or opening Maya. Returns diagnostic positions and the Python version used for the check.",
+         "read", python={"type": "string", "minLength": 1, "maxLength": 32768}),
     tool("session", "Get the connected Maya executable, Maya/API/Python/Qt versions and scene in one call. "
          "Use when the task needs the running environment.", "read"),
+    tool("capture_viewport", "Capture the current Maya 3D viewport as a PNG image for visual verification. "
+         "Omit panel to use the active 3D view. The maximum image side defaults to 768 pixels; the aspect "
+         "ratio is preserved. Requires a Maya desktop viewport.", "read", required=[],
+         panel={"type": "string", "pattern": "^" + IDENT + "$"},
+         max_size={"type": "integer", "minimum": 64, "maximum": 768}),
     tool("list", "List full transform paths. Use selection for selected transforms or scene to find a node.", "read",
          scope={"type": "string", "enum": ["scene", "selection"]}),
     tool("inspect", "Verify a transform by name or full path from maya.list. Returns world position, "
@@ -67,6 +82,12 @@ TOOLS = [
          "write", **TRANSFORM_FIELDS),
     tool("help", "Look up Maya's MEL flags before writing a command, e.g. polyCube.", "read",
          command={"type": "string", "pattern": "^" + IDENT + "$"}),
+    tool("api_help", "Look up a public Python API 2.0 class or member in the connected Maya. "
+         "Example: MFnPlugin.registerCommand. Class lookups list public members. Defaults to OpenMaya.",
+         "read", required=["symbol"],
+         module={"type": "string", "enum": ["OpenMaya", "OpenMayaAnim", "OpenMayaRender", "OpenMayaUI"]},
+         symbol={"type": "string", "maxLength": 128,
+                 "pattern": r"^[A-Za-z][A-Za-z_0-9]*(?:\.[A-Za-z][A-Za-z_0-9]*)?$"}),
     tool("python_paths", "Return Maya's sys.path and __file__ for an already imported module. "
          "Omit module to list only sys.path.", "read", required=[], module={"type": "string"}),
     tool("eval_python", "Use for Python imports and scripts in Maya. Prefer maya.list/create/move for "
@@ -188,25 +209,45 @@ def plugin_guide(topic):
     }
 
 
+def validate_python(source):
+    diagnostic = None
+    try:
+        compile(source, "<maya-plugin>", "exec", dont_inherit=True)
+    except SyntaxError as exc:
+        diagnostic = {"message": exc.msg, "line": exc.lineno, "column": exc.offset,
+                      "end_line": getattr(exc, "end_lineno", None),
+                      "end_column": getattr(exc, "end_offset", None)}
+    return {"valid": diagnostic is None, "python_version": sys.version.split()[0],
+            "diagnostic": diagnostic}
+
+
 def validate_arguments(name, args, tools):
     spec = next((t for t in tools if t["name"] == name), None)
     if not spec:
         raise InvalidInput("Unknown Maya tool")
-    fields = spec["input_schema"]["properties"]
+    validate_object(args, spec["input_schema"])
+
+
+def validate_object(args, schema, prefix=""):
+    fields = schema["properties"]
     if (not isinstance(args, dict) or not args.keys() <= fields.keys()
-            or not set(spec["input_schema"]["required"]) <= args.keys()):
-        raise InvalidInput("Expected exactly these fields: " + ", ".join(fields))
+            or not set(schema["required"]) <= args.keys()):
+        context = f"{prefix[:-1]} must be an object with these fields: " if prefix else "Expected exactly these fields: "
+        raise InvalidInput(context + ", ".join(fields))
     for key, value in args.items():
-        validate_field(key, value, fields[key])
+        validate_field(prefix + key, value, fields[key])
 
 
 def validate_field(key, value, schema):
     kind = schema["type"]
+    if kind == "object":
+        validate_object(value, schema, key + ".")
+        return
     if kind == "array":
         if not isinstance(value, list) or not schema["minItems"] <= len(value) <= schema["maxItems"]:
             raise InvalidInput(f'{key} must contain {schema["minItems"]} to {schema["maxItems"]} items')
-        for item in value:
-            validate_field(key, item, schema["items"])
+        for index, item in enumerate(value):
+            validate_field(f"{key}[{index}]", item, schema["items"])
         return
     if kind == "integer":
         if type(value) is not int:
@@ -228,8 +269,8 @@ def validate_field(key, value, schema):
 
 def compile_mel(name, args):
     validate_arguments(name, args, TOOLS)
-    if name in ("maya.eval_mel", "maya.eval_python"):
-        language = name.removeprefix("maya.eval_")
+    if name in ("maya.eval_mel", "maya.eval_python", "maya.validate_python"):
+        language = "mel" if name == "maya.eval_mel" else "python"
         if args[language].lstrip().startswith("```"):
             raise InvalidInput(f"Remove the Markdown fences and send the code in the {language} field.")
     if name == "maya.list":
@@ -251,8 +292,8 @@ def compile_mel(name, args):
                 "scene=cmds.file(query=True, sceneName=True)))")
         expr = "(lambda cmds: " + expr + ")(__import__('maya.cmds', fromlist=['about']))"
         return "python(" + json.dumps(expr) + ");"
-    if name in STRUCTURED_TOOLS or name in ("maya.locate", "maya.plugin_guide", "maya.eval_python",
-                                            "maya.python_paths"):
+    if name in STRUCTURED_TOOLS or name in ("maya.locate", "maya.plugin_guide", "maya.validate_python",
+                                            "maya.eval_python", "maya.python_paths"):
         return None
     if re.match(r"\s*(?:import\s|from\s+\w+[.\w]*\s+import\s|cmds\.\w+\s*\()", args["mel"]):
         raise InvalidInput("maya.eval_mel accepts MEL. Use maya.eval_python for Python code "
@@ -420,6 +461,29 @@ def desktop_port():
                      "for its default command port.")
 
 
+def doctor(args, port):
+    plugin = Path(args["plugin"]) if "plugin" in args else None
+    if plugin is not None and not plugin.is_absolute():
+        raise InvalidInput("plugin must be an absolute Maya plug-in file path")
+    process_ids = maya_process_ids()
+    report = locate(process_ids)
+    report["running_pids"] = process_ids
+    report["session"] = None
+    if plugin is not None:
+        report["plugin_file"] = {"path": str(plugin), "exists": plugin.is_file()}
+    try:
+        if port is None:
+            port = registered_port()
+        report["connection"] = {"port": port, "status": "not_registered"}
+        if port is not None:
+            reply = invoke_maya("maya.doctor", args, port)
+            report["session"] = reply["content"][0]["json"]["result"]
+            report["connection"]["status"] = "connected"
+    except (OSError, NotStarted, RuntimeError) as exc:
+        report["connection"] = {"port": port, "status": "unavailable", "error": str(exc)}
+    return report
+
+
 # This function runs inside Maya. Its source travels with the request because
 # the desktop interpreter need not share the plugin's filesystem or sys.path.
 EVALUATE = '''def evaluate(language, source):
@@ -453,8 +517,100 @@ EVALUATE = '''def evaluate(language, source):
         return json.dumps(dict(error=traceback.format_exc(), stdout=out.getvalue(), stderr=err.getvalue()))
 '''
 
-STRUCTURED = '''def structured(action, args):
+STRUCTURED = '''def api_help(cmds, args):
+    from importlib import import_module
+    from inspect import getattr_static, getdoc
+
+    module_name = "maya.api." + args.get("module", "OpenMaya")
+    symbol = args["symbol"]
+    name, _, member = symbol.partition(".")
+    module = import_module(module_name)
+    try:
+        target = getattr_static(module, name)
+        if member:
+            if not isinstance(target, type):
+                raise ValueError("Member lookup requires an API class")
+            target = getattr_static(target, member)
+    except AttributeError:
+        raise ValueError(f"No public Python API 2.0 symbol {module_name}.{symbol}") from None
+    if isinstance(target, (staticmethod, classmethod)):
+        target = target.__func__
+    doc = getdoc(target) or ""
+    maya_year = cmds.about(apiVersion=True) // 10000
+    return dict(
+        symbol=f"{module_name}.{symbol}",
+        maya_version=cmds.about(version=True),
+        doc=doc[:6000],
+        doc_truncated=len(doc) > 6000,
+        members=sorted(name for name in dir(target) if not name.startswith("_"))
+        if isinstance(target, type) else [],
+        reference_url=f"https://help.autodesk.com/cloudhelp/{maya_year}/ENU/MAYA-API-REF/py_ref/index.html",
+    )
+
+
+def doctor_session(cmds, args):
+    from importlib.machinery import BuiltinImporter, FrozenImporter, PathFinder
+    import sys
+
+    result = dict(executable=sys.executable, maya=cmds.about(version=True),
+                  api=cmds.about(apiVersion=True), python=sys.version.split()[0])
+    if "plugin" in args:
+        result["plugin"] = structured("maya.plugin_status", args)
+    if "module" in args:
+        name = args["module"]
+        loaded = sys.modules.get(name)
+        if loaded is not None:
+            module = dict(status="loaded", origin=vars(loaded).get("__file__"))
+        elif name in sys.modules:
+            module = dict(status="blocked", origin=None)
+        else:
+            spec = BuiltinImporter.find_spec(name) or FrozenImporter.find_spec(name) or PathFinder.find_spec(name)
+            module = dict(status="found" if spec else "not_found", origin=spec.origin if spec else None)
+        result["module"] = dict(name=name, **module)
+    return result
+
+
+def capture_viewport(cmds, args):
+    from base64 import b64encode
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from maya.api.OpenMaya import MImage
+    from maya.api.OpenMayaUI import M3dView
+
+    if cmds.about(batch=True):
+        raise ValueError("Viewport capture requires Maya desktop with a visible 3D viewport")
+    panel = args.get("panel")
+    if panel is not None and panel not in (cmds.getPanel(type="modelPanel") or []):
+        raise ValueError(f"No Maya model panel named {panel}")
+    view = M3dView.active3dView() if panel is None else M3dView.getM3dViewFromModelPanel(panel)
+    image = MImage()
+    view.readColorBuffer(image, True)
+    width, height = image.getSize()
+    if min(width, height) == 0:
+        raise ValueError("Maya returned an empty viewport; make the 3D viewport visible and retry")
+    max_size = args.get("max_size", 768)
+    if max(width, height) > max_size:
+        image.resize(max_size, max_size)
+        width, height = image.getSize()
+    with TemporaryDirectory(prefix="rah-maya-viewport-") as directory:
+        path = Path(directory, "viewport.png")
+        image.writeToFile(str(path), "png")
+        png = path.read_bytes()
+    if not png.startswith(bytes.fromhex("89504e470d0a1a0a")):
+        raise ValueError("Maya did not encode the viewport as PNG")
+    return dict(png=b64encode(png).decode("ascii"), width=width, height=height,
+                panel=panel, camera=view.getCamera().fullPathName())
+
+
+def structured(action, args):
     from maya import cmds
+
+    if action == "maya.api_help":
+        return api_help(cmds, args)
+    if action == "maya.doctor":
+        return doctor_session(cmds, args)
+    if action == "maya.capture_viewport":
+        return capture_viewport(cmds, args)
 
     if action == "maya.plugin_status":
         from os.path import normpath
@@ -517,6 +673,15 @@ def call_maya(name, args, port, scene=None):
         return {"content": [{"type": "json", "json": locate()}]}
     if name == "maya.plugin_guide":
         return {"content": [{"type": "json", "json": plugin_guide(args.get("topic", "command"))}]}
+    if name == "maya.validate_python":
+        return {"content": [{"type": "json", "json": validate_python(args["python"])}]}
+    if name == "maya.doctor":
+        return {"content": [{"type": "json", "json": doctor(args, port)}]}
+    source = scene["COMMON"] + handler if handler is not None else None
+    return invoke_maya(name, args, port, script, source)
+
+
+def invoke_maya(name, args, port, script=None, source=None):
     # Use the built-in MEL endpoint. JSON preserves arrays, scalars and null,
     # and an interpreter error stays distinguishable from a successful value.
     if name in ("maya.eval_python", "maya.eval_mel"):
@@ -528,9 +693,8 @@ def call_maya(name, args, port, scene=None):
                 "module=m, loaded=m in s.modules, file=vars(s.modules[m]).get('__file__') "
                 "if s.modules.get(m) is not None else None)}))(__import__('sys'),"
                 + ascii(args.get("module")) + ")")
-    elif name in STRUCTURED_TOOLS or handler is not None:
-        source = STRUCTURED if handler is None else scene["COMMON"] + handler
-        expr = ("(lambda g: (exec(" + ascii(source) + ",g),g['reply']("
+    elif name in STRUCTURED_TOOLS or source is not None:
+        expr = ("(lambda g: (exec(" + ascii(STRUCTURED if source is None else source) + ",g),g['reply']("
                 + repr(name) + "," + ascii(args) + "))[1])({})")
     else:
         expr = ("__import__('json').dumps({'value': "
@@ -538,13 +702,25 @@ def call_maya(name, args, port, scene=None):
     request = "python(" + json.dumps(expr) + ");\n"
     # Preserve room for source that fit the port before output capture added
     # a wrapper. Decide the encoding before sending the command exactly once.
-    if len(request) > 4095 and (handler is not None or name in STRUCTURED_TOOLS
+    if len(request) > 4095 and (source is not None or name in STRUCTURED_TOOLS
                                 or name in ("maya.eval_python", "maya.eval_mel")):
         encoded = base64.b64encode(zlib.compress(expr.encode("ascii"))).decode("ascii")
-        expr = "eval(__import__('zlib').decompress(__import__('base64').b64decode('" + encoded + "')))"
-        request = "python(" + json.dumps(expr) + ");\n"
-    if handler is not None and len(request) > 4095:
-        raise InvalidInput("Maya request is too large; use fewer paths or shorter unambiguous names")
+        compressed = "eval(__import__('zlib').decompress(__import__('base64').b64decode('" + encoded + "')))"
+        request = "python(" + json.dumps(compressed) + ");\n"
+    if source is not None and len(request) > 4095:
+        # This is bundled handler code and serialized arguments. Maya is local
+        # and can read the private temporary file while the request is in flight.
+        with TemporaryDirectory(prefix="rah-maya-command-") as directory:
+            command_file = Path(directory, "request.py")
+            command_file.write_text(expr, encoding="ascii")
+            loader = ("eval(__import__('pathlib').Path(" + ascii(str(command_file))
+                      + ").read_text(encoding='ascii'))")
+            request = "python(" + json.dumps(loader) + ");\n"
+            return exchange_maya(request, port, name, args, script)
+    return exchange_maya(request, port, name, args, script)
+
+
+def exchange_maya(request, port, name, args, script):
     if port is None:
         port = desktop_port()
     try:
@@ -556,7 +732,10 @@ def call_maya(name, args, port, scene=None):
         # Maya accumulates full receive buffers until a short read. EOF also
         # completes a request that occupies an exact multiple of its buffer.
         conn.shutdown(socket.SHUT_WR)
-        deadline = time.monotonic() + 45
+        # Leave headroom for the process host's 150-second Maya call timeout.
+        timeout = 120 if name in ("maya.asset_preflight_batch", "maya.export_fbx_batch") else 45
+        deadline = time.monotonic() + timeout
+        limit = LIMIT + MAX_IMAGE_DATA if name == "maya.capture_viewport" else LIMIT
         data = bytearray()
         while not data.endswith(b"\n\0"):
             remaining = deadline - time.monotonic()
@@ -567,7 +746,7 @@ def call_maya(name, args, port, scene=None):
             if not chunk:
                 raise RuntimeError("Maya disconnected; inspect the scene before retrying")
             data.extend(chunk)
-            if len(data) > LIMIT:
+            if len(data) > limit:
                 raise RuntimeError("Maya result too large; narrow the query")
     body = data[:-2].decode("utf-8")
     try:
@@ -597,7 +776,13 @@ def call_maya(name, args, port, scene=None):
         payload["mel"] = script
     if name in ("maya.eval_python", "maya.eval_mel"):
         payload.update(stdout=reply["stdout"], stderr=reply["stderr"])
-    return {"content": [{"type": "json", "json": payload}]}
+    content = [{"type": "json", "json": payload}]
+    if name == "maya.capture_viewport":
+        png = value.pop("png", None) if isinstance(value, dict) else None
+        if not isinstance(png, str) or not 0 < len(png) <= MAX_IMAGE_DATA:
+            raise RuntimeError("Maya viewport PNG is missing or too large; try a smaller max_size")
+        content.append({"type": "image", "media_type": "image/png", "data": png})
+    return {"content": content}
 
 
 def load_scene_tools(source):
@@ -609,10 +794,11 @@ def load_scene_tools(source):
     return namespace
 
 
-def run():
+def run(first_line=None):
     port = None
     scene = None
-    for line in sys.stdin.buffer:
+    lines = sys.stdin.buffer if first_line is None else chain((first_line,), sys.stdin.buffer)
+    for line in lines:
         msg = json.loads(line)
         if "id" not in msg:
             continue

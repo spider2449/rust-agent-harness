@@ -73,7 +73,54 @@ $env:RAH_MAYA_PORT_NAME = 'rahMaya2023'
 
 面與邊的索引從 0 開始，每次最多 64 個。擠出與倒角保留目前的選取，並回傳網格路徑與 Maya 建立的 construction history。共用該 mesh shape 的 instances 會一併更新。這些操作參考 [PatrickPalmer/MayaMCP](https://github.com/PatrickPalmer/MayaMCP)。
 
+## UV 檢查
+
+| 工具 | 輸入範例 | 用途 |
+| --- | --- | --- |
+| `maya.uv_info` | `{"node":"box"}` | 分頁列出指定網格實例可用的 UV set、各 set 的 UV 與 shell 數量，以及目前使用的 set。 |
+| `maya.uv_check` | `{"node":"box","uv_set":"map1","tile_u":1,"tile_v":0}` | 回報缺少 UV、無效座標、零面積、超出指定 tile 或重疊的面。每筆包含從 0 開始的面索引和問題類型。 |
+
+省略 `uv_set` 時使用網格目前的 UV set。tile 預設為 `(0, 0)`，覆蓋 U、V 各自的 0 到 1 範圍，邊界也算在 tile 內。`(1, 0)` 對應 UDIM 1002。`uv_check` 的問題總數涵蓋整個網格，`items` 可用 `offset` 和 `limit` 翻頁。重疊判斷使用 Maya 內建工具，適用於目前的 UV set。指定其他 set 時，`overlap_status` 回傳 `requires_current_uv_set`，重疊數為 `null`。 [Autodesk polyUVOverlap 文件](https://help.autodesk.com/cloudhelp/2023/ENU/Maya-Tech-Docs/CommandsPython/polyUVOverlap.html)
+
+## 蒙皮診斷
+
+| 工具 | 輸入範例 | 用途 |
+| --- | --- | --- |
+| `maya.skin_info` | `{"node":"characterMesh"}` | 列出網格的 skinCluster。只有一個結果時，自動讀取該 cluster 的設定，並分頁列出影響物件的完整 DAG 路徑。 |
+| `maya.skin_check` | `{"node":"characterMesh","max_influences":4}` | 檢查已綁定頂點的權重，回報零權重、總和與 1 相差超過 `0.00001`、無效權重，或正權重影響數超限的頂點。 |
+| `maya.skin_weights` | `{"node":"characterMesh","vertex":12}` | 用 `skin_check` 回傳的頂點索引查明細。回傳權重總和，並按權重由高到低分頁列出非零權重與影響物件的完整 DAG 路徑。 |
+| `maya.skin_normalize_preview` | `{"node":"characterMesh","vertices":[12,19]}` | 唯讀預覽最多 64 個指定頂點的正規化。`vertices` 回傳各頂點的狀態與前後總和，`items` 可分頁查看非零權重的前後數值。 |
+| `maya.skin_normalize_apply` | 傳入原先預覽的 `node`、`vertices`、`preview_id`，有指定 `skin_cluster` 時也一併傳入。 | 寫入目前仍相符的預覽。整批套用可用一次 Maya Undo 復原。 |
+| `maya.skin_prune_preview` | `{"node":"characterMesh","vertices":[12,19],"max_influences":4}` | 唯讀預覽超限頂點的裁剪。`vertices` 列出前後影響數，`items` 列出前後權重，`after: 0` 表示該影響權重會被移除。 |
+| `maya.skin_prune_apply` | 傳入裁剪預覽的 `node`、`vertices`、`preview_id`，有指定 `skin_cluster` 或 `max_influences` 時也一併傳入。 | 寫入仍相符的裁剪預覽。整批裁剪可用一次 Maya Undo 復原。 |
+
+網格有多個 skinCluster 時，用 `skin_cluster` 指定要檢查的名稱。省略 `max_influences` 時沿用 cluster 的 `maxInfluences` 設定。診斷讀取儲存的權重，Maya 在 Post 模式會於變形時計算正規化權重。`items` 可以分頁，每筆結果包含 cluster 上的頂點索引、權重總和與正權重的影響數。問題總數涵蓋全部已綁定的頂點。 [Autodesk MFnSkinCluster 參考](https://help.autodesk.com/cloudhelp/2023/ENU/MAYA-API-REF/cpp_ref/class_m_fn_skin_cluster.html) · [Maya 權重正規化模式](https://help.autodesk.com/cloudhelp/2023/ENU/Maya-CharacterAnimation/files/GUID-2E292C8A-388A-4E77-B42D-165F1C9E1E5F.htm)
+
+正規化預覽保留已鎖定的影響權重，依現有比例縮放未鎖定的權重，使總和為 1。零權重、負值、非有限數值、未綁定頂點和鎖定權重無法湊足總和的情況，都會回傳原因。可用 `offset`、`limit` 翻閱權重明細，每頁都附上全部指定頂點的摘要。 [Maya skinCluster 權重鎖定](https://help.autodesk.com/cloudhelp/2024/ENU/Maya-Tech-Docs/Nodes/skinCluster.html)
+
+套用是一項寫入操作，需要 Maya Undo 處於啟用狀態，而且全部指定頂點的預覽狀態須為 `ready` 或 `unchanged`。套用前會核對場景、綁定目標、指定頂點的原始權重與影響物件的鎖定狀態。權重或鎖定發生變動後，請重新取得 `preview_id`。 [Maya Undo 文件](https://help.autodesk.com/cloudhelp/2025/ENU/Maya-Tech-Docs/CommandsPython/undoInfo.html)
+
+裁剪預覽優先保留有正權重的鎖定影響物件，再以權重由高到低填滿剩餘名額。同權重時依完整 DAG 路徑排序。保留的未鎖定權重按原比例縮放，已在上限內的頂點維持原值。鎖定影響數已超限，或裁剪後沒有可分配剩餘權重的影響物件時，會逐頂點回報原因。省略 `max_influences` 時使用該 skinCluster 的設定。裁剪套用會一併核對有效的影響數上限及預覽類型。 [Maya 影響數與權重鎖定](https://help.autodesk.com/cloudhelp/2023/ENU/Maya-CharacterAnimation/files/GUID-9B2EF2CB-25AF-431D-8A53-62311A08B9ED.htm)
+
+## 出檔前檢查
+
+用 `maya.asset_preflight {"node":"characterMesh","skin_mode":"required","max_influences":4}` 一次檢查網格的 UV 和蒙皮。也可指定 `uv_set`、`tile_u`、`tile_v` 和 `skin_cluster`。`skin_mode` 預設為 `auto`，適用於靜態網格。角色網格可用 `required` 把缺少 skinCluster 列為問題。
+
+`uv` 和 `skin` 各自回傳問題總數與範例，`limit` 控制每項檢查的範例數。`status` 回傳 `passed`、`issues_found` 或 `incomplete`。`complete` 會標明檢查是否完整，即使已經找到其他問題。檢查非目前使用的 UV set 時，重疊檢查仍需另行確認。網格有多個 skinCluster 時，請指定其中一個。完整的問題清單可用 `maya.uv_check` 和 `maya.skin_check` 分頁查看。
+
+用 `maya.export_fbx {"node":"characterMesh","file":"C:/work/character.fbx","skin_mode":"required"}` 匯出一個網格。工具在同一次呼叫中重新執行 UV 與蒙皮檢查，結果為 `passed` 才寫檔。支援靜態網格，以及使用單一 skinCluster 和骨節影響物件的蒙皮網格。會按需載入 Maya 隨附的 FBX 外掛，匯出網格及蒙皮所需的骨節。請指定既有目錄下的新 `.fbx` 檔名。工具會暫存匯出結果，完成後才移至目的路徑，並還原 Maya 選取與 FBX 匯出設定。 [Autodesk FBX 匯出命令](https://help.autodesk.com/cloudhelp/2024/ENU/Maya-Interoperability/files/GUID-6CCE943A-2ED4-4CEE-96D4-9CB19C28F4E0.htm)
+
+批次作業可用 `maya.asset_preflight_batch {"assets":[{"node":"crate"},{"node":"characterMesh","skin_mode":"required"}]}`，或用 `maya.export_fbx_batch {"assets":[{"node":"crate","file":"C:/work/crate.fbx"},{"node":"characterMesh","file":"C:/work/character.fbx","skin_mode":"required"}]}`。每次最多 16 個資產，每個項目可各自指定 UV 和蒙皮選項。結果按照輸入順序回傳，並附上各狀態的總數。每個資產的 UV 和蒙皮各保留最多 5 筆問題範例，問題總數仍涵蓋完整檢查。共用目的檔的項目會全部被拒絕，其餘項目照常處理。
+
 ## 開發與測試自己的 Maya 外掛
+
+要在操作後檢查控制器、材質或模型，用 `maya.capture_viewport {}` 擷取目前的 Maya 3D 視口。可傳入 `{"panel":"modelPanel4","max_size":512}` 指定面板與影像長邊上限。預設上限是 768 像素，縮放會保留比例。工具回傳 PNG、相機和尺寸，不需儲存場景。Web UI 和支援影像的模型可直接讀取圖片。請在 Maya 桌面版的可見視口上使用，`mayapy` standalone 沒有可擷取的視口。
+
+外掛載入失敗時，可用 `maya.doctor {"plugin":"C:/work/rah_hello.py","module":"my_dependency"}` 查安裝、連線和相依模組。兩個欄位都可省略。工具會列出找到的 Maya 和 `mayapy`、目前 Windows 工作階段的 Maya 程序，以及連接埠狀態。已有連線時，會回報實際的 Maya、API 和 Python 版本、指定外掛檔案的載入狀態，以及頂層 Python 模組是已載入、可由標準搜尋路徑找到、找不到或被 `sys.modules` 阻擋。診斷無需啟動 Maya、載入外掛或匯入指定模組。找到模組後，仍要在目標版本中測試實際匯入與載入。
+
+用 `maya.api_help {"symbol":"MFnPlugin"}` 查已連線 Maya 的 Python API 2.0 類別說明和公開成員。要查特定方法，傳入 `{"symbol":"MFnPlugin.registerCommand"}`。可用 `module` 選擇 `OpenMayaAnim`、`OpenMayaRender` 或 `OpenMayaUI`，預設為 `OpenMaya`。工具會回傳 Maya 版本與對應的 Autodesk API 參考連結。查 `maya.cmds` 的旗標時，用 `maya.help`。
+
+可以先用 `maya.validate_python {"python":"def initializePlugin(plugin):\n    pass"}` 檢查原始碼。工具在 RAH 的 Python 程序編譯原始碼，回傳 `valid`、`python_version`，以及錯誤訊息和起訖行列。這一步無需開啟 Maya。外掛的 API 相容性、載入與行為仍由目標版本的 `mayapy` 驗證。
 
 1. 呼叫 `maya.plugin_guide {}` 取得 Python API 2.0 指令外掛範本，將 `python_source` 存成該工具回傳的檔名。已有外掛時，直接使用你要驗證的檔案。
 2. 呼叫 `maya.plugin_guide {"topic":"standalone"}` 並儲存回傳的 `test_maya_plugin.py`。把測試中的指令、輸入與預期結果換成你的外掛行為。範本會用絕對路徑載入，核對載入來源，驗證指令註冊與實際回傳，再卸載外掛。
@@ -91,7 +138,7 @@ $env:RAH_MAYA_PORT_NAME = 'rahMaya2023'
 
 ## 驗證 RAH 的 Maya 工具
 
-本目錄的整合測試使用獨立的 Maya standalone 場景與臨時命名連接埠，無需模型。把 `$mayapy` 設成 Maya 2023 或 2025 的 `mayapy` 路徑後，可分別執行下列命令。
+本目錄的整合測試使用獨立的 Maya standalone 場景與暫時的本機迴路連接埠，無需模型。把 `$mayapy` 設成 Maya 2023 或 2025 的 `mayapy` 路徑後，可分別執行下列命令。
 
 ```powershell
 & $mayapy -B plugins/tools-maya/test_maya.py

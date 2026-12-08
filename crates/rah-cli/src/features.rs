@@ -101,13 +101,29 @@ pub const FEATURES: [Feature; 15] = [
         argument_key: None,
         tools: &[
             ("maya.plugin_guide", "read"),
+            ("maya.validate_python", "read"),
             ("maya.locate", "read"),
+            ("maya.doctor", "read"),
             ("maya.session", "read"),
+            ("maya.capture_viewport", "read"),
             ("maya.list", "read"),
             ("maya.inspect", "read"),
             ("maya.scene_info", "read"),
             ("maya.scene_nodes", "read"),
             ("maya.mesh_info", "read"),
+            ("maya.uv_info", "read"),
+            ("maya.uv_check", "read"),
+            ("maya.skin_info", "read"),
+            ("maya.skin_check", "read"),
+            ("maya.asset_preflight", "read"),
+            ("maya.asset_preflight_batch", "read"),
+            ("maya.export_fbx", "write"),
+            ("maya.export_fbx_batch", "write"),
+            ("maya.skin_weights", "read"),
+            ("maya.skin_normalize_preview", "read"),
+            ("maya.skin_normalize_apply", "write"),
+            ("maya.skin_prune_preview", "read"),
+            ("maya.skin_prune_apply", "write"),
             ("maya.get_attribute", "read"),
             ("maya.group_nodes", "write"),
             ("maya.reparent_node", "write"),
@@ -123,6 +139,7 @@ pub const FEATURES: [Feature; 15] = [
             ("maya.select", "write"),
             ("maya.plugin_status", "read"),
             ("maya.help", "read"),
+            ("maya.api_help", "read"),
             ("maya.create", "write"),
             ("maya.move", "write"),
             ("maya.rotate", "write"),
@@ -313,6 +330,13 @@ fn dcc_python() -> std::path::PathBuf {
 }
 
 fn maya_launch() -> Value {
+    // Read the bundled source from initialize so the Windows command line stays small.
+    let bootstrap = "import json, sys\n\
+                     first = sys.stdin.buffer.readline()\n\
+                     source = json.loads(first)['params']['config']['source']\n\
+                     namespace = {'__name__': 'rah_maya'}\n\
+                     exec(compile(source, 'rah_maya.py', 'exec'), namespace)\n\
+                     namespace['run'](first)";
     serde_json::json!({
         "program": dcc_python(),
         "call_timeout_ms": 150000,
@@ -320,8 +344,11 @@ fn maya_launch() -> Value {
                         "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "USERNAME", "USERDOMAIN",
                         "RAH_MAYA_EXE", "RAH_MAYA_PORT_NAME", "MAYA_LOCATION", "MAYA_APP_DIR",
                         "MAYA_MODULE_PATH", "ADSKFLEX_LICENSE_FILE"],
-        "args": ["-I", "-B", "-c", include_str!("../../../plugins/tools-maya/rah_maya.py")],
-        "plugin": {"scene_tools": include_str!("../../../plugins/tools-maya/scene_tools.py")},
+        "args": ["-I", "-B", "-c", bootstrap],
+        "plugin": {
+            "source": include_str!("../../../plugins/tools-maya/rah_maya.py"),
+            "scene_tools": include_str!("../../../plugins/tools-maya/scene_tools.py"),
+        },
     })
 }
 
@@ -643,14 +670,25 @@ mod tests {
             .find(|p| p.id.as_deref() == Some("tools-maya"))
             .unwrap();
         assert_eq!(maya.kind, crate::PROCESS_PLUGIN);
+        assert!(maya.config["plugin"]["source"].is_string());
         assert!(maya.config["plugin"]["scene_tools"].is_string());
         assert_eq!(policy(&distribution)["tools"]["maya.plugin_guide"], "read");
+        assert_eq!(
+            policy(&distribution)["tools"]["maya.validate_python"],
+            "read"
+        );
         assert_eq!(policy(&distribution)["tools"]["maya.session"], "read");
         assert_eq!(policy(&distribution)["tools"]["maya.inspect"], "read");
         assert_eq!(policy(&distribution)["tools"]["maya.select"], "write");
         assert_eq!(policy(&distribution)["tools"]["maya.rotate"], "write");
         assert_eq!(policy(&distribution)["tools"]["maya.scale"], "write");
         assert_eq!(policy(&distribution)["tools"]["maya.plugin_status"], "read");
+        assert_eq!(policy(&distribution)["tools"]["maya.api_help"], "read");
+        assert_eq!(policy(&distribution)["tools"]["maya.doctor"], "read");
+        assert_eq!(
+            policy(&distribution)["tools"]["maya.capture_viewport"],
+            "read"
+        );
         assert_eq!(policy(&distribution)["tools"]["maya.eval_mel"], "execute");
         assert_eq!(
             policy(&distribution)["tools"]["maya.eval_python"],
@@ -662,6 +700,15 @@ mod tests {
             "scene_info",
             "scene_nodes",
             "mesh_info",
+            "uv_info",
+            "uv_check",
+            "skin_info",
+            "skin_check",
+            "asset_preflight",
+            "asset_preflight_batch",
+            "skin_weights",
+            "skin_normalize_preview",
+            "skin_prune_preview",
             "get_attribute",
             "materials",
             "keyframes",
@@ -670,6 +717,10 @@ mod tests {
         }
         for name in [
             "group_nodes",
+            "export_fbx",
+            "export_fbx_batch",
+            "skin_normalize_apply",
+            "skin_prune_apply",
             "reparent_node",
             "extrude_faces",
             "bevel_edges",
