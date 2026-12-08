@@ -357,6 +357,9 @@ pub(crate) struct Preferences {
     /// Layout of the side panel.
     #[serde(default, skip_serializing_if = "SidePanel::is_empty")]
     side: SidePanel,
+    /// Show changed files as an expandable directory tree in Source Control.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    git_tree_view: bool,
     /// Wrap long lines in the file viewer and in the activity log: one
     /// switch in the UI, which also writes `wrap_activity` (kept so older
     /// pages and stored preferences still read).

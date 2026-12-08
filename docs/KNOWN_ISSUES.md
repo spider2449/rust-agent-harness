@@ -4,6 +4,12 @@ Open problems that are not fixed yet, with what is known about them, so work
 can continue on another machine. Remove an entry when it is fixed, and say
 in the commit which entry it closes.
 
+## Web browser smoke test expects an old slash-command count
+
+On 2026-12-08, `the_web_ui_works_in_a_real_browser` stopped at the slash-menu
+assertion. The test expects 11 commands and Chrome shows 12, including `/btw`
+added in `6ffeeacf`. The failure prevents later smoke test steps from running.
+
 ## Web DCC feature test needs Python on Windows
 
 On 2026-11-21, `dcc_switch_mounts_and_remembers_the_embedded_plugin`

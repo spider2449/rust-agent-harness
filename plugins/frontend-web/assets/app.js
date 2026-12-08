@@ -2066,6 +2066,7 @@ function resetFiles() {
   renderFile();
   git.loaded = false;
   git.collapsed.clear();
+  git.collapsedDirs.clear();
   renderGit();
   if (panelShown("files")) {
     loadDir("").catch(treeError);
@@ -2432,12 +2433,15 @@ function renderFile() {
 // ---- Source control ---------------------------------------------------------
 
 // The Git state under the file tree, read-only: per repository (the root's,
-// and the ones in folders below it), the branch and the changed files,
-// grouped by folder. A repository is `{path, branch, changes, truncated}` or
+// and the ones in folders below it), the branch and the changed files.
+// A repository is `{path, branch, changes, truncated}` or
 // `{path, error}`; `path` is its folder ("" for the root). Paths are
 // untrusted text.
 // `focus` is the repository the user last worked with ("" for the root).
-const git = { loaded: false, loading: null, repos: [], error: null, signature: null, collapsed: new Set(), focus: null };
+const git = {
+  loaded: false, loading: null, repos: [], error: null, signature: null, focus: null,
+  collapsed: new Set(), collapsedDirs: new Set(),
+};
 
 const STATUS_NAMES = {
   M: "modified", A: "added", D: "deleted", R: "renamed", C: "copied", T: "type changed", U: "untracked", "!": "conflicted",
@@ -2468,7 +2472,7 @@ function branchLabel(branch) {
   return branch && branch !== "(detached)" ? `⎇ ${branch}` : branch ? "⎇ detached" : "";
 }
 
-function changeItem(change, nested, repo) {
+function changeItem(change, depth, repo) {
   const item = el("li", "change");
   const button = el("button");
   button.type = "button";
@@ -2477,7 +2481,7 @@ function changeItem(change, nested, repo) {
   if (files.current === opens) button.classList.add("open-file");
   const name = STATUS_NAMES[change.status] || change.status;
   button.title = `${change.path}\n${name}${change.staged ? " (staged)" : ""}${change.orig ? `\nfrom ${change.orig}` : ""}`;
-  button.style.setProperty("--depth", nested ? 1 : 0);
+  button.style.setProperty("--depth", depth);
   button.append(
     el("span", "change-name", folderName(change.path)),
     el("span", `badge-status status-${change.status === "!" ? "conflict" : change.status}`, change.status),
@@ -2488,10 +2492,9 @@ function changeItem(change, nested, repo) {
   return item;
 }
 
-// One repository's changed files: one row per folder (relative to the
-// repository), then its files; files at the repository's root come last.
-function changeRows(repo) {
-  if (repo.error) return [el("li", "note", repo.error)];
+// Git returns workspace-relative paths. Display each repo from its own root,
+// and keep the original paths for the file and diff requests.
+function changeFolders(repo) {
   const prefix = repo.path ? `${repo.path}/` : "";
   const folders = new Map();
   for (const change of repo.changes) {
@@ -2501,6 +2504,10 @@ function changeRows(repo) {
     if (!folders.has(folder)) folders.set(folder, []);
     folders.get(folder).push(change);
   }
+  return folders;
+}
+
+function changeList(repo, folders) {
   const names = [...folders.keys()].sort((a, b) => (!a ? 1 : !b ? -1 : a.localeCompare(b)));
   const rows = [];
   for (const folder of names) {
@@ -2509,8 +2516,64 @@ function changeRows(repo) {
       row.title = folder;
       rows.push(row);
     }
-    for (const change of folders.get(folder)) rows.push(changeItem(change, !!folder, repo.path));
+    for (const change of folders.get(folder)) rows.push(changeItem(change, folder ? 1 : 0, repo));
   }
+  return rows;
+}
+
+function changeTree(repo, folders) {
+  const root = { path: "", dirs: new Map() };
+  for (const path of folders.keys()) {
+    if (!path) continue;
+    let parent = root;
+    for (const name of path.split("/")) {
+      if (!parent.dirs.has(name)) {
+        const path = parent.path ? `${parent.path}/${name}` : name;
+        parent.dirs.set(name, { path, dirs: new Map() });
+      }
+      parent = parent.dirs.get(name);
+    }
+  }
+
+  function rows(parent, depth) {
+    const dirs = [...parent.dirs].sort(([a], [b]) => a.localeCompare(b));
+    const items = dirs.map(([name, dir]) => {
+      const key = JSON.stringify([repo, dir.path]);
+      const item = el("li", "dir change-directory");
+      const button = el("button");
+      button.type = "button";
+      button.title = dir.path;
+      button.style.setProperty("--depth", depth);
+      const caret = el("span", "caret");
+      caret.setAttribute("aria-hidden", "true");
+      button.append(caret, el("span", "change-name", name));
+      const children = el("ul");
+      children.append(...rows(dir, depth + 1));
+      function showChildren(open) {
+        button.setAttribute("aria-expanded", String(open));
+        caret.textContent = open ? "▾" : "▸";
+        children.hidden = !open;
+      }
+      showChildren(!git.collapsedDirs.has(key));
+      button.addEventListener("click", () => {
+        const open = children.hidden;
+        if (open) git.collapsedDirs.delete(key);
+        else git.collapsedDirs.add(key);
+        showChildren(open);
+      });
+      item.append(button, children);
+      return item;
+    });
+    for (const change of folders.get(parent.path) || []) items.push(changeItem(change, depth, repo));
+    return items;
+  }
+  return rows(root, 0);
+}
+
+function changeRows(repo) {
+  if (repo.error) return [el("li", "note", repo.error)];
+  const folders = changeFolders(repo);
+  const rows = state.prefs.git_tree_view ? changeTree(repo.path, folders) : changeList(repo.path, folders);
   if (!rows.length) rows.push(el("li", "note", "No changes"));
   if (repo.truncated) rows.push(el("li", "note", "…more changes not shown"));
   return rows;
@@ -2591,6 +2654,7 @@ function otherFolderSection(folder) {
 }
 
 function renderGit() {
+  $("git-tree-view").setAttribute("aria-pressed", String(Boolean(state.prefs.git_tree_view)));
   const others = workspaceFolders().filter((folder) => !folder.active);
   const several = git.repos.length > 1 || others.length > 0;
   const header = $("git-branch");
@@ -4224,6 +4288,11 @@ async function start() {
   applyActivityFold();
   $("activity-clear").addEventListener("click", () => $("activity").replaceChildren());
   setupLayout();
+  $("git-tree-view").addEventListener("click", () => {
+    state.prefs.git_tree_view = !state.prefs.git_tree_view;
+    savePrefs();
+    renderGit();
+  });
   $("git-refresh").addEventListener("click", () => loadGit());
   renderFile();
   renderGit();

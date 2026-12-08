@@ -2281,18 +2281,14 @@ async fn several_repositories_get_a_section_each_in_the_browser() {
         assert!(output.status.success(), "git {args:?}: {output:?}");
     };
     for (dir, branch) in [("api", "main"), ("web", "trunk")] {
-        std::fs::create_dir_all(workspace.join(dir).join("src")).unwrap();
+        std::fs::create_dir_all(workspace.join(dir).join("src/core")).unwrap();
         git(dir, &["init", "-q", "-b", branch]);
-        std::fs::write(workspace.join(dir).join("src").join("lib.rs"), "one\n").unwrap();
+        std::fs::write(workspace.join(dir).join("src/core/lib.rs"), "one\n").unwrap();
         git(dir, &["add", "."]);
         git(dir, &["commit", "-q", "-m", "first commit"]);
     }
-    std::fs::write(
-        workspace.join("api").join("src").join("lib.rs"),
-        "one\ntwo\n",
-    )
-    .unwrap();
-    std::fs::write(workspace.join("web").join("notes.txt"), "draft").unwrap();
+    std::fs::write(workspace.join("api/src/core/lib.rs"), "one\ntwo\n").unwrap();
+    std::fs::write(workspace.join("web/src/notes.txt"), "draft").unwrap();
 
     let browser = Browser::launch(PathBuf::from(program), "web-browser-repos");
     let mut page = browser.page().await;
@@ -2318,16 +2314,49 @@ async fn several_repositories_get_a_section_each_in_the_browser() {
         "a section per repository",
         "[...document.querySelectorAll('#git-body .repo-name')].map((n) => n.textContent).join() === 'api,web' && \
          [...document.querySelectorAll('#git-body summary .git-branch')].map((n) => n.textContent).join() === '⎇ main,⎇ trunk' && \
-         !!changeButton('api/src/lib.rs') && !!changeButton('web/notes.txt') && \
+         !!changeButton('api/src/core/lib.rs') && !!changeButton('web/src/notes.txt') && \
          byId('git-branch').textContent === ''",
     )
     .await;
+    page.eval("byId('git-tree-view').click(); true").await;
+    assert_eq!(
+        page.eval(
+            "[byId('git-tree-view').getAttribute('aria-pressed'), \
+             changeButton('api/src/core/lib.rs').closest('.change-directory').firstElementChild.title, \
+             [...document.querySelectorAll('#git-body .changes > .change-directory > button')].map((b) => b.title)]",
+        )
+        .await,
+        json!(["true", "src/core", ["src", "src"]]),
+    );
+    page.eval(
+        "document.querySelector('#git-body .change-directory > button').click(); \
+         byId('git-refresh').click(); loadGit().then(() => true)",
+    )
+    .await;
+    assert_eq!(
+        page.eval(
+            "[shown(changeButton('api/src/core/lib.rs')), shown(changeButton('web/src/notes.txt'))]"
+        )
+        .await,
+        json!([false, true]),
+    );
+    page.eval("byId('git-tree-view').click(); true").await;
+    assert_eq!(
+        page.eval("shown(changeButton('api/src/core/lib.rs')) && !document.querySelector('#git-body .change-directory')")
+            .await,
+        true,
+    );
+    page.eval(
+        "byId('git-tree-view').click(); \
+         document.querySelector('#git-body .change-directory > button').click(); true",
+    )
+    .await;
     // A change opens its diff, read in its own repository.
-    page.eval("changeButton('api/src/lib.rs').click(); true")
+    page.eval("changeButton('api/src/core/lib.rs').click(); true")
         .await;
     page.wait(
         "the diff",
-        "document.querySelector('#file-tabs .file-tab.current')?.dataset.key === 'diff:api/src/lib.rs' && \
+        "document.querySelector('#file-tabs .file-tab.current')?.dataset.key === 'diff:api/src/core/lib.rs' && \
          [...byId('file-view').querySelectorAll('.tok-inserted')].some((s) => s.textContent === '+two')",
     )
     .await;
@@ -2341,11 +2370,22 @@ async fn several_repositories_get_a_section_each_in_the_browser() {
     )
     .await;
     // A file of the other repository makes the status line follow it.
-    page.eval("closeBranchMenu(); changeButton('web/notes.txt').click(); true")
+    page.eval("closeBranchMenu(); changeButton('web/src/notes.txt').click(); true")
         .await;
     page.wait(
         "the second repository's branch in the status line",
-        "byId('status-git').textContent === '⎇ trunk · web ● 1'",
+        "byId('status-git').textContent === '⎇ trunk · web ● 1' && byId('file-view').textContent.includes('draft')",
+    )
+    .await;
+    page.wait(
+        "the saved Git view",
+        "api('/preferences').then((p) => p.git_tree_view === true)",
+    )
+    .await;
+    page.call("Page.reload", json!({})).await;
+    page.wait(
+        "the reloaded Git view",
+        "connected() && byId('git-tree-view').getAttribute('aria-pressed') === 'true'",
     )
     .await;
 }

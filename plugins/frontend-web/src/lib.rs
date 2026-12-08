@@ -45,7 +45,7 @@
 //!   (ADR 0067; see [`settings`]). A reply says `remembered`, and why not in
 //!   `remember_error`.
 //!   `GET|PUT /api/preferences {raw_markdown, folders, recent_workspaces,
-//!   side, layout, wrap_files, wrap_activity, theme}` keeps the UI's
+//!   side, layout, git_tree_view, wrap_files, wrap_activity, theme}` keeps the UI's
 //!   preferences in `storage`, for every browser.
 //! - With an `admin` service: `GET /api/features` lists the distribution's
 //!   features (`{name, summary, enabled}`) and `PUT /api/features/{name}
