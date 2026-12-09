@@ -2,6 +2,7 @@
 name = "rah-plugin-scheduler-basic"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Scheduler plugin: background and repeating turns, and subagents through agent.delegate"
 
 [dependencies]

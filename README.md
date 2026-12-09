@@ -151,3 +151,8 @@ development machine are in [Known issues](docs/KNOWN_ISSUES.md).
 
 Read [AGENTS.md](AGENTS.md) before changing code. It defines the kernel,
 plugin and trust rules for `master`.
+
+## License
+
+RAH is available under either the [MIT License](LICENSE-MIT) or the
+[Apache License, Version 2.0](LICENSE-APACHE), at your option.

@@ -2,6 +2,7 @@
 name = "rah-plugin-tool-input-repair"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Repairs tool call arguments that are one unambiguous step away from valid for the tool's input schema"
 
 [dependencies]

@@ -2,6 +2,7 @@
 name = "rah-plugin-tools-web-search"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Keyless web plugin: `web.search` over DuckDuckGo, Bing and SearXNG with failover, and guarded `web.fetch`"
 
 [dependencies]

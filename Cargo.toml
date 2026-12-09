@@ -46,6 +46,7 @@ resolver = "3"
 [workspace.package]
 version = "0.45.48"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 async-stream = "0.3"

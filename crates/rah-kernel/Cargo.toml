@@ -2,6 +2,7 @@
 name = "rah-kernel"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "RAH plugin kernel: lifecycle, typed services, hooks, events and scoped resources"
 
 [dependencies]

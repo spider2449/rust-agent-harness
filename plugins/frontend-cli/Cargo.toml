@@ -2,6 +2,7 @@
 name = "rah-plugin-frontend-cli"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Terminal REPL frontend plugin"
 
 [dependencies]

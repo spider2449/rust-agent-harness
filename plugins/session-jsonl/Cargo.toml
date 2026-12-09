@@ -2,6 +2,7 @@
 name = "rah-plugin-session-jsonl"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Append-only JSONL session log plugin with fork and replay"
 
 [dependencies]

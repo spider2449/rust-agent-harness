@@ -51,6 +51,7 @@ bin=$prefix/bin
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 apps=$data/applications
 icon_dir=$data/icons/hicolor/scalable/apps
+license_dir=$prefix/share/licenses/rah
 
 if [ "$uninstall" = 1 ]; then
     if command -v cargo >/dev/null 2>&1; then
@@ -58,6 +59,8 @@ if [ "$uninstall" = 1 ]; then
         cargo uninstall rah-cli rah-desktop --root "$prefix" >/dev/null 2>&1 || true
     fi
     rm -f "$bin/rah" "$bin/rah-web" "$bin/rah-desktop"
+    rm -f "$license_dir/LICENSE-MIT" "$license_dir/LICENSE-APACHE"
+    rmdir "$license_dir" 2>/dev/null || true
     rm -f "$apps/rah-web.desktop" "$apps/rah-desktop.desktop" "$icon_dir/rah.svg"
     if [ "$purge" = 1 ]; then
         rm -rf "${RAH_HOME:-$HOME/.rah}"
@@ -71,12 +74,14 @@ fi
 # Where the files to install come from.
 if [ -x "$here/bin/rah" ]; then
     mode=bundle
+    license_src=$here
     launcher=$here/bin/rah-web
     desktop_src=$here/share/applications
     icon_src=$here/share/icons/hicolor/scalable/apps/rah.svg
 elif [ -f "$here/../Cargo.toml" ]; then
     mode=source
     repo=$(cd "$here/.." && pwd)
+    license_src=$repo
     launcher=$repo/packaging/linux/rah-web
     desktop_src=$repo/packaging/linux
     icon_src=$repo/plugins/frontend-web/assets/logo.svg
@@ -101,6 +106,8 @@ else
     fi
 fi
 if [ "$only" != desktop ]; then install -m 755 "$launcher" "$bin/rah-web"; fi
+mkdir -p "$license_dir"
+install -m 644 "$license_src/LICENSE-MIT" "$license_src/LICENSE-APACHE" "$license_dir/"
 
 if [ "$menu" = 1 ]; then
     mkdir -p "$apps" "$icon_dir"

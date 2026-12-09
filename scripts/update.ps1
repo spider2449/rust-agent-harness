@@ -214,6 +214,8 @@ if ($Source -eq "release") {
     $unpacked = Join-Path $work "rah"
     Expand-Archive -LiteralPath $zip -DestinationPath $unpacked
     $files = "rah.exe", "rah-desktop.exe", "rah-web.ps1", "rah.ico", "README.md" | ForEach-Object { Join-Path $unpacked $_ }
+    # Older release archives do not contain RAH license files.
+    $files += @("LICENSE-MIT", "LICENSE-APACHE" | ForEach-Object { Join-Path $unpacked $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
     $LspRuntime = Find-UpdateRuntime '' @((Join-Path $unpacked 'lsp-runtime')) 'Lsp'
     $GraphifyRuntime = Find-UpdateRuntime '' @((Join-Path $unpacked 'graphify-runtime')) 'Graphify'
 } else {
@@ -242,7 +244,9 @@ if ($Source -eq "release") {
         (Join-Path $release "rah-desktop.exe"),
         (Join-Path $repo "packaging\windows\rah-web.ps1"),
         (Join-Path $repo "packaging\windows\rah.ico"),
-        (Join-Path $repo "README.md")
+        (Join-Path $repo "README.md"),
+        (Join-Path $repo "LICENSE-MIT"),
+        (Join-Path $repo "LICENSE-APACHE")
     )
 }
 foreach ($file in $files) {

@@ -58,7 +58,7 @@ install -m 755 "$repo/packaging/linux/rah-web" "$stage/bin/"
 install -m 644 "$repo/packaging/linux/rah-web.desktop.in" "$repo/packaging/linux/rah-desktop.desktop.in" "$stage/share/applications/"
 install -m 644 "$repo/plugins/frontend-web/assets/logo.svg" "$stage/share/icons/hicolor/scalable/apps/rah.svg"
 install -m 755 "$repo/scripts/install.sh" "$stage/install.sh"
-install -m 644 "$repo/README.md" "$stage/README.md"
+install -m 644 "$repo/README.md" "$repo/LICENSE-MIT" "$repo/LICENSE-APACHE" "$stage/"
 if [ -n "$graphify_runtime" ]; then
     "$release/rah" graphify install --help | grep -q -- '--runtime-dir' || { echo 'Rebuild RAH with bundled-runtime support' >&2; exit 1; }
     cp -R "$graphify_runtime" "$stage/bin/graphify-runtime"

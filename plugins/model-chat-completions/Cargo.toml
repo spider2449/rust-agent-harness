@@ -2,6 +2,7 @@
 name = "rah-plugin-model-chat-completions"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "OpenAI-compatible Chat Completions model plugin: model-chat-completions (DeepSeek, Ollama, vLLM, llama-server)"
 
 [dependencies]

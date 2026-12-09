@@ -39,6 +39,8 @@ Source: "{#StageDir}\rah-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\rah-web.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\rah.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 #if FileExists(AddBackslash(StageDir) + "graphify-runtime\runtime.json")
 Source: "{#StageDir}\graphify-runtime\*"; DestDir: "{app}\graphify-runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
 #endif

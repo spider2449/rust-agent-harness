@@ -2,6 +2,7 @@
 name = "rah-plugin-storage-fs"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Storage plugin: the namespaced key-value store as one file per entry"
 
 [dependencies]

@@ -2,6 +2,7 @@
 name = "rah-plugin-ui-layout-config"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Places the Web UI's panels as its configuration says (ADR 0062)"
 
 [dependencies]

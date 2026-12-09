@@ -2,6 +2,7 @@
 name = "rah-plugin-model-responses"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Responses API model plugins: model-openai and model-llamacpp"
 
 [dependencies]

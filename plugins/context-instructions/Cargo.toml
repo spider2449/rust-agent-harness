@@ -2,6 +2,7 @@
 name = "rah-plugin-context-instructions"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Context plugin: the workspace's instruction file (AGENTS.md) and configured text files for the model"
 
 [dependencies]

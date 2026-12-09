@@ -2,6 +2,7 @@
 name = "rah-plugin-frontend-web"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Web frontend plugin: loopback HTTP and WebSocket API with an embedded Web UI"
 
 [dependencies]

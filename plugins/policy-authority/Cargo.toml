@@ -2,6 +2,7 @@
 name = "rah-plugin-policy-authority"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Fail-closed tool policy plugin: host-assigned permissions, Allow / Deny / Ask"
 
 [dependencies]

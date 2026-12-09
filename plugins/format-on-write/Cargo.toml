@@ -2,6 +2,7 @@
 name = "rah-plugin-format-on-write"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Runs the project's code formatter on files that write tools changed"
 
 [dependencies]

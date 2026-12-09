@@ -2,6 +2,7 @@
 name = "rah-plugin-telemetry-log"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Telemetry plugin: records turn, model request and tool timings and token usage as JSONL"
 
 [dependencies]

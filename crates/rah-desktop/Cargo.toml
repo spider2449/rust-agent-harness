@@ -2,6 +2,7 @@
 name = "rah-desktop"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "RAH in a native window: the `rah` distribution with the Web UI of frontend-web in a WebView"
 
 [[bin]]

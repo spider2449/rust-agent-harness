@@ -2,6 +2,7 @@
 name = "rah-plugin-loop-plan"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Plan-and-execute agent loop: plans the turn, then runs each step as a bounded model and tool loop"
 
 [dependencies]

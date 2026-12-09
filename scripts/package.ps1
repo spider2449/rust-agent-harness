@@ -148,7 +148,7 @@ New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item (Join-Path $release "rah.exe"), (Join-Path $release "rah-desktop.exe") -Destination $stage
 Copy-Item (Join-Path $repo "packaging\windows\rah-web.ps1") -Destination $stage
 Copy-Item (Join-Path $repo "packaging\windows\rah.ico") -Destination $stage
-Copy-Item (Join-Path $repo "README.md") -Destination $stage
+Copy-Item (Join-Path $repo "README.md"), (Join-Path $repo "LICENSE-MIT"), (Join-Path $repo "LICENSE-APACHE") -Destination $stage
 if ($GraphifyRuntime) {
     Copy-Item -LiteralPath (Join-Path $repo 'packaging/windows/README-graphify-bundled.md') -Destination (Join-Path $stage 'README.md') -Force
     $graphStage = New-Item -ItemType Directory -Path (Join-Path $stage 'graphify-runtime')

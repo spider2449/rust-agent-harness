@@ -2,6 +2,7 @@
 name = "rah-plugin-session-titles"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Names sessions: asks the model for a short title after the first turn"
 
 [dependencies]

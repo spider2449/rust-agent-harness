@@ -2,6 +2,7 @@
 name = "rah-plugin-tools-http"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Configured HTTP API tools: each tool is one declared endpoint of one internal API"
 
 [dependencies]

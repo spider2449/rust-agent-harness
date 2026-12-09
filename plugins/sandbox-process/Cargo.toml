@@ -2,6 +2,7 @@
 name = "rah-plugin-sandbox-process"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Sandbox plugins providing the `sandbox` service: `sandbox-process` (process supervision, not an OS sandbox) and `sandbox-os` (landlock and seccomp on Linux, a Low integrity token on Windows)"
 
 [dependencies]

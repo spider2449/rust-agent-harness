@@ -2,6 +2,7 @@
 name = "rah-plugin-host-wasm"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "WASM plugin host: capability-isolated WebAssembly components (WIT world rah:plugin)"
 
 [dependencies]

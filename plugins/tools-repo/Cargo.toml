@@ -2,6 +2,7 @@
 name = "rah-plugin-tools-repo"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Read-only Git repository tools (repo.status, repo.diff, repo.list, repo.search) over the `sandbox` service"
 
 [dependencies]

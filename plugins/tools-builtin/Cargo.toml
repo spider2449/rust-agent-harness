@@ -2,6 +2,7 @@
 name = "rah-plugin-tools-builtin"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Built-in tools plugin: echo and workspace-bounded fs.read, fs.list, fs.glob and fs.grep"
 
 [dependencies]
