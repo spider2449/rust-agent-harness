@@ -316,8 +316,10 @@ function levelDecision(policy, tool) {
 
 const DECISION_LABELS = { allow: "allowed", ask: "asks first", deny: "off" };
 const TOOL_CHOICES = { default: "Default", allow: "Allow", ask: "Ask first", deny: "Off" };
-const MAYA_PREFIX = "maya.";
-const MAYA_PATTERN = `${MAYA_PREFIX}*`;
+const TOOL_GROUPS = [
+  { name: "maya", label: "Maya", description: "Applies to all Maya tools, including Python and MEL execution." },
+  { name: "blender", label: "Blender", description: "Applies to all Blender tools, including scene edits." },
+];
 
 // One switch for web search: the server makes the policy ask before each
 // `web.*` call, mounts tools-web-search and remembers the choice.
@@ -384,16 +386,13 @@ function toolsForm() {
   mode.id = "permissions-mode";
   form.append(field("Permissions", mode, "What the model may do without asking you. A tool the policy does not know is always off."));
 
-  let mayaChoice;
-  const mayaRules = Object.keys(policy.decisions || {}).filter((name) => name.startsWith(MAYA_PREFIX));
-  const maya = {
-    name: "maya",
-    description: "Applies to all Maya tools, including Python and MEL execution.",
-    permission: "mixed",
-  };
-  const tools = settings.tools.filter((tool) => !tool.name.startsWith(MAYA_PREFIX));
-  if (tools.length < settings.tools.length) {
-    tools.push(maya);
+  let tools = [...settings.tools];
+  for (const group of TOOL_GROUPS) {
+    const prefix = `${group.name}.`;
+    if (!settings.tools.some((tool) => tool.name.startsWith(prefix))) continue;
+    const rules = Object.keys(policy.decisions || {}).filter((name) => name.startsWith(prefix));
+    tools = tools.filter((tool) => !tool.name.startsWith(prefix));
+    tools.push({ ...group, permission: "mixed", group: { rule: `${prefix}*`, rules } });
   }
 
   // A choice per tool, for the few that need one.
@@ -407,6 +406,7 @@ function toolsForm() {
   const preview = () => {
     const draft = rulesFrom(policy, mode.value);
     for (const { tool, choice } of choices) {
+      if (tool.group) continue;
       choice.options[0].textContent = `Default (${DECISION_LABELS[levelDecision(draft, tool)]})`;
     }
   };
@@ -419,17 +419,15 @@ function toolsForm() {
       name.append(el("small", "description", description.length > 120 ? `${description.slice(0, 117)}…` : description));
       name.title = tool.description;
     }
-    const isMaya = tool === maya;
-    const rule = isMaya ? MAYA_PATTERN : tool.name;
-    const hasOverrides = isMaya && mayaRules.some((name) => name !== MAYA_PATTERN);
+    const rule = tool.group?.rule ?? tool.name;
+    const hasOverrides = tool.group?.rules.some((name) => name !== rule);
     const value = hasOverrides ? "custom" : (Object.hasOwn(policy.decisions || {}, rule) ? policy.decisions[rule] : "default");
-    const options = hasOverrides ? { ...TOOL_CHOICES, custom: "Custom (existing Maya tool rules)" } : TOOL_CHOICES;
+    const options = hasOverrides ? { ...TOOL_CHOICES, custom: `Custom (existing ${tool.label} tool rules)` } : TOOL_CHOICES;
     const choice = select(options, value);
     if (value !== "default") customized = true;
     choice.setAttribute("aria-label", `Choice for ${tool.name}`);
     choice.dataset.tool = tool.name;
-    if (isMaya) mayaChoice = choice;
-    else choices.push({ tool, choice });
+    choices.push({ tool, choice, rule });
     row.append(name, el("td", `level level-${tool.permission}`, tool.permission), el("td", "", ""));
     row.lastChild.append(choice);
     table.append(row);
@@ -444,14 +442,12 @@ function toolsForm() {
       const next = rulesFrom(policy, mode.value);
       // Keep decisions for patterns and for tools not offered right now.
       const decisions = { ...(policy.decisions || {}) };
-      for (const { tool, choice } of choices) {
-        if (choice.value === "default") delete decisions[tool.name];
-        else decisions[tool.name] = choice.value;
-      }
-      if (mayaChoice && mayaChoice.value !== "custom") {
+      for (const { tool, choice, rule } of choices) {
+        if (choice.value === "custom") continue;
         // More specific rules take precedence over the group decision.
-        for (const name of mayaRules) delete decisions[name];
-        if (mayaChoice.value !== "default") decisions[MAYA_PATTERN] = mayaChoice.value;
+        for (const name of tool.group?.rules ?? []) delete decisions[name];
+        if (choice.value === "default") delete decisions[rule];
+        else decisions[rule] = choice.value;
       }
       put(next, "decisions", Object.keys(decisions).length ? decisions : "");
       if (mode.value === "full" && current !== "full" && !window.confirm("Let the model edit files and run programs without asking?")) return;
@@ -658,8 +654,63 @@ function featuresForm() {
   form.append(el("p", "hint", "Extra capabilities. A switch applies at once and is kept in rah.toml."));
   for (const feature of features) {
     form.append(featureSwitch(feature, ({ maya: "Maya", blender: "Blender" })[feature.name] ?? feature.name));
+    if (feature.name === "blender" && feature.enabled) {
+      form.append(blenderFeatureActions());
+    }
   }
   return form;
+}
+
+function blenderFeatureActions() {
+  const panel = el("div", "form");
+  const controls = el("div", "actions");
+  const output = el("div", "form");
+  output.setAttribute("aria-live", "polite");
+  const buttons = [];
+  for (const [action, label] of [["doctor", "Check connection"], ["capture", "Capture viewport"], ["bridge", "Download Bridge"]]) {
+    const button = el("button", "", label);
+    button.type = "button";
+    buttons.push(button);
+    button.addEventListener("click", async () => {
+      buttons.forEach((item) => { item.disabled = true; });
+      output.replaceChildren(el("p", "hint", "Waiting for Blender…"));
+      try {
+        const result = await api(`/features/blender/${action}`, { method: "POST" });
+        const data = result.content.find((item) => item.type === "json")?.value;
+        if (result.is_error) throw new Error(renderContent(result));
+        output.replaceChildren();
+        if (action === "bridge") {
+          const url = URL.createObjectURL(new Blob([data.source], { type: "text/x-python" }));
+          const link = el("a");
+          link.href = url;
+          link.download = data.filename;
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          output.append(el("p", "hint", "Open the downloaded file in Blender’s Text Editor and click Run Script, or install it from Preferences → Add-ons."));
+        } else if (action === "capture") {
+          const image = result.content.find((item) => item.type === "image" && item.value.media_type === "image/png");
+          if (!image) throw new Error("Blender returned no viewport image.");
+          const preview = el("img", "blender-viewport-preview");
+          preview.src = `data:image/png;base64,${image.value.data}`;
+          preview.alt = "Blender 3D Viewport";
+          output.append(preview, el("p", "hint", `${data.width} × ${data.height} · ${data.scene}`));
+        } else {
+          const session = data.session;
+          output.append(el("p", "hint", session.connected
+            ? `Connected to Blender ${session.blender} · ${session.scene}${session.bridge_version ? ` · Bridge ${session.bridge_version}` : ""}`
+            : session.error || "Blender is disconnected."));
+          if (session.instructions) output.append(el("p", "hint", session.instructions));
+        }
+      } catch (error) {
+        output.replaceChildren(el("p", "settings-message bad", error.message));
+      } finally {
+        buttons.forEach((item) => { item.disabled = false; });
+      }
+    });
+    controls.append(button);
+  }
+  panel.append(el("p", "hint", "In Blender’s 3D Viewport press N, then choose RAH → Connect."), controls, output);
+  return panel;
 }
 
 function skillsForm() {

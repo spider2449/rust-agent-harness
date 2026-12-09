@@ -152,7 +152,7 @@ pub const FEATURES: [Feature; 15] = [
     },
     Feature {
         name: "blender",
-        summary: "write Blender add-ons and work with a connected desktop scene",
+        summary: "connect Blender 5.3+ and work with scene objects, materials, and animation",
         argument: None,
         needs_any: &["policy-authority"],
         mount: Mount::Process {
@@ -168,6 +168,52 @@ pub const FEATURES: [Feature; 15] = [
             ("blender.inspect", "read"),
             ("blender.create", "write"),
             ("blender.move", "write"),
+            ("blender.doctor", "read"),
+            ("blender.bridge_source", "read"),
+            ("blender.capture_viewport", "read"),
+            ("blender.workflow", "read"),
+            ("blender.set_view", "write"),
+            ("blender.asset_preflight", "read"),
+            ("blender.modifiers", "read"),
+            ("blender.add_modifier", "write"),
+            ("blender.export_glb", "write"),
+            ("blender.export_animation", "write"),
+            ("blender.uv_info", "read"),
+            ("blender.uv_check", "read"),
+            ("blender.project_uv", "write"),
+            ("blender.stage_info", "read"),
+            ("blender.create_camera", "write"),
+            ("blender.activate_camera", "write"),
+            ("blender.create_light", "write"),
+            ("blender.render_preview", "write"),
+            ("blender.render_contact_sheet", "write"),
+            ("blender.render_sequence", "write"),
+            ("blender.bake_texture", "write"),
+            ("blender.transform_batch", "write"),
+            ("blender.scene_info", "read"),
+            ("blender.scene_objects", "read"),
+            ("blender.mesh_info", "read"),
+            ("blender.mesh_components", "read"),
+            ("blender.edit_mesh", "write"),
+            ("blender.create_armature", "write"),
+            ("blender.rig_info", "read"),
+            ("blender.set_skin_weights", "write"),
+            ("blender.materials", "read"),
+            ("blender.material_textures", "read"),
+            ("blender.set_pbr_texture", "write"),
+            ("blender.keyframes", "read"),
+            ("blender.animation_info", "read"),
+            ("blender.keyframe_batch", "write"),
+            ("blender.prepare_bridge", "write"),
+            ("blender.create_material", "write"),
+            ("blender.assign_material", "write"),
+            ("blender.select", "write"),
+            ("blender.rotate", "write"),
+            ("blender.scale", "write"),
+            ("blender.reparent", "write"),
+            ("blender.set_playback_range", "write"),
+            ("blender.set_current_frame", "write"),
+            ("blender.set_keyframe", "write"),
         ],
         decisions: &[],
     },
@@ -329,14 +375,19 @@ fn dcc_python() -> std::path::PathBuf {
         .unwrap_or_else(|| "python.exe".into())
 }
 
-fn maya_launch() -> Value {
+fn dcc_bootstrap(module: &str) -> String {
     // Read the bundled source from initialize so the Windows command line stays small.
-    let bootstrap = "import json, sys\n\
+    format!(
+        "import json, sys\n\
                      first = sys.stdin.buffer.readline()\n\
                      source = json.loads(first)['params']['config']['source']\n\
-                     namespace = {'__name__': 'rah_maya'}\n\
-                     exec(compile(source, 'rah_maya.py', 'exec'), namespace)\n\
-                     namespace['run'](first)";
+                     namespace = {{'__name__': '{module}'}}\n\
+                     exec(compile(source, '{module}.py', 'exec'), namespace)\n\
+                     namespace['run'](first)"
+    )
+}
+
+fn maya_launch() -> Value {
     serde_json::json!({
         "program": dcc_python(),
         "call_timeout_ms": 150000,
@@ -344,7 +395,7 @@ fn maya_launch() -> Value {
                         "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "USERNAME", "USERDOMAIN",
                         "RAH_MAYA_EXE", "RAH_MAYA_PORT_NAME", "MAYA_LOCATION", "MAYA_APP_DIR",
                         "MAYA_MODULE_PATH", "ADSKFLEX_LICENSE_FILE"],
-        "args": ["-I", "-B", "-c", bootstrap],
+        "args": ["-I", "-B", "-c", dcc_bootstrap("rah_maya")],
         "plugin": {
             "source": include_str!("../../../plugins/tools-maya/rah_maya.py"),
             "scene_tools": include_str!("../../../plugins/tools-maya/scene_tools.py"),
@@ -358,8 +409,11 @@ fn blender_launch() -> Value {
         "call_timeout_ms": 150000,
         "inherit_env": ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE",
                         "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "ProgramFiles", "RAH_BLENDER_EXE"],
-        "args": ["-I", "-B", "-c", include_str!("../../../plugins/tools-blender/rah_blender.py")],
-        "plugin": {"bridge": include_str!("../../../plugins/tools-blender/scene_bridge.py")},
+        "args": ["-I", "-B", "-c", dcc_bootstrap("rah_blender")],
+        "plugin": {
+            "source": include_str!("../../../plugins/tools-blender/rah_blender.py"),
+            "bridge": include_str!("../../../plugins/tools-blender/scene_bridge.py"),
+        },
     })
 }
 
@@ -755,6 +809,50 @@ mod tests {
         assert_eq!(tools["blender.list"], "read");
         assert_eq!(tools["blender.create"], "write");
         assert_eq!(tools["blender.move"], "write");
+        assert_eq!(tools["blender.doctor"], "read");
+        assert_eq!(tools["blender.capture_viewport"], "read");
+        assert_eq!(tools["blender.workflow"], "read");
+        assert_eq!(tools["blender.asset_preflight"], "read");
+        assert_eq!(tools["blender.modifiers"], "read");
+        assert_eq!(tools["blender.add_modifier"], "write");
+        assert_eq!(tools["blender.export_glb"], "write");
+        assert_eq!(tools["blender.uv_info"], "read");
+        assert_eq!(tools["blender.uv_check"], "read");
+        assert_eq!(tools["blender.project_uv"], "write");
+        assert_eq!(tools["blender.stage_info"], "read");
+        assert_eq!(tools["blender.create_camera"], "write");
+        assert_eq!(tools["blender.activate_camera"], "write");
+        assert_eq!(tools["blender.create_light"], "write");
+        assert_eq!(tools["blender.render_preview"], "write");
+        assert_eq!(tools["blender.render_contact_sheet"], "write");
+        assert_eq!(tools["blender.set_view"], "write");
+        assert_eq!(tools["blender.transform_batch"], "write");
+        assert_eq!(tools["blender.mesh_info"], "read");
+        assert_eq!(tools["blender.keyframes"], "read");
+        assert_eq!(tools["blender.animation_info"], "read");
+        assert_eq!(tools["blender.keyframe_batch"], "write");
+        for name in [
+            "bridge_source",
+            "mesh_components",
+            "rig_info",
+            "material_textures",
+        ] {
+            assert_eq!(tools[&format!("blender.{name}")], "read");
+        }
+        for name in [
+            "edit_mesh",
+            "create_armature",
+            "set_skin_weights",
+            "export_animation",
+            "render_sequence",
+            "set_pbr_texture",
+            "bake_texture",
+        ] {
+            assert_eq!(tools[&format!("blender.{name}")], "write");
+        }
+        assert_eq!(tools["blender.prepare_bridge"], "write");
+        assert_eq!(tools["blender.assign_material"], "write");
+        assert_eq!(tools["blender.set_keyframe"], "write");
         let mut bare = Distribution::parse("[[plugin]]\nuse = \"loop-react\"\n").unwrap();
         assert!(
             bare.enable("blender")

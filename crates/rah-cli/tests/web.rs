@@ -2311,6 +2311,27 @@ async fn dcc_switch_mounts_and_remembers_the_embedded_plugin() {
             assert_eq!(item["enabled"], enabled);
             let text = std::fs::read_to_string(config_file(&web.dir)).unwrap();
             assert_eq!(text.contains(&format!("\"{feature}\"")), enabled);
+            if feature == "blender" {
+                let (status, reply) = web
+                    .status(web.request(reqwest::Method::POST, "/api/features/blender/bridge"))
+                    .await;
+                if enabled {
+                    assert_eq!(status, 200, "{reply}");
+                    assert_eq!(reply["is_error"], false);
+                    assert_eq!(
+                        reply["content"][0]["value"]["filename"],
+                        "rah_blender_bridge.py"
+                    );
+                    assert!(
+                        reply["content"][0]["value"]["source"]
+                            .as_str()
+                            .unwrap()
+                            .contains("RAH Bridge")
+                    );
+                } else {
+                    assert_eq!(status, 503, "{reply}");
+                }
+            }
         }
     }
 }

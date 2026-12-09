@@ -367,6 +367,10 @@ fn router(shared: AppState) -> Router {
         )
         .route("/skills/{name}", axum::routing::delete(skills::delete))
         .route("/features/{name}", put(features::set))
+        .route(
+            "/features/blender/{action}",
+            post(features::blender_diagnostic),
+        )
         .route("/settings/{slot}", put(settings::save))
         .route(
             "/preferences",

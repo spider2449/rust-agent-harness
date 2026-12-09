@@ -41,6 +41,7 @@ function settingsForm(decisions, tools = [...mayaTools, shell]) {
   return {
     table: elements.find((element) => element.className === "tool-table"),
     maya: elements.find((element) => element.dataset.tool === "maya"),
+    blender: elements.find((element) => element.dataset.tool === "blender"),
     async save() {
       await save();
       return JSON.parse(saved).decisions;
@@ -61,6 +62,18 @@ test("The tool table has one Maya row whose choice applies to the Maya namespace
     assert.deepEqual(saved, { "maya.*": decision, "shell.exec": "ask" });
     assert.equal(settingsForm(saved).maya.value, decision);
   }
+});
+
+test("Blender and Maya appear as separate groups and save independent rules", async () => {
+  const tools = [...mayaTools, { name: "blender.doctor", permission: "read" },
+    { name: "blender.prepare_bridge", permission: "write" }, shell];
+  const form = settingsForm({ "maya.*": "deny", "blender.prepare_bridge": "ask" }, tools);
+  const controls = form.table.children.slice(1).map((row) => row.lastChild.lastChild);
+  assert.deepEqual(controls.map((control) => control.dataset.tool), ["blender", "maya", "shell.exec"]);
+  assert.equal(form.blender.value, "custom");
+  assert.deepEqual(await form.save(), { "maya.*": "deny", "blender.prepare_bridge": "ask" });
+  form.blender.value = "ask";
+  assert.deepEqual(await form.save(), { "maya.*": "deny", "blender.*": "ask" });
 });
 
 test("Maya rules are preserved until a group choice replaces them", async () => {
