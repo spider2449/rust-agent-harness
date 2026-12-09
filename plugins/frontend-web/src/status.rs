@@ -11,7 +11,6 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
 
@@ -20,7 +19,7 @@ use rah_api::{
     CancellationToken, KernelHandle, PluginId,
     admin::ADMIN,
     agent_loop::LOOP,
-    model::{MODEL, ModelHealth, ModelProvider},
+    model::{MODEL, ModelHealth},
     sandbox::{ExecEnv, OutputLimits, ProgramSpec, SANDBOX},
     tools::ToolInvoker,
 };
@@ -33,18 +32,24 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) async fn status(State(shared): State<AppState>) -> ApiResult {
     let kernel = &shared.kernel;
     let models = kernel.get_all(MODEL);
-    let (workspace, health) = tokio::join!(
-        workspace(&shared),
-        model_health(models.first().map(|(_, model)| model.clone()), &shared.stop),
-    );
+    let probe = async {
+        match models.first() {
+            Some((_, provider)) => Some(provider.status(shared.stop.child_token()).await),
+            None => None,
+        }
+    };
+    let (workspace, status) = tokio::join!(workspace(&shared), probe);
     let mut model = provider(kernel, models.first().map(|(id, _)| id.clone()));
-    if let Some(model) = model.as_object_mut() {
-        model.insert("health".into(), health);
+    if let (Some(model), Some(status)) = (model.as_object_mut(), status) {
+        model.insert("health".into(), model_health(status.health));
         if let Some(capacity) = models
             .first()
             .and_then(|(_, provider)| provider.configured_context_window_tokens())
         {
             model.insert("context_window_tokens".into(), json!(capacity.get()));
+        }
+        if let Some(capacity) = status.detected_context_window_tokens {
+            model.insert("detected_context_window_tokens".into(), json!(capacity));
         }
     }
     Ok(Json(json!({
@@ -60,11 +65,8 @@ pub(crate) async fn status(State(shared): State<AppState>) -> ApiResult {
 }
 
 /// `{state: "unknown" | "reachable" | "unavailable", reason}` of the model.
-async fn model_health(model: Option<Arc<dyn ModelProvider>>, stop: &CancellationToken) -> Value {
-    let Some(model) = model else {
-        return Value::Null;
-    };
-    match model.health(stop.child_token()).await {
+fn model_health(health: ModelHealth) -> Value {
+    match health {
         ModelHealth::Unknown => json!({ "state": "unknown" }),
         ModelHealth::Reachable => json!({ "state": "reachable" }),
         ModelHealth::Unavailable(reason) => json!({ "state": "unavailable", "reason": reason }),

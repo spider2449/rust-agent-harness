@@ -470,6 +470,7 @@ async fn failures_are_typed_and_carry_no_secrets() {
 #[tokio::test]
 async fn llamacpp_chat_uses_the_selected_models_runtime_capacity() {
     let server = Server::new(vec![
+        Reply::Json(200, json!({"data":[{"id":"org/model"}]})),
         Reply::Json(200, json!({"default_generation_settings":{"n_ctx":8192}})),
         Reply::Sse(text_reply("hi")),
         Reply::Sse(text_reply("again")),
@@ -480,6 +481,9 @@ async fn llamacpp_chat_uses_the_selected_models_runtime_capacity() {
     }))
     .unwrap();
     let model = model(config.resolve().unwrap().0);
+    let status = model.status(CancellationToken::new()).await;
+    assert_eq!(status.health, ModelHealth::Reachable);
+    assert_eq!(status.detected_context_window_tokens, Some(8192));
     for _ in 0..2 {
         let result = collect(&model, request(user("hi"), vec![])).await.unwrap();
         assert!(
@@ -490,7 +494,7 @@ async fn llamacpp_chat_uses_the_selected_models_runtime_capacity() {
         );
     }
     assert!(
-        server.requests()[0]
+        server.requests()[1]
             .0
             .starts_with("GET /proxy/props?model=org%2Fmodel ")
     );

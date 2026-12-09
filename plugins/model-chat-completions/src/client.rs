@@ -3,7 +3,7 @@ use std::time::Duration;
 use futures::{Stream, StreamExt};
 use rah_api::{
     CancellationToken, async_trait,
-    model::{ModelError, ModelHealth, ModelProvider, ModelStream},
+    model::{ModelError, ModelHealth, ModelProvider, ModelStatus, ModelStream},
 };
 use rah_protocol::{ModelEvent, ModelRequest, ToolName};
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
@@ -237,6 +237,30 @@ impl ModelProvider for ChatCompletionsModel {
             }
             Ok(Ok(_)) => ModelHealth::Reachable,
             Ok(Err(_)) | Err(_) => ModelHealth::Unavailable(E::Unreachable.to_string()),
+        }
+    }
+
+    async fn status(&self, cancel: CancellationToken) -> ModelStatus {
+        let health = self.health(cancel.child_token()).await;
+        let detected_context_window_tokens = if health == ModelHealth::Reachable
+            && self.settings.llamacpp
+            && self.settings.context_window_tokens.is_none()
+        {
+            let detect = async {
+                let model = self.model(None).await.ok()?;
+                self.context_capacity(&model).await
+            };
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                capacity = tokio::time::timeout(HEALTH_TIMEOUT, detect) => capacity.ok().flatten(),
+            }
+        } else {
+            None
+        };
+        ModelStatus {
+            health,
+            detected_context_window_tokens,
         }
     }
 

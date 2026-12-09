@@ -34,7 +34,8 @@ never grant permission (ADR 0036, `docs/SECURITY.md`).
    for its context percentage. llama.cpp supplies automatic capacity through
    `/v1/models` or `/props`. The built-in providers accept an optional
    `context_window_tokens` setting that overrides detection. The model
-   service exposes the configured value before the first request.
+   service exposes the configured value and any capacity available through
+   a status check before the first request.
 
 2. **`ModelEvent::Usage { usage }`.** A provider sends it at most once per
    request, before `Completed`, when it has at least one token count or

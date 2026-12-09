@@ -40,6 +40,20 @@ pub trait ModelProvider: Send + Sync {
     async fn health(&self, _cancel: CancellationToken) -> ModelHealth {
         ModelHealth::Unknown
     }
+
+    /// Status for the default model, including any capacity the provider can
+    /// discover without a conversation. The health check's bounds also apply.
+    async fn status(&self, cancel: CancellationToken) -> ModelStatus {
+        ModelStatus {
+            health: self.health(cancel).await,
+            detected_context_window_tokens: None,
+        }
+    }
+}
+
+pub struct ModelStatus {
+    pub health: ModelHealth,
+    pub detected_context_window_tokens: Option<u64>,
 }
 
 /// The result of [`ModelProvider::health`].

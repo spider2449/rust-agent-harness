@@ -116,9 +116,10 @@ Set `context_window_tokens` under `[model_options]` to a positive integer
 when you want to supply the provider's context capacity yourself. You can
 also set **Context window (tokens)** in **Settings → Model**. The bottom
 status bar shows the manual capacity as soon as the model is active. With
-the field blank, it shows the capacity reported through automatic detection
-after a model request provides it. When input usage is available, the bar
-also shows the latest request's percentage. This is display metadata.
+the field blank, it shows the capacity detected by the status check or
+reported with a model request. The provider must be reachable to report its
+capacity. When input usage is available, the bar also shows the latest
+request's percentage. This is display metadata.
 
 ### `permissions`
 

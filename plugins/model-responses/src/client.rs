@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use futures::{Stream, StreamExt};
 use rah_api::{
     CancellationToken, async_trait,
-    model::{ModelError, ModelHealth, ModelProvider, ModelStream},
+    model::{ModelError, ModelHealth, ModelProvider, ModelStatus, ModelStream},
 };
 use rah_protocol::{ModelEvent, ModelRequest, ToolName};
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
@@ -199,26 +199,27 @@ impl ResponsesModel {
                     && found.context_window_tokens.is_none()
                     && !found.checked_props
                 {
-                    let url = reqwest::Url::parse_with_params(
-                        &format!("{origin}/props"),
-                        &[("model", &found.id)],
-                    )
-                    .map_err(|_| E::Protocol)?;
-                    if let Ok(Ok(props)) = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        self.get_json(url.into(), true, PROPS_LIMIT),
-                    )
-                    .await
-                    {
-                        found.context_window_tokens = props["default_generation_settings"]["n_ctx"]
-                            .as_u64()
-                            .filter(|n| *n > 0);
-                    }
+                    found.context_window_tokens = self.props_capacity(origin, &found.id).await;
                     found.checked_props = true;
                 }
                 Ok(found.clone())
             }
         }
+    }
+
+    async fn props_capacity(&self, origin: &str, model: &str) -> Option<u64> {
+        let url = reqwest::Url::parse_with_params(&format!("{origin}/props"), &[("model", model)])
+            .ok()?;
+        let props = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.get_json(url.into(), true, PROPS_LIMIT),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        props["default_generation_settings"]["n_ctx"]
+            .as_u64()
+            .filter(|n| *n > 0)
     }
 
     async fn forget_discovery(&self) {
@@ -290,6 +291,62 @@ impl ResponsesModel {
             .await
             .map_err(|_| E::Unreachable)?
     }
+    async fn check_status(&self, cancel: CancellationToken, detect_capacity: bool) -> ModelStatus {
+        let (health, capacity) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => (ModelHealth::Unavailable("check cancelled".into()), None),
+            status = self.probe_status(detect_capacity) => status,
+        };
+        ModelStatus {
+            health,
+            detected_context_window_tokens: capacity,
+        }
+    }
+
+    async fn probe_status(&self, detect_capacity: bool) -> (ModelHealth, Option<u64>) {
+        let Flavor::LlamaCpp { origin, model, .. } = &self.flavor else {
+            return (ModelHealth::Unknown, None);
+        };
+        let served = match self.discover(origin).await {
+            Ok(served) => served,
+            Err(error) => return (ModelHealth::Unavailable(error.to_string()), None),
+        };
+        let selected = match model {
+            Some(model) => match served.iter().find(|served| &served.id == model) {
+                Some(selected) => selected,
+                None => {
+                    let ids: Vec<&str> = served.iter().map(|served| served.id.as_str()).collect();
+                    return (
+                        ModelHealth::Unavailable(format!(
+                            "the server does not serve `{model}`; it serves {}",
+                            ids.join(", ")
+                        )),
+                        None,
+                    );
+                }
+            },
+            None => match served.as_slice() {
+                [selected] => selected,
+                _ => {
+                    return (
+                        ModelHealth::Unavailable(
+                            "the server serves several models; name one in `model`".into(),
+                        ),
+                        None,
+                    );
+                }
+            },
+        };
+        let capacity = if detect_capacity && self.configured_capacity.is_none() {
+            match selected.context_window_tokens {
+                Some(capacity) => Some(capacity),
+                None => self.props_capacity(origin, &selected.id).await,
+            }
+        } else {
+            None
+        };
+        (ModelHealth::Reachable, capacity)
+    }
 }
 
 #[async_trait]
@@ -298,34 +355,13 @@ impl ModelProvider for ResponsesModel {
         self.configured_capacity
     }
 
-    /// llama-server: its readiness and served models, as before a request
-    /// (`/health`, `/v1/models`); no conversation is sent. OpenAI cannot be
-    /// checked without a request.
+    /// Check llama-server readiness and model selection without sending a prompt.
     async fn health(&self, cancel: CancellationToken) -> ModelHealth {
-        let Flavor::LlamaCpp { origin, model, .. } = &self.flavor else {
-            return ModelHealth::Unknown;
-        };
-        let served = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return ModelHealth::Unavailable("check cancelled".into()),
-            served = self.discover(origin) => served,
-        };
-        match served {
-            Err(error) => ModelHealth::Unavailable(error.to_string()),
-            Ok(served) => match model {
-                Some(model) if !served.iter().any(|served| &served.id == model) => {
-                    let ids: Vec<&str> = served.iter().map(|served| served.id.as_str()).collect();
-                    ModelHealth::Unavailable(format!(
-                        "the server does not serve `{model}`; it serves {}",
-                        ids.join(", ")
-                    ))
-                }
-                None if served.len() > 1 => ModelHealth::Unavailable(
-                    "the server serves several models; name one in `model`".into(),
-                ),
-                _ => ModelHealth::Reachable,
-            },
-        }
+        self.check_status(cancel, false).await.health
+    }
+
+    async fn status(&self, cancel: CancellationToken) -> ModelStatus {
+        self.check_status(cancel, true).await
     }
 
     async fn stream(

@@ -20,6 +20,7 @@ use futures::{SinkExt, StreamExt};
 use rah_api::{Kernel, host::FrontendListening};
 use rah_cli::{Distribution, boot};
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_tungstenite::tungstenite::Message;
 
 /// How long a page condition may take. Generous: the first run after a
@@ -1197,7 +1198,7 @@ async fn the_web_ui_works_in_a_real_browser() {
     );
     assert_eq!(
         page.eval("byId('context-usage').textContent").await,
-        "Context —"
+        "Context limit —"
     );
 
     // A session and a turn with a tool call.
@@ -1242,18 +1243,18 @@ async fn the_web_ui_works_in_a_real_browser() {
     for (usage, expected) in [
         (
             json!({"input_tokens": 500, "context_window_tokens": 1000}),
-            "Context 50.0% · 1,000 tokens (auto)",
+            "Context limit 1,000 tokens (auto) · 50.0%",
         ),
         (
             json!({"input_tokens": 125, "context_window_tokens": 1000}),
-            "Context 12.5% · 1,000 tokens (auto)",
+            "Context limit 1,000 tokens (auto) · 12.5%",
         ),
         (
             json!({"context_window_tokens": 1000}),
-            "Context 1,000 tokens (auto)",
+            "Context limit 1,000 tokens (auto)",
         ),
-        (json!({"input_tokens": 42}), "Context 42 tokens"),
-        (json!({"output_tokens": 10}), "Context —"),
+        (json!({"input_tokens": 42}), "Context limit —"),
+        (json!({"output_tokens": 10}), "Context limit —"),
     ] {
         let status = page.eval(&format!(
             "onEvent(state.current, {{type:'model_usage',usage:{usage}}}); byId('context-usage').textContent"
@@ -3050,12 +3051,12 @@ async fn settings_change_the_model_assistant_tools_and_loop_in_the_browser() {
     }
     assert_eq!(
         page.eval("byId('context-usage').textContent").await,
-        "Context 32,768 tokens (manual)"
+        "Context limit 32,768 tokens (manual)"
     );
     page.eval(r#"onEvent(state.current, {type: 'model_usage', usage: {input_tokens: 8192, context_window_tokens: 16384}}); true"#).await;
     assert_eq!(
         page.eval("byId('context-usage').textContent").await,
-        "Context 25.0% · 32,768 tokens (manual)"
+        "Context limit 32,768 tokens (manual) · 25.0%"
     );
 
     page.eval("true").await;
@@ -3075,6 +3076,77 @@ async fn settings_change_the_model_assistant_tools_and_loop_in_the_browser() {
         })
         .collect();
     assert!(unexpected.is_empty(), "page errors: {unexpected:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_context_limit_is_visible_before_the_first_turn() {
+    let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
+        eprintln!("skipped: set RAH_TEST_BROWSER to a Chromium-based browser to run this test");
+        return;
+    };
+    let _one = ONE_BROWSER.lock().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let mut fixture = tokio::task::JoinSet::new();
+    fixture.spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let mut socket = BufReader::new(socket);
+            let mut request = String::new();
+            socket.read_line(&mut request).await.unwrap();
+            let body = match request.split_whitespace().nth(1) {
+                Some("/health") => r#"{"status":"ok"}"#,
+                Some("/v1/models") => r#"{"data":[{"id":"fixture"}]}"#,
+                Some("/props?model=fixture") => r#"{"default_generation_settings":{"n_ctx":32768}}"#,
+                _ => panic!("Unexpected request: {request}"),
+            };
+            let mut line = String::new();
+            while socket.read_line(&mut line).await.unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let web = start_with("web-browser-context-limit", |distribution, _| {
+        distribution
+            .set_model(
+                "llamacpp",
+                json!({"endpoint": endpoint}).as_object().unwrap(),
+            )
+            .unwrap();
+    })
+    .await;
+    let browser = Browser::launch(PathBuf::from(program), "web-browser-context-limit");
+    let mut page = browser.page().await;
+    page.call("Page.navigate", json!({ "url": web.url })).await;
+    page.wait(
+        "automatic capacity without sending a message",
+        "byId('context-usage').textContent === 'Context limit 32,768 tokens (auto)'",
+    )
+    .await;
+    assert_eq!(page.eval("state.current").await, Value::Null);
+    assert_eq!(
+        page.eval(
+            "shown(byId('context-usage')) && byId('context-usage').getBoundingClientRect().right <= byId('status').getBoundingClientRect().right"
+        )
+        .await,
+        true
+    );
+
+    fixture.shutdown().await;
+    page.eval("loadStatus().then(() => true)").await;
+    assert_eq!(
+        page.eval("byId('context-usage').textContent").await,
+        "Context limit unavailable"
+    );
+    assert_eq!(
+        page.eval("byId('context-usage').title.includes('Settings → Model')")
+            .await,
+        true
+    );
 }
 
 /// Which column holds each panel, and the tab labels of both columns.
