@@ -111,6 +111,7 @@ async function savePlugin(slot, plugin, kind, config, label, done) {
     method: "PUT",
     body: JSON.stringify({ id: plugin?.id ?? null, kind, config }),
   });
+  if (slot === "model") clearLatestUsage();
   await reloadSettings();
   loadPlugins().catch(() => {});
   // The status may announce the switch itself; refresh it first so that the
@@ -216,6 +217,10 @@ function modelForm() {
       inputs.label = textInput(value("label"), "model-mock");
       fields.append(field("Label", inputs.label, "Shown in the mock model's replies."));
     }
+    inputs.context_window_tokens = numberInput(value("context_window_tokens"), "Automatic");
+    inputs.context_window_tokens.max = "4294967295";
+    fields.append(field("Context window (tokens)", inputs.context_window_tokens,
+      "Set the provider's capacity manually, or leave empty to use automatic detection where available."));
   };
   kind.addEventListener("change", render);
   render();

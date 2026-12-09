@@ -30,6 +30,7 @@ const MAX_EVENTS: usize = 32_768;
 
 /// Request settings that do not depend on the conversation.
 pub(crate) struct Settings {
+    pub context_window_tokens: Option<std::num::NonZeroU32>,
     pub model: String,
     pub max_tokens: u32,
     pub effort: Option<String>,
@@ -68,6 +69,10 @@ impl AnthropicModel {
 
 #[async_trait]
 impl ModelProvider for AnthropicModel {
+    fn configured_context_window_tokens(&self) -> Option<std::num::NonZeroU32> {
+        self.settings.context_window_tokens
+    }
+
     async fn stream(
         &self,
         request: ModelRequest,
@@ -145,7 +150,10 @@ impl ModelProvider for AnthropicModel {
         if !event_stream {
             return Err(E::Protocol.into());
         }
-        Ok(Box::pin(events(response, names, cancel)))
+        let capacity = self
+            .configured_context_window_tokens()
+            .map(|n| u64::from(n.get()));
+        Ok(Box::pin(events(response, names, cancel, capacity)))
     }
 }
 
@@ -153,6 +161,7 @@ fn events(
     response: reqwest::Response,
     names: ToolNames,
     cancel: CancellationToken,
+    capacity: Option<u64>,
 ) -> impl Stream<Item = Result<ModelEvent, ModelError>> + Send + 'static {
     async_stream::try_stream! {
         let mut bytes = response.bytes_stream();
@@ -209,7 +218,10 @@ fn events(
                 arguments,
             };
         }
-        if let Some(usage) = parsed.usage() {
+        let usage = parsed.usage();
+        if usage.is_some() || capacity.is_some() {
+            let mut usage = usage.unwrap_or_default();
+            usage.context_window_tokens = capacity;
             yield ModelEvent::Usage { usage };
         }
         yield ModelEvent::Completed;

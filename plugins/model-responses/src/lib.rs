@@ -145,6 +145,7 @@ impl OpenAiResponsesPlugin {
 #[serde(deny_unknown_fields)]
 struct OpenAiConfig {
     model: String,
+    context_window_tokens: Option<std::num::NonZeroU32>,
     api_key_env: Option<String>,
     endpoint: Option<String>,
 }
@@ -171,7 +172,8 @@ impl Plugin for OpenAiResponsesPlugin {
         let variable = config.api_key_env.as_deref().unwrap_or("OPENAI_API_KEY");
         let key = read_key(variable, true)?;
         let endpoint = openai_endpoint(config.endpoint.as_deref())?;
-        let model = ResponsesModel::openai(endpoint, key, config.model)?;
+        let model =
+            ResponsesModel::openai(endpoint, key, config.model, config.context_window_tokens)?;
         scope.provide(MODEL, Arc::new(model))?;
         Ok(())
     }
@@ -192,6 +194,7 @@ impl LlamaCppPlugin {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LlamaConfig {
+    context_window_tokens: Option<std::num::NonZeroU32>,
     connect_timeout_secs: Option<std::num::NonZeroU32>,
     read_timeout_secs: Option<std::num::NonZeroU32>,
     request_timeout_secs: Option<std::num::NonZeroU32>,

@@ -191,6 +191,7 @@ struct Config {
     model: Option<String>,
     api_key_env: Option<String>,
     max_tokens: Option<u32>,
+    context_window_tokens: Option<std::num::NonZeroU32>,
     temperature: Option<f64>,
     enable_thinking: Option<bool>,
 }
@@ -242,6 +243,7 @@ impl Config {
             base_url,
             model,
             max_tokens: self.max_tokens,
+            context_window_tokens: self.context_window_tokens,
             temperature: self.temperature,
             enable_thinking: self.enable_thinking,
             loopback,

@@ -30,12 +30,15 @@ never grant permission (ADR 0036, `docs/SECURITY.md`).
    and `cached_input_tokens`. A count the provider does not report is
    `None`, never zero. It serializes without the missing fields. A provider can also report
    the effective capacity of the selected model as `context_window_tokens`.
-   The Web UI uses the latest reported request's input and capacity for its
-   context percentage. llama.cpp supplies the capacity in `/v1/models`
-   under `meta.n_ctx`.
+   The Web UI shows the capacity and uses the latest reported request's input
+   for its context percentage. llama.cpp supplies automatic capacity through
+   `/v1/models` or `/props`. The built-in providers accept an optional
+   `context_window_tokens` setting that overrides detection. The model
+   service exposes the configured value before the first request.
 
 2. **`ModelEvent::Usage { usage }`.** A provider sends it at most once per
-   request, before `Completed`, and only when it has at least one count.
+   request, before `Completed`, when it has at least one token count or
+   the context capacity.
    Each provider maps its own wire format inside its plugin:
    `model-responses` reads `response.usage` (`input_tokens`,
    `output_tokens`, `input_tokens_details.cached_tokens`);
@@ -75,5 +78,4 @@ never grant permission (ADR 0036, `docs/SECURITY.md`).
 - The Web UI shows the tokens reported for the open session since the page
   was loaded. Usage is not written to the session log, so a reload starts
   the count again; `telemetry-log` keeps the durable record.
-- Providers that do not report usage (or a local server that omits it) send
-  no `Usage` event, and consumers show nothing rather than zero.
+- Providers may report the context capacity even when token usage is unavailable.

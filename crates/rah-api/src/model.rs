@@ -19,6 +19,12 @@ pub type ModelStream = BoxStream<'static, Result<ModelEvent, ModelError>>;
 
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
+    /// The manually configured context capacity of this provider, in tokens.
+    /// This is display metadata and is available without opening a request.
+    fn configured_context_window_tokens(&self) -> Option<std::num::NonZeroU32> {
+        None
+    }
+
     /// Opens one streamed model request. The stream ends after
     /// `ModelEvent::Completed` or an error, and stops promptly once `cancel`
     /// fires. Provider wire formats stay inside the implementing plugin.

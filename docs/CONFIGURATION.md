@@ -112,6 +112,14 @@ names the variable (`model_options.api_key_env`), never the key. Everything
 in `model_options` goes to the model plugin's configuration; see
 [Model providers](#model-providers).
 
+Set `context_window_tokens` under `[model_options]` to a positive integer
+when you want to supply the provider's context capacity yourself. You can
+also set **Context window (tokens)** in **Settings → Model**. The bottom
+status bar shows the manual capacity as soon as the model is active. With
+the field blank, it shows the capacity reported through automatic detection
+after a model request provides it. When input usage is available, the bar
+also shows the latest request's percentage. This is display metadata.
+
 ### `permissions`
 
 Every tool declares a permission level, and the `policy-authority` plugin

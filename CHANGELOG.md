@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## v0.45.47 (2026-12-09)
+
+- Set a provider's context window manually in model settings. The bottom
+  status bar shows the configured or automatically detected capacity and the
+  latest request's context usage percentage when available.
+- Browse workspace Git changes as a tree grouped by directory.
+- Add Maya asset diagnostics, viewport capture, UV and skin checks, undoable
+  skin-weight editing, and single and batch FBX export.
+
 ## v0.45.46 (2026-12-08)
 
 - Expand the Maya plugin with scene hierarchy and mesh inspection, attribute

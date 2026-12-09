@@ -47,6 +47,7 @@ struct Served {
 /// A Responses API model. Credentials are never exposed through Debug,
 /// Display or errors.
 pub struct ResponsesModel {
+    configured_capacity: Option<std::num::NonZeroU32>,
     client: reqwest::Client,
     endpoint: String,
     key: String,
@@ -127,9 +128,15 @@ fn build_client(https_only: bool, limits: Timeouts) -> Result<reqwest::Client, S
 }
 
 impl ResponsesModel {
-    pub(crate) fn openai(endpoint: String, key: String, model: String) -> Result<Self, String> {
+    pub(crate) fn openai(
+        endpoint: String,
+        key: String,
+        model: String,
+        configured_capacity: Option<std::num::NonZeroU32>,
+    ) -> Result<Self, String> {
         let timeouts = Timeouts::from(&crate::LlamaConfig::default());
         Ok(Self {
+            configured_capacity,
             timeouts,
             client: build_client(endpoint == OPENAI_ENDPOINT, timeouts)?,
             endpoint,
@@ -145,6 +152,7 @@ impl ResponsesModel {
     ) -> Result<Self, String> {
         let timeouts = Timeouts::from(&config);
         Ok(Self {
+            configured_capacity: config.context_window_tokens,
             timeouts,
             client: build_client(false, timeouts)?,
             endpoint: format!("{origin}/v1/responses"),
@@ -187,7 +195,10 @@ impl ResponsesModel {
                     None => None,
                 };
                 let found = found.ok_or(E::ModelUnavailable)?;
-                if found.context_window_tokens.is_none() && !found.checked_props {
+                if self.configured_capacity.is_none()
+                    && found.context_window_tokens.is_none()
+                    && !found.checked_props
+                {
                     let url = reqwest::Url::parse_with_params(
                         &format!("{origin}/props"),
                         &[("model", &found.id)],
@@ -283,6 +294,10 @@ impl ResponsesModel {
 
 #[async_trait]
 impl ModelProvider for ResponsesModel {
+    fn configured_context_window_tokens(&self) -> Option<std::num::NonZeroU32> {
+        self.configured_capacity
+    }
+
     /// llama-server: its readiness and served models, as before a request
     /// (`/health`, `/v1/models`); no conversation is sent. OpenAI cannot be
     /// checked without a request.
@@ -390,7 +405,9 @@ impl ModelProvider for ResponsesModel {
             response,
             names,
             llamacpp,
-            model.context_window_tokens,
+            self.configured_capacity
+                .map(|n| u64::from(n.get()))
+                .or(model.context_window_tokens),
             timing,
             cancel,
         )))
@@ -473,7 +490,9 @@ fn events(
                 arguments,
             };
         }
-        if let Some(mut usage) = parsed.usage() {
+        let usage = parsed.usage();
+        if usage.is_some() || context_window_tokens.is_some() {
+            let mut usage = usage.unwrap_or_default();
             usage.context_window_tokens = context_window_tokens;
             yield ModelEvent::Usage { usage };
         }

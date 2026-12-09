@@ -190,7 +190,7 @@ fn user(text: &str) -> Vec<ContextItem> {
 
 fn openai(server: &Server) -> ResponsesModel {
     let endpoint = openai_endpoint(Some(&format!("{}/v1/responses", server.origin))).unwrap();
-    ResponsesModel::openai(endpoint, KEY.into(), "gpt-test".into()).unwrap()
+    ResponsesModel::openai(endpoint, KEY.into(), "gpt-test".into(), None).unwrap()
 }
 
 async fn collect(
@@ -438,6 +438,38 @@ async fn llamacpp_reports_the_selected_models_runtime_context_capacity() {
             .any(|event| matches!(event, ModelEvent::Usage { usage }
         if usage.input_tokens == Some(128) && usage.context_window_tokens == Some(8192)))
     );
+}
+
+#[tokio::test]
+async fn a_configured_llama_capacity_overrides_discovery_even_without_usage_counts() {
+    for discovered in [Some(8192), None] {
+        let server = Server::new(vec![
+            Reply::Json(200, json!({"status": "ok"})),
+            Reply::Json(
+                200,
+                json!({"data": [{"id": "selected", "meta": {"n_ctx": discovered}}]}),
+            ),
+            Reply::Sse(frames(&text_events("hi"))),
+        ])
+        .await;
+        let config: LlamaConfig =
+            serde_json::from_value(json!({"context_window_tokens": 32768})).unwrap();
+        let model = ResponsesModel::llamacpp(server.origin.clone(), String::new(), config).unwrap();
+        assert_eq!(
+            model.configured_context_window_tokens().map(|n| n.get()),
+            Some(32768)
+        );
+        let events = collect(&model, request(user("hi"))).await.unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ModelEvent::Usage { usage }
+            if usage.context_window_tokens == Some(32768) && usage.input_tokens.is_none()))
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].0.starts_with("POST /v1/responses "));
+    }
 }
 
 #[tokio::test]

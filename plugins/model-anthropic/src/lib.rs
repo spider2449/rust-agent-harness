@@ -125,6 +125,7 @@ struct Config {
     api_key_env: Option<String>,
     endpoint: Option<String>,
     max_tokens: Option<u32>,
+    context_window_tokens: Option<std::num::NonZeroU32>,
     effort: Option<String>,
     refusal_fallback: Option<bool>,
 }
@@ -150,6 +151,7 @@ impl Config {
         Ok(Settings {
             model,
             max_tokens,
+            context_window_tokens: self.context_window_tokens,
             effort,
             refusal_fallback: self.refusal_fallback.unwrap_or(true),
         })

@@ -1242,11 +1242,15 @@ async fn the_web_ui_works_in_a_real_browser() {
     for (usage, expected) in [
         (
             json!({"input_tokens": 500, "context_window_tokens": 1000}),
-            "Context 50.0%",
+            "Context 50.0% · 1,000 tokens (auto)",
         ),
         (
             json!({"input_tokens": 125, "context_window_tokens": 1000}),
-            "Context 12.5%",
+            "Context 12.5% · 1,000 tokens (auto)",
+        ),
+        (
+            json!({"context_window_tokens": 1000}),
+            "Context 1,000 tokens (auto)",
         ),
         (json!({"input_tokens": 42}), "Context 42 tokens"),
         (json!({"output_tokens": 10}), "Context —"),
@@ -3026,7 +3030,7 @@ async fn settings_change_the_model_assistant_tools_and_loop_in_the_browser() {
         "{{ const provider = document.querySelector('#settings-body select'); \
          provider.value = 'model-llamacpp'; provider.dispatchEvent(new Event('change')); \
          const fields = document.querySelectorAll('#settings-body input[type=number]'); \
-         [30, 300, 1800].forEach((v, i) => fields[i].value = v); {}; true }}",
+         [30, 300, 1800, 32768].forEach((v, i) => fields[i].value = v); {}; true }}",
         save("Save model")
     ))
     .await;
@@ -3040,9 +3044,19 @@ async fn settings_change_the_model_assistant_tools_and_loop_in_the_browser() {
         "connect_timeout_secs = 30",
         "read_timeout_secs = 300",
         "request_timeout_secs = 1800",
+        "context_window_tokens = 32768",
     ] {
         assert!(file.contains(setting), "{file}");
     }
+    assert_eq!(
+        page.eval("byId('context-usage').textContent").await,
+        "Context 32,768 tokens (manual)"
+    );
+    page.eval(r#"onEvent(state.current, {type: 'model_usage', usage: {input_tokens: 8192, context_window_tokens: 16384}}); true"#).await;
+    assert_eq!(
+        page.eval("byId('context-usage').textContent").await,
+        "Context 25.0% · 32,768 tokens (manual)"
+    );
 
     page.eval("true").await;
     // The refused model configuration answers 400; that network error is

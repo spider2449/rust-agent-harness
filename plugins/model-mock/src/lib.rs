@@ -45,6 +45,7 @@ impl MockModelPlugin {
 #[serde(deny_unknown_fields)]
 struct Config {
     label: Option<String>,
+    context_window_tokens: Option<std::num::NonZeroU32>,
 }
 
 #[async_trait]
@@ -61,19 +62,27 @@ impl Plugin for MockModelPlugin {
     async fn apply(&self, scope: &mut Scope) -> Result<(), PluginError> {
         let config: Config = rah_api::config::parse(scope.config())?;
         let label = config.label.unwrap_or_else(|| scope.id().to_string());
-        scope.provide(MODEL, Arc::new(MockModel { label }))?;
+        scope.provide(
+            MODEL,
+            Arc::new(MockModel {
+                label,
+                context_window_tokens: config.context_window_tokens,
+            }),
+        )?;
         Ok(())
     }
 }
 
 pub struct MockModel {
     label: String,
+    context_window_tokens: Option<std::num::NonZeroU32>,
 }
 
 impl MockModel {
     pub fn new(label: impl Into<String>) -> Self {
         Self {
             label: label.into(),
+            context_window_tokens: None,
         }
     }
 
@@ -172,6 +181,10 @@ fn render(output: &ToolOutput) -> String {
 
 #[async_trait]
 impl ModelProvider for MockModel {
+    fn configured_context_window_tokens(&self) -> Option<std::num::NonZeroU32> {
+        self.context_window_tokens
+    }
+
     async fn stream(
         &self,
         request: ModelRequest,
@@ -181,7 +194,8 @@ impl ModelProvider for MockModel {
             return Err(ModelError::Cancelled);
         }
         let mut events = self.respond(&request);
-        let usage = estimated_usage(&request, &events);
+        let mut usage = estimated_usage(&request, &events);
+        usage.context_window_tokens = self.context_window_tokens.map(|n| u64::from(n.get()));
         events.insert(events.len().saturating_sub(1), ModelEvent::Usage { usage });
         Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
     }

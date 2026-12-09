@@ -24,6 +24,7 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Request settings that do not depend on the conversation.
 pub(crate) struct Settings {
+    pub context_window_tokens: Option<std::num::NonZeroU32>,
     /// `<base_url>`, without a trailing slash.
     pub base_url: String,
     /// The model to ask; `None` uses the one model the server serves.
@@ -145,6 +146,9 @@ impl ChatCompletionsModel {
     }
 
     async fn context_capacity(&self, model: &str) -> Option<u64> {
+        if let Some(capacity) = self.configured_context_window_tokens() {
+            return Some(u64::from(capacity.get()));
+        }
         if !self.settings.llamacpp {
             return None;
         }
@@ -212,6 +216,10 @@ impl ChatCompletionsModel {
 
 #[async_trait]
 impl ModelProvider for ChatCompletionsModel {
+    fn configured_context_window_tokens(&self) -> Option<std::num::NonZeroU32> {
+        self.settings.context_window_tokens
+    }
+
     /// `GET <base_url>/models`. Any answer means the server is up, except a
     /// refused key, which every request would meet too. Gateways without
     /// `/models` answer 404 and still count as reachable.
@@ -370,7 +378,9 @@ fn events(
                 arguments,
             };
         }
-        if let Some(mut usage) = parsed.usage() {
+        let usage = parsed.usage();
+        if usage.is_some() || capacity.is_some() {
+            let mut usage = usage.unwrap_or_default();
             usage.context_window_tokens = capacity;
             yield ModelEvent::Usage { usage };
         }

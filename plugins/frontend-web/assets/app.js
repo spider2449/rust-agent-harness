@@ -30,6 +30,8 @@ const state = {
   info: null,
   // Tokens the model reported per session since this page was opened.
   usage: new Map(),
+  contextModelKey: undefined,
+  configuredContextCapacity: null,
 };
 
 // The token arrives in the URL fragment, which browsers never send to a
@@ -1382,28 +1384,36 @@ function formatTokens(count) {
   return count >= 10000 ? `${(count / 1000).toFixed(count >= 100000 ? 0 : 1)}k` : String(count);
 }
 
+function clearLatestUsage() {
+  for (const total of state.usage.values()) delete total.lastUsage;
+}
+
 function renderUsage() {
   const item = $("status-usage");
   const total = state.current && state.usage.get(state.current);
   item.hidden = !total;
   const context = $("context-usage");
-  context.textContent = "Context —";
-  context.title = total ? "The provider did not report context usage" : "Waiting for model usage";
-  if (!total) return;
-  item.textContent = `${formatTokens(total.input)} in · ${formatTokens(total.output)} out`;
-  const { input_tokens: input, context_window_tokens: capacity } = total.lastUsage;
+  const { input_tokens: input, context_window_tokens: detected } = total?.lastUsage || {};
+  const configured = state.configuredContextCapacity;
+  const capacity = configured ?? detected;
   const hasInput = Number.isSafeInteger(input) && input >= 0;
-  const hasContext = hasInput
-    && Number.isSafeInteger(capacity) && capacity > 0;
-  if (hasContext) {
-    const percent = (100 * input / capacity).toFixed(1);
-    context.textContent = `Context ${percent}%`;
-    context.title = `Latest request input: ${input} of ${capacity} context tokens.`;
+  const hasCapacity = Number.isSafeInteger(capacity) && capacity > 0;
+  context.textContent = "Context —";
+  context.title = total?.lastUsage ? "The provider did not report context usage" : "Waiting for model usage";
+  if (hasCapacity) {
+    const source = configured !== null ? "manual" : "auto";
+    const size = capacity.toLocaleString("en-US");
+    const percent = hasInput ? `${(100 * input / capacity).toFixed(1)}% · ` : "";
+    context.textContent = `Context ${percent}${size} tokens (${source})`;
+    context.title = `Context capacity: ${size} tokens (${source}).`
+      + (hasInput ? ` Latest request input: ${input.toLocaleString("en-US")} tokens.` : "");
   } else if (hasInput) {
     context.textContent = `Context ${formatTokens(input)} tokens`;
     context.title = `Latest request input: ${input} tokens. The provider did not report the context capacity.`;
   }
-  item.title = (hasContext ? `Latest request input: ${input} of ${capacity} context tokens.\n` : "")
+  if (!total) return;
+  item.textContent = `${formatTokens(total.input)} in · ${formatTokens(total.output)} out`;
+  item.title = (hasInput && hasCapacity ? `Latest request input: ${input} of ${capacity} context tokens.\n` : "")
     + `Tokens the model reported for this session since the page was opened: `
     + `${total.input} input (${total.cached} cached), ${total.output} output, `
     + `${total.requests} model request${total.requests === 1 ? "" : "s"}`;
@@ -3880,6 +3890,12 @@ async function loadStatus() {
     status.model && !down ? "" : "bad",
   );
   announceProvider("model", status.model);
+  const capacity = status.model?.context_window_tokens ?? null;
+  const contextModelKey = JSON.stringify([status.model?.plugin, status.model?.kind, status.model?.model, capacity]);
+  if (state.contextModelKey !== undefined && state.contextModelKey !== contextModelKey) clearLatestUsage();
+  state.contextModelKey = contextModelKey;
+  state.configuredContextCapacity = capacity;
+  renderUsage();
   announceProvider("loop", status.loop);
   const [text, title, bad] = agentText(status);
   statusItem("status-agent", text, title, bad ? "bad" : "");

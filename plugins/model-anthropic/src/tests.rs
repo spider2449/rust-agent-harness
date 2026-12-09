@@ -199,6 +199,7 @@ fn settings(model: &str) -> Settings {
     Settings {
         model: model.into(),
         max_tokens: DEFAULT_MAX_TOKENS,
+        context_window_tokens: None,
         effort: None,
         refusal_fallback: true,
     }

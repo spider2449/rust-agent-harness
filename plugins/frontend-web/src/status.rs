@@ -40,6 +40,12 @@ pub(crate) async fn status(State(shared): State<AppState>) -> ApiResult {
     let mut model = provider(kernel, models.first().map(|(id, _)| id.clone()));
     if let Some(model) = model.as_object_mut() {
         model.insert("health".into(), health);
+        if let Some(capacity) = models
+            .first()
+            .and_then(|(_, provider)| provider.configured_context_window_tokens())
+        {
+            model.insert("context_window_tokens".into(), json!(capacity.get()));
+        }
     }
     Ok(Json(json!({
         "workspace": workspace,
