@@ -110,8 +110,8 @@ impl WaterfallHook for ToolInputRepair {
 
 /// A model request did not fit the model's context window (ADR 0052). A
 /// handler returns a smaller request, for example with old history
-/// summarized; the loop sends it once. A request that comes back unchanged
-/// ends the turn with the overflow error.
+/// summarized. The loop can call the hook on each overflow up to the
+/// recovery limit. A request that does not get smaller ends recovery.
 pub struct ModelOverflow;
 
 impl WaterfallHook for ModelOverflow {

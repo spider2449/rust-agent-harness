@@ -128,6 +128,103 @@ fn screenshot(id: &str) -> ContextItem {
     }
 }
 
+#[tokio::test]
+async fn an_overflow_retries_with_shorter_current_turn_results() {
+    use rah_api::{
+        model::{ModelError, ModelProvider, ModelStream},
+        retry::{self, RetryPolicy},
+    };
+    use std::sync::Mutex as StdMutex;
+
+    #[derive(Default)]
+    struct SmallWindow(StdMutex<Vec<ModelRequest>>);
+
+    #[async_trait]
+    impl ModelProvider for SmallWindow {
+        async fn stream(
+            &self,
+            request: ModelRequest,
+            _cancel: CancellationToken,
+        ) -> Result<ModelStream, ModelError> {
+            let oversized = request.items.iter().map(size).sum::<usize>() > 6_000;
+            self.0.lock().unwrap().push(request);
+            if oversized {
+                return Err(ModelError::ContextOverflow("test window exceeded".into()));
+            }
+            Ok(Box::pin(futures::stream::iter([Ok(
+                rah_protocol::ModelEvent::Completed,
+            )])))
+        }
+    }
+
+    let kernel = Kernel::new();
+    kernel
+        .mount(
+            Arc::new(ContextPlugin::new("context")),
+            MountOptions::default(),
+        )
+        .await
+        .unwrap();
+    let system = ContextItem::System {
+        text: "system".into(),
+    };
+    let text = "測".repeat(10_000);
+    let result = ContextItem::ToolResult {
+        call_id: "1".into(),
+        output: ToolOutput {
+            content: vec![ToolContent::Text(text.clone())],
+            is_error: true,
+        },
+    };
+    let original = request(vec![
+        system.clone(),
+        user("older work"),
+        assistant("done"),
+        user("current task"),
+        call("1"),
+        result,
+        call("2"),
+        screenshot("2"),
+    ]);
+    let model = SmallWindow::default();
+    let mut retries = 0;
+    let opened = retry::stream(
+        &model,
+        Some(&kernel.handle()),
+        original.clone(),
+        &CancellationToken::new(),
+        &RetryPolicy::standard(),
+        |_| retries += 1,
+    )
+    .await;
+    assert!(opened.is_ok());
+    assert_eq!(retries, 1);
+    let sent = model.0.into_inner().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], original);
+    let items = &sent[1].items;
+    assert_eq!(items[0], system);
+    assert_eq!(items[2..4], [user("current task"), call("1")]);
+    let ContextItem::ToolResult { call_id, output } = &items[4] else {
+        panic!("missing shortened result");
+    };
+    assert_eq!(call_id.as_str(), "1");
+    assert!(output.is_error);
+    assert_eq!(
+        output.content,
+        [
+            ToolContent::Text(text[..3_999].to_owned()),
+            ToolContent::Text(TRUNCATED_RESULT.into()),
+        ]
+    );
+    assert_eq!(items[5], call("2"));
+    assert!(matches!(
+        &items[6],
+        ContextItem::ToolResult { call_id, output } if call_id.as_str() == "2"
+            && output.content.iter().all(|part| matches!(part, ToolContent::Text(_)))
+    ));
+}
+
 #[test]
 fn images_are_sent_in_the_current_turn_only_and_count_a_fixed_size() {
     let items = vec![

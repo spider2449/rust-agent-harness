@@ -18,6 +18,9 @@
 //! - Images in tool results are sent only in the current turn. Earlier ones
 //!   are replaced by a short text, and each counts as [`IMAGE_CHARS`]
 //!   characters in the window.
+//! - After a context overflow, a smaller history window and shorter tool
+//!   results make room for the retry. Tool calls and result IDs stay
+//!   paired, and the complete results stay in the session log.
 //! - Memory notes, injected after the system prompt (at most
 //!   `max_memory_bytes`, read on every request). With memory the plugin also
 //!   provides `memory.remember {note}` (`write` permission), which appends one
@@ -40,7 +43,7 @@ use std::{
 
 use rah_api::{
     KernelHandle, Plugin, PluginError, PluginId, PluginManifest, Scope, async_trait,
-    hooks::ModelBeforeRequest,
+    hooks::{ModelBeforeRequest, ModelOverflow},
     sandbox::SANDBOX,
     tools::{TOOLS_SERVICE, Tool, ToolContext, ToolError, describe_image, provide_tools},
 };
@@ -53,6 +56,11 @@ use tokio::{io::AsyncWriteExt, sync::Mutex};
 
 const DEFAULT_MAX_ITEMS: usize = 200;
 const DEFAULT_MAX_CHARS: usize = 200_000;
+const OVERFLOW_HISTORY_BYTES: usize = 16_000;
+const OVERFLOW_RESULTS_BYTES: usize = 8_000;
+const OVERFLOW_RESULT_BYTES: usize = 4_000;
+const TRUNCATED_RESULT: &str =
+    "[Tool output shortened for context overflow. A result is already recorded for this call.]";
 /// What one image counts for in `max_chars`: roughly what a model is
 /// charged for an image, not the size of its data.
 pub const IMAGE_CHARS: usize = 4_000;
@@ -190,6 +198,9 @@ impl Plugin for ContextPlugin {
                 };
                 shape(request, system.as_deref(), notes.as_deref(), window)
             }
+        });
+        scope.hook_waterfall::<ModelOverflow, _, _>(0, move |request| async move {
+            shrink_for_overflow(request, window)
         });
         let tools: Vec<Arc<dyn Tool>> = match memory {
             Some(memory) => vec![Arc::new(Remember(memory))],
@@ -383,6 +394,75 @@ pub fn shape(
     items.extend(history.into_iter().skip(start));
     request.items = items;
     request
+}
+
+fn shrink_for_overflow(mut request: ModelRequest, window: Window) -> ModelRequest {
+    let history_bytes: usize = request
+        .items
+        .iter()
+        .skip_while(|item| matches!(item, ContextItem::System { .. }))
+        .map(size)
+        .sum();
+    let max_chars = (history_bytes / 2)
+        .clamp(1, OVERFLOW_HISTORY_BYTES)
+        .min(window.max_chars);
+    request = shape(
+        request,
+        None,
+        None,
+        Window {
+            max_chars,
+            ..window
+        },
+    );
+
+    let result_bytes: usize = request
+        .items
+        .iter()
+        .filter(|item| matches!(item, ContextItem::ToolResult { .. }))
+        .map(size)
+        .sum();
+    let mut remaining = (result_bytes / 4).min(OVERFLOW_RESULTS_BYTES);
+    for item in request.items.iter_mut().rev() {
+        if let ContextItem::ToolResult { output, .. } = item {
+            remaining -= shorten_tool_result(output, remaining.min(OVERFLOW_RESULT_BYTES));
+        }
+    }
+    request
+}
+
+/// Spend the byte budget on the prefix of the result and mark any omission.
+fn shorten_tool_result(output: &mut ToolOutput, mut remaining: usize) -> usize {
+    let budget = remaining;
+    let mut retained = Vec::new();
+    for content in std::mem::take(&mut output.content) {
+        let content = match content {
+            ToolContent::Image(image) => ToolContent::Text(format!(
+                "{} (image omitted for context overflow)",
+                describe_image(&image)
+            )),
+            other => other,
+        };
+        let text = match &content {
+            ToolContent::Text(text) => std::borrow::Cow::Borrowed(text.as_str()),
+            ToolContent::Json(value) => std::borrow::Cow::Owned(value.to_string()),
+            ToolContent::Image(_) => unreachable!("images were replaced with text"),
+        };
+        if text.len() <= remaining {
+            remaining -= text.len();
+            retained.push(content);
+            continue;
+        }
+        let end = text.floor_char_boundary(remaining);
+        if end > 0 {
+            retained.push(ToolContent::Text(text[..end].to_owned()));
+        }
+        remaining -= end;
+        retained.push(ToolContent::Text(TRUNCATED_RESULT.into()));
+        break;
+    }
+    output.content = retained;
+    budget - remaining
 }
 
 /// Where memory notes live.

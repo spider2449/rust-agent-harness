@@ -15,13 +15,17 @@ use rah_api::{
     hooks::{ModelBeforeRequest, ModelOverflow},
     kernel::MountOptions,
     model::{MODEL, ModelError, ModelProvider, ModelStream, answer_side_question},
-    session::SESSION,
+    session::{SESSION, rebuild_context},
+    tools::{Tool, ToolContext, ToolError, provide_tools},
 };
 use rah_protocol::{
     AgentEvent, ContextItem, ModelEvent, ModelRequest, PermissionLevel, RequestId, SessionEntry,
-    ToolDefinition, ToolName,
+    ToolContent, ToolDefinition, ToolName, ToolOutput,
 };
 use serde_json::json;
+
+const DIAGNOSTIC_TASK: &str = "Run the long diagnostic and continue.";
+const DIAGNOSTIC_BYTES: usize = 40_000;
 
 /// A model whose window holds `window` characters of conversation.
 struct SmallWindow {
@@ -40,6 +44,14 @@ fn chars(request: &ModelRequest) -> usize {
             | ContextItem::User { text }
             | ContextItem::UserGuidance { text }
             | ContextItem::Assistant { text } => text.len(),
+            ContextItem::ToolResult { output, .. } => output
+                .content
+                .iter()
+                .map(|part| match part {
+                    ToolContent::Text(text) => text.len(),
+                    _ => 0,
+                })
+                .sum(),
             _ => 0,
         })
         .sum()
@@ -64,6 +76,17 @@ impl ModelProvider for SmallWindow {
         if size > self.window {
             self.overflows.fetch_add(1, Ordering::SeqCst);
             return Err(ModelError::ContextOverflow("too long".into()));
+        }
+        if matches!(request.items.last(), Some(ContextItem::User { text }) if text == DIAGNOSTIC_TASK)
+        {
+            return Ok(Box::pin(futures::stream::iter([
+                Ok(ModelEvent::ToolCall {
+                    call_id: "diagnostic-1".into(),
+                    name: ToolName::new("test.diagnostic"),
+                    arguments: json!({}),
+                }),
+                Ok(ModelEvent::Completed),
+            ])));
         }
         Ok(Box::pin(futures::stream::iter(vec![
             Ok(ModelEvent::TextDelta { text: "ok".into() }),
@@ -164,7 +187,7 @@ async fn an_overflow_compacts_the_history_and_the_turn_goes_on() {
 }
 
 #[tokio::test]
-async fn without_compaction_the_overflow_ends_the_turn_with_a_clear_error() {
+async fn an_oversized_user_message_ends_the_turn_with_a_clear_error() {
     let (kernel, _dir, model) = setup("overflow-plain", false).await;
     let handle = kernel.handle();
     let session = new_session(&handle).await;
@@ -177,6 +200,96 @@ async fn without_compaction_the_overflow_ends_the_turn_with_a_clear_error() {
         other => panic!("expected a failure, got {other:?}"),
     }
     assert_eq!(model.overflows.load(Ordering::SeqCst), 1);
+}
+
+struct DiagnosticTool(Arc<AtomicU32>);
+
+#[async_trait]
+impl Tool for DiagnosticTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: ToolName::new("test.diagnostic"),
+            description: "Returns long diagnostic output".into(),
+            input_schema: json!({ "type": "object" }),
+            permission: PermissionLevel::None,
+        }
+    }
+
+    async fn call(&self, _: serde_json::Value, _: ToolContext) -> Result<ToolOutput, ToolError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(ToolOutput {
+            content: vec![ToolContent::Text("x".repeat(DIAGNOSTIC_BYTES))],
+            is_error: false,
+        })
+    }
+}
+
+struct DiagnosticPlugin(PluginManifest, Arc<AtomicU32>);
+
+#[async_trait]
+impl Plugin for DiagnosticPlugin {
+    fn manifest(&self) -> &PluginManifest {
+        &self.0
+    }
+
+    async fn apply(&self, scope: &mut Scope) -> Result<(), PluginError> {
+        provide_tools(scope, vec![Arc::new(DiagnosticTool(self.1.clone()))])?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn repeated_overflow_recovers_the_same_turn_without_rerunning_the_tool() {
+    let (kernel, _dir, model) = setup("overflow-long-tool-result", false).await;
+    kernel
+        .update_config(
+            &"policy-authority".into(),
+            json!({ "decisions": { "test.diagnostic": "allow" } }),
+        )
+        .await
+        .unwrap();
+    let executions = Arc::new(AtomicU32::new(0));
+    kernel
+        .mount(
+            Arc::new(DiagnosticPlugin(
+                PluginManifest::new("test-diagnostic", "1").provides(["tools"]),
+                executions.clone(),
+            )),
+            MountOptions::default(),
+        )
+        .await
+        .unwrap();
+    let handle = kernel.handle();
+    let session = new_session(&handle).await;
+
+    let events = turn(&handle, &session, DIAGNOSTIC_TASK).await;
+    assert!(
+        matches!(events.last(), Some(AgentEvent::Completed { .. })),
+        "{events:?}"
+    );
+    assert_eq!(reply(&events), "ok");
+    assert_eq!(model.overflows.load(Ordering::SeqCst), 2);
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    let retries: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ModelRetrying {
+                attempt,
+                model_request_id,
+                ..
+            } => Some((*attempt, model_request_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(retries.len(), 2);
+    assert_eq!((retries[0].0, retries[1].0), (1, 2));
+    assert_eq!(retries[0].1, retries[1].1);
+    let records = handle.get(SESSION).unwrap().read(&session).await.unwrap();
+    assert!(rebuild_context(&records).iter().any(|item| matches!(
+        item,
+        ContextItem::ToolResult { output, .. }
+            if matches!(output.content.as_slice(), [ToolContent::Text(text)] if text.len() == DIAGNOSTIC_BYTES)
+    )));
 }
 
 struct AddTool(PluginManifest);

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v0.45.48 (2026-12-09)
+
+- Recover from provider context overflows with up to three progressively
+  smaller requests. Shorten long tool results in the model context so the
+  agent can continue the same turn without rerunning tools.
+- Show configured or detected context capacity before the first model turn.
+
 ## v0.45.47 (2026-12-09)
 
 - Set a provider's context window manually in model settings. The bottom

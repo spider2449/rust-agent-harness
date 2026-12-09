@@ -2,7 +2,10 @@
 //! The loops can also retry a provider-marked stream interruption by
 //! discarding that attempt's provisional output before opening the request again.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    io::{self, Write},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use futures::StreamExt;
 use rah_protocol::{AgentEvent, ModelEvent, ModelRequest, ModelRequestId, SessionId, ToolName};
@@ -30,6 +33,7 @@ pub struct RetryPolicy {
 
 /// Retries a provider may be given at most.
 pub const MAX_RETRIES: u32 = 100;
+const MAX_OVERFLOW_RESENDS: u32 = 3;
 
 impl RetryPolicy {
     /// Ten retries, waiting 2, 4, 8 and then 10 seconds (about 84 seconds in
@@ -116,9 +120,8 @@ fn jittered(gap: Duration, floor: Duration) -> Duration {
 ///
 /// When the provider says the request does not fit its context window
 /// ([`ModelError::ContextOverflow`]) and a `kernel` is given, the
-/// `model.overflow` hook may return a smaller request (ADR 0052). It is sent
-/// once, at once, and does not count as a retry; a request the hook leaves
-/// unchanged ends with the overflow error.
+/// `model.overflow` hook may return a smaller request (ADR 0052). Up to three
+/// smaller requests can be sent without delay or using the transient retry budget.
 pub async fn stream(
     model: &dyn ModelProvider,
     kernel: Option<&KernelHandle>,
@@ -237,8 +240,11 @@ where
     F: Future<Output = Result<T, ModelError>> + Send,
 {
     let mut attempt = 0;
-    let mut shrunk = false;
+    let mut overflow_resends = 0;
     loop {
+        if cancel.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
         let (error, opened) = match model.stream(request.clone(), cancel.clone()).await {
             Ok(stream) => match consume(stream).await {
                 Ok(result) => return Ok(result),
@@ -246,35 +252,35 @@ where
             },
             Err(error) => (error, false),
         };
-        if let (ModelError::ContextOverflow(_), Some(kernel), false, false) =
-            (&error, kernel, shrunk, opened)
-        {
-            shrunk = true;
-            let smaller = kernel
-                .waterfall::<ModelOverflow>(request.clone())
-                .await
-                .map(|mut smaller| {
-                    // A smaller request stays tool-free if the original was.
-                    if request.tools.is_empty() {
-                        smaller.tools.clear();
-                    }
-                    smaller
-                });
-            if let Ok(smaller) = smaller
-                && smaller != request
-            {
-                request = smaller;
-                on_retry(Retrying {
-                    attempt: 1,
-                    retries: 1,
-                    delay: Duration::ZERO,
-                    reason: "the request is larger than the model's context window; \
-                             sending it again with the history made smaller",
-                    discard_partial: false,
-                });
-                continue;
+        if let (ModelError::ContextOverflow(_), Some(kernel), false) = (&error, kernel, opened) {
+            if overflow_resends == MAX_OVERFLOW_RESENDS {
+                return Err(error);
             }
-            return Err(error);
+            let smaller = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ModelError::Cancelled),
+                smaller = kernel.waterfall::<ModelOverflow>(request.clone()) => smaller,
+            };
+            let Ok(mut smaller) = smaller else {
+                return Err(error);
+            };
+            if request.tools.is_empty() {
+                smaller.tools.clear();
+            }
+            if smaller == request || request_bytes(&smaller) >= request_bytes(&request) {
+                return Err(error);
+            }
+            request = smaller;
+            overflow_resends += 1;
+            on_retry(Retrying {
+                attempt: overflow_resends,
+                retries: MAX_OVERFLOW_RESENDS,
+                delay: Duration::ZERO,
+                reason: "the request is larger than the model's context window; \
+                         continuing with less context",
+                discard_partial: false,
+            });
+            continue;
         }
         let retry_after = if opened {
             matches!(error, ModelError::StreamInterrupted(_)).then_some(None)
@@ -304,6 +310,27 @@ where
             () = tokio::time::sleep(delay) => {}
         }
     }
+}
+
+/// Measure progress without allocating a second copy of image data or tool
+/// output. JSON length is a provider-neutral proxy for the request size.
+fn request_bytes(request: &ModelRequest) -> usize {
+    #[derive(Default)]
+    struct ByteCount(usize);
+
+    impl Write for ByteCount {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut count = ByteCount::default();
+    serde_json::to_writer(&mut count, request).map_or(usize::MAX, |()| count.0)
 }
 
 #[cfg(test)]
@@ -542,8 +569,11 @@ mod tests {
         async fn apply(&self, scope: &mut Scope) -> Result<(), PluginError> {
             let shrink = self.1;
             scope.hook_waterfall::<ModelOverflow, _, _>(0, move |mut request| async move {
-                if shrink {
-                    request.items.clear();
+                if shrink
+                    && let Some(rah_protocol::ContextItem::User { text }) =
+                        request.items.first_mut()
+                {
+                    text.pop();
                 }
                 request
             });
@@ -616,24 +646,28 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_second_overflow_is_not_shrunk_again() {
+    async fn repeated_overflow_is_bounded_even_when_the_hook_can_keep_shrinking() {
         let kernel = kernel_with(true).await;
         let handle = kernel.handle();
         let model = Scripted::new(vec![
             ModelError::ContextOverflow("one".into()),
             ModelError::ContextOverflow("two".into()),
+            ModelError::ContextOverflow("three".into()),
+            ModelError::ContextOverflow("four".into()),
         ]);
+        let mut attempts = Vec::new();
         let opened = stream(
             model.as_ref(),
             Some(&handle),
             big_request(),
             &CancellationToken::new(),
             &fast(5),
-            |_| {},
+            |notice| attempts.push(notice.attempt),
         )
         .await;
-        assert!(matches!(opened.err(), Some(ModelError::ContextOverflow(m)) if m == "two"));
-        assert_eq!(model.opened.load(Ordering::SeqCst), 2);
+        assert!(matches!(opened.err(), Some(ModelError::ContextOverflow(m)) if m == "four"));
+        assert_eq!(attempts, [1, 2, 3]);
+        assert_eq!(model.opened.load(Ordering::SeqCst), 4);
     }
 
     #[test]

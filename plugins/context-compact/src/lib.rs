@@ -24,8 +24,8 @@
 //! When the provider says a request does not fit its context window (ADR 0052),
 //! the plugin also answers `model.overflow`: it summarizes more than the
 //! limits above ask for, whatever `trigger_chars` says, keeping about a quarter
-//! of the history (at most `keep_chars`), and the loop sends the smaller request
-//! once.
+//! of the history (at most `keep_chars`). The loop can resend smaller requests
+//! up to the recovery limit.
 //!
 //! The summary is model output derived from untrusted content. It is marked
 //! as background, not instructions, and grants nothing: tool calls still go
@@ -420,6 +420,7 @@ impl Compactor {
             tools: Vec::new(),
         };
         let cancel = self.stop.child_token();
+        let _cancel_on_drop = cancel.clone().drop_guard();
         let collect = async {
             let mut stream = model.stream(request, cancel.clone()).await.ok()?;
             let mut text = String::new();
@@ -432,13 +433,7 @@ impl Compactor {
             }
             None
         };
-        let text = match tokio::time::timeout(self.timeout, collect).await {
-            Ok(text) => text?,
-            Err(_) => {
-                cancel.cancel();
-                return None;
-            }
-        };
+        let text = tokio::time::timeout(self.timeout, collect).await.ok()??;
         clean(&text, limits.max_summary_chars)
     }
 }

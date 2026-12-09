@@ -1,4 +1,4 @@
-# ADR 0052: A Context Overflow Is Answered by Summarizing, Once
+# ADR 0052: Context Overflow Recovery
 
 Status: Accepted
 
@@ -30,17 +30,16 @@ command surface the frontends do not share.
    provider sent reaches the user or the log.
 2. **A hook, `model.overflow`** (`rah_api::hooks::ModelOverflow`), takes the
    request and returns a smaller one. `rah_api::retry::stream` (ADR 0051)
-   runs it when opening fails with `ContextOverflow`, sends the result once,
-   at once, and does not count that as a retry. A request the hook leaves
-   unchanged, or a second overflow, ends with the overflow error. The loops
-   report it as an `AgentEvent::ModelRetrying` with a reason that names the
-   cause and no delay.
+   runs it when opening fails with `ContextOverflow`. It can send up to
+   three progressively smaller requests immediately, outside the transient
+   retry budget. Recovery stops if the compact JSON representation stops
+   shrinking or the provider rejects the last attempt. The loops report
+   each resend as an `AgentEvent::ModelRetrying` with the cause and no delay.
 3. **`context-compact` attaches to it.** It summarizes with the same
    machinery and cache as the normal path but with limits taken from the
    request: it keeps about a quarter of the history (at most `keep_chars`)
    and asks for the rest to be about half, whatever `trigger_chars` says. If
-   the summary fails, the request is unchanged and the turn ends with the
-   overflow error.
+   the summary fails, this hook leaves the request unchanged.
 4. **Not adopted:** an `auto` switch (mounting the plugin is the switch), a
    token `buffer` (there is no token count; usage reported by providers
    arrives after the request), and `manual` compaction (a frontend command,
@@ -48,14 +47,15 @@ command surface the frontends do not share.
 
 ## Consequences
 
-- A history that outgrew the window costs one failed request and one
-  summary, not the turn. A model whose window is much smaller than
-  `trigger_chars` still needs `trigger_chars` lowered to avoid the failed
-  request, but no longer fails because of it.
-- The summarizing request can itself overflow, when the oldest history is
-  larger than the window; then the summary fails and the turn ends with the
-  overflow error, which names the cause.
+- Successful recovery continues the same turn from the tool results it
+  already has. Earlier compaction can reduce the number of refused requests.
+- The summarizing request can itself overflow. A later overflow hook can
+  still shrink the request for a resend.
 - The session log is unchanged, as for normal compaction: the full
   conversation stays, and the summary exists only in the request.
-- Other plugins can attach to `model.overflow` (for example to drop tool
-  output) with the same effect and the same single attempt.
+- `context-default` attaches after `context-compact`. It narrows the history
+  window and shortens tool output from retained turns, preserving tool call
+  and result IDs. This also allows recovery when the current turn alone
+  contains a large tool result. Each pass can reduce the budget further.
+  User messages in the current turn, system instructions and tool
+  definitions still need to fit the provider's window.
