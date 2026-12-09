@@ -315,6 +315,9 @@ function levelDecision(policy, tool) {
 }
 
 const DECISION_LABELS = { allow: "allowed", ask: "asks first", deny: "off" };
+const TOOL_CHOICES = { default: "Default", allow: "Allow", ask: "Ask first", deny: "Off" };
+const MAYA_PREFIX = "maya.";
+const MAYA_PATTERN = `${MAYA_PREFIX}*`;
 
 // One switch for web search: the server makes the policy ask before each
 // `web.*` call, mounts tools-web-search and remembers the choice.
@@ -381,6 +384,18 @@ function toolsForm() {
   mode.id = "permissions-mode";
   form.append(field("Permissions", mode, "What the model may do without asking you. A tool the policy does not know is always off."));
 
+  let mayaChoice;
+  const mayaRules = Object.keys(policy.decisions || {}).filter((name) => name.startsWith(MAYA_PREFIX));
+  const maya = {
+    name: "maya",
+    description: "Applies to all Maya tools, including Python and MEL execution.",
+    permission: "mixed",
+  };
+  const tools = settings.tools.filter((tool) => !tool.name.startsWith(MAYA_PREFIX));
+  if (tools.length < settings.tools.length) {
+    tools.push(maya);
+  }
+
   // A choice per tool, for the few that need one.
   const perTool = el("details", "advanced");
   perTool.append(el("summary", "", "Advanced: a choice per tool"));
@@ -396,7 +411,7 @@ function toolsForm() {
     }
   };
   let customized = false;
-  for (const tool of [...settings.tools].sort((a, b) => a.name.localeCompare(b.name))) {
+  for (const tool of tools.sort((a, b) => a.name.localeCompare(b.name))) {
     const row = el("tr");
     const name = el("td", "", tool.name);
     if (tool.description) {
@@ -404,12 +419,17 @@ function toolsForm() {
       name.append(el("small", "description", description.length > 120 ? `${description.slice(0, 117)}…` : description));
       name.title = tool.description;
     }
-    const exact = policy.decisions && Object.prototype.hasOwnProperty.call(policy.decisions, tool.name) ? policy.decisions[tool.name] : "default";
-    if (exact !== "default") customized = true;
-    const choice = select({ default: "Default", allow: "Allow", ask: "Ask first", deny: "Off" }, exact);
+    const isMaya = tool === maya;
+    const rule = isMaya ? MAYA_PATTERN : tool.name;
+    const hasOverrides = isMaya && mayaRules.some((name) => name !== MAYA_PATTERN);
+    const value = hasOverrides ? "custom" : (Object.hasOwn(policy.decisions || {}, rule) ? policy.decisions[rule] : "default");
+    const options = hasOverrides ? { ...TOOL_CHOICES, custom: "Custom (existing Maya tool rules)" } : TOOL_CHOICES;
+    const choice = select(options, value);
+    if (value !== "default") customized = true;
     choice.setAttribute("aria-label", `Choice for ${tool.name}`);
     choice.dataset.tool = tool.name;
-    choices.push({ tool, choice });
+    if (isMaya) mayaChoice = choice;
+    else choices.push({ tool, choice });
     row.append(name, el("td", `level level-${tool.permission}`, tool.permission), el("td", "", ""));
     row.lastChild.append(choice);
     table.append(row);
@@ -427,6 +447,11 @@ function toolsForm() {
       for (const { tool, choice } of choices) {
         if (choice.value === "default") delete decisions[tool.name];
         else decisions[tool.name] = choice.value;
+      }
+      if (mayaChoice && mayaChoice.value !== "custom") {
+        // More specific rules take precedence over the group decision.
+        for (const name of mayaRules) delete decisions[name];
+        if (mayaChoice.value !== "default") decisions[MAYA_PATTERN] = mayaChoice.value;
       }
       put(next, "decisions", Object.keys(decisions).length ? decisions : "");
       if (mode.value === "full" && current !== "full" && !window.confirm("Let the model edit files and run programs without asking?")) return;
