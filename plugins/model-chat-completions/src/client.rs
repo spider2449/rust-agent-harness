@@ -109,7 +109,7 @@ impl ChatCompletionsModel {
         let mut ids: Vec<&str> = Vec::new();
         for item in catalog["data"].as_array().ok_or(E::Protocol)? {
             let id = item["id"].as_str().ok_or(E::Protocol)?;
-            if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+            if !valid_model_id(id) {
                 return Err(E::Protocol);
             }
             if !ids.contains(&id) {
@@ -133,6 +133,10 @@ impl ChatCompletionsModel {
             401 | 403 => return Err(E::Authentication),
             status => return Err(E::HttpStatus(status)),
         }
+        Self::read_json(response, limit).await
+    }
+
+    async fn read_json(response: reqwest::Response, limit: usize) -> Result<Value, E> {
         let mut stream = response.bytes_stream();
         let mut bytes = Vec::new();
         while let Some(chunk) = stream.next().await {
@@ -145,7 +149,7 @@ impl ChatCompletionsModel {
         serde_json::from_slice(&bytes).map_err(|_| E::ChunkJson)
     }
 
-    async fn context_capacity(&self, model: &str) -> Option<u64> {
+    async fn context_capacity(&self, model: &str, status_only: bool) -> Option<u64> {
         if let Some(capacity) = self.configured_context_window_tokens() {
             return Some(u64::from(capacity.get()));
         }
@@ -155,28 +159,119 @@ impl ChatCompletionsModel {
         let mut cache = self.capacity.lock().await;
         if let Some((id, capacity)) = cache.as_ref()
             && id == model
+            && (capacity.is_some() || !status_only)
         {
             return *capacity;
         }
+        let capacity = self.props_capacity(model, status_only).await;
+        if capacity.is_some() || !status_only {
+            *cache = Some((model.to_owned(), capacity));
+        }
+        capacity
+    }
+
+    async fn props_capacity(&self, model: &str, status_only: bool) -> Option<u64> {
         let base = self
             .settings
             .base_url
             .strip_suffix("/v1")
             .unwrap_or(&self.settings.base_url);
-        let url =
+        let mut url =
             reqwest::Url::parse_with_params(&format!("{base}/props"), &[("model", model)]).ok()?;
+        if status_only {
+            url.query_pairs_mut().append_pair("autoload", "false");
+        }
         let props = tokio::time::timeout(
             Duration::from_secs(2),
             self.get_json(url.as_str(), PROPS_LIMIT),
         )
         .await;
-        let capacity = props
+        props
             .ok()
             .and_then(Result::ok)
             .and_then(|props| props["default_generation_settings"]["n_ctx"].as_u64())
-            .filter(|n| *n > 0);
-        *cache = Some((model.to_owned(), capacity));
-        capacity
+            .filter(|n| *n > 0)
+    }
+
+    async fn status_capacity(&self, response: reqwest::Response) -> Option<u64> {
+        let catalog = if response.status().is_success() {
+            Self::read_json(response, DISCOVERY_LIMIT).await.ok()
+        } else {
+            None
+        };
+        let models = catalog
+            .as_ref()
+            .and_then(|catalog| catalog["data"].as_array());
+        let selected = models.and_then(|models| match self.settings.model.as_deref() {
+            Some(model) => models.iter().find(|item| item["id"] == model),
+            None => {
+                let first = models.first()?;
+                let id = first["id"].as_str().filter(|id| valid_model_id(id))?;
+                models.iter().all(|item| item["id"] == id).then_some(first)
+            }
+        });
+        if let Some(capacity) = selected
+            .and_then(|item| item["meta"]["n_ctx"].as_u64())
+            .filter(|n| *n > 0)
+        {
+            return Some(capacity);
+        }
+        let model = self.settings.model.as_deref().or_else(|| {
+            selected
+                .and_then(|item| item["id"].as_str())
+                .filter(|id| valid_model_id(id))
+        })?;
+        if self.settings.llamacpp {
+            self.context_capacity(model, true).await
+        } else if selected.is_some_and(|item| item["owned_by"] == "llamacpp") {
+            // llama.cpp's router can list models without their runtime metadata.
+            self.props_capacity(model, true).await
+        } else {
+            None
+        }
+    }
+
+    /// Any answer from /models means the server is up, except a refused key.
+    async fn probe_status(&self, cancel: CancellationToken, detect_capacity: bool) -> ModelStatus {
+        let url = format!("{}/models", self.settings.base_url);
+        let send = self.authorized(self.client.get(url)).send();
+        let response = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err("check cancelled".into()),
+            response = tokio::time::timeout(HEALTH_TIMEOUT, send) => match response {
+                Ok(Ok(response)) if matches!(response.status().as_u16(), 401 | 403) => {
+                    Err(E::Authentication.to_string())
+                }
+                Ok(Ok(response)) => Ok(response),
+                Ok(Err(_)) | Err(_) => Err(E::Unreachable.to_string()),
+            },
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(reason) => {
+                return ModelStatus {
+                    health: ModelHealth::Unavailable(reason),
+                    detected_context_window_tokens: None,
+                };
+            }
+        };
+        let detected_context_window_tokens = if detect_capacity
+            && self.settings.context_window_tokens.is_none()
+        {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                capacity = tokio::time::timeout(HEALTH_TIMEOUT, self.status_capacity(response)) => {
+                    capacity.ok().flatten()
+                }
+            }
+        } else {
+            None
+        };
+        ModelStatus {
+            health: ModelHealth::Reachable,
+            detected_context_window_tokens,
+        }
     }
 
     async fn forget_discovery(&self) {
@@ -214,54 +309,22 @@ impl ChatCompletionsModel {
     }
 }
 
+fn valid_model_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+}
+
 #[async_trait]
 impl ModelProvider for ChatCompletionsModel {
     fn configured_context_window_tokens(&self) -> Option<std::num::NonZeroU32> {
         self.settings.context_window_tokens
     }
 
-    /// `GET <base_url>/models`. Any answer means the server is up, except a
-    /// refused key, which every request would meet too. Gateways without
-    /// `/models` answer 404 and still count as reachable.
     async fn health(&self, cancel: CancellationToken) -> ModelHealth {
-        let url = format!("{}/models", self.settings.base_url);
-        let send = self.authorized(self.client.get(url)).send();
-        let response = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return ModelHealth::Unavailable("check cancelled".into()),
-            response = tokio::time::timeout(HEALTH_TIMEOUT, send) => response,
-        };
-        match response {
-            Ok(Ok(response)) if matches!(response.status().as_u16(), 401 | 403) => {
-                ModelHealth::Unavailable(E::Authentication.to_string())
-            }
-            Ok(Ok(_)) => ModelHealth::Reachable,
-            Ok(Err(_)) | Err(_) => ModelHealth::Unavailable(E::Unreachable.to_string()),
-        }
+        self.probe_status(cancel, false).await.health
     }
 
     async fn status(&self, cancel: CancellationToken) -> ModelStatus {
-        let health = self.health(cancel.child_token()).await;
-        let detected_context_window_tokens = if health == ModelHealth::Reachable
-            && self.settings.llamacpp
-            && self.settings.context_window_tokens.is_none()
-        {
-            let detect = async {
-                let model = self.model(None).await.ok()?;
-                self.context_capacity(&model).await
-            };
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => None,
-                capacity = tokio::time::timeout(HEALTH_TIMEOUT, detect) => capacity.ok().flatten(),
-            }
-        } else {
-            None
-        };
-        ModelStatus {
-            health,
-            detected_context_window_tokens,
-        }
+        self.probe_status(cancel, true).await
     }
 
     async fn stream(
@@ -285,7 +348,7 @@ impl ModelProvider for ChatCompletionsModel {
         let capacity = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ModelError::Cancelled),
-            capacity = self.context_capacity(&model) => capacity,
+            capacity = self.context_capacity(&model, false) => capacity,
         };
         let body = self.body(model, &request, &names)?;
         let post = self

@@ -111,7 +111,11 @@ async function savePlugin(slot, plugin, kind, config, label, done) {
     method: "PUT",
     body: JSON.stringify({ id: plugin?.id ?? null, kind, config }),
   });
-  if (slot === "model") clearLatestUsage();
+  if (slot === "model" && result.state === "active" &&
+      (plugin?.kind !== kind || ["model", "provider", "base_url", "endpoint"].some(
+        (key) => (plugin.config?.[key] ?? "") !== (config[key] ?? "")))) {
+    clearLatestUsage();
+  }
   await reloadSettings();
   loadPlugins().catch(() => {});
   // The status may announce the switch itself; refresh it first so that the
@@ -157,7 +161,11 @@ function modelForm() {
   const kind = select(MODEL_KINDS, current?.kind || "model-llamacpp");
   form.append(field("Model provider", kind));
   const fields = el("div", "form");
-  form.append(fields);
+  const contextWindow = textInput("", "Automatic");
+  contextWindow.id = "model-context-window";
+  contextWindow.inputMode = "numeric";
+  form.append(fields, field("Context window (tokens)", contextWindow,
+    "Enter the capacity in tokens, for example 32,768. Leave blank for automatic detection."));
   const inputs = {};
   const render = () => {
     const same = kind.value === current?.kind;
@@ -217,10 +225,7 @@ function modelForm() {
       inputs.label = textInput(value("label"), "model-mock");
       fields.append(field("Label", inputs.label, "Shown in the mock model's replies."));
     }
-    inputs.context_window_tokens = numberInput(value("context_window_tokens"), "Automatic");
-    inputs.context_window_tokens.max = "4294967295";
-    fields.append(field("Context window (tokens)", inputs.context_window_tokens,
-      "Set the provider's capacity manually, or leave empty to use automatic detection where available."));
+    contextWindow.value = value("context_window_tokens") ?? "";
   };
   kind.addEventListener("change", render);
   render();
@@ -232,6 +237,13 @@ function modelForm() {
         if (input.type === "number" && !input.reportValidity()) return;
         put(next, key, input.type === "number" ? numberOrEmpty(input) : input.value.trim());
       }
+      const context = contextWindow.value.trim();
+      const tokens = Number(context.replaceAll(",", ""));
+      if (context && (!/^(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(context) || tokens < 1 || tokens > 4294967295)) {
+        contextWindow.focus();
+        throw new Error("Enter a whole number from 1 to 4,294,967,295, or leave the context window blank for automatic detection.");
+      }
+      put(next, "context_window_tokens", context ? tokens : "");
       if (kind.value === "model-openai" && !next.model) throw new Error("Enter the OpenAI model.");
       if (kind.value === "model-chat-completions" && !next.provider && !next.base_url) {
         throw new Error("Choose a server or enter its address.");

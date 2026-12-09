@@ -496,8 +496,67 @@ async fn llamacpp_chat_uses_the_selected_models_runtime_capacity() {
     assert!(
         server.requests()[1]
             .0
-            .starts_with("GET /proxy/props?model=org%2Fmodel ")
+            .starts_with("GET /proxy/props?model=org%2Fmodel&autoload=false ")
     );
+}
+
+#[tokio::test]
+async fn compatible_status_uses_runtime_capacity_for_the_configured_model() {
+    let server = Server::new(vec![Reply::Json(
+        200,
+        json!({"data": [
+            {"id": "other", "meta": {"n_ctx": 4096}},
+            {"id": "llama5090", "meta": {"n_ctx": 32768, "n_ctx_train": 131072}}
+        ]}),
+    )])
+    .await;
+    let model = model(settings(&server, Some("llama5090")));
+    let status = model.status(CancellationToken::new()).await;
+    assert_eq!(status.health, ModelHealth::Reachable);
+    assert_eq!(status.detected_context_window_tokens, Some(32768));
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn compatible_status_can_query_llamacpp_props_without_autoload() {
+    let server = Server::new(vec![
+        Reply::Json(200, json!({"data": [{"id": "m", "owned_by": "llamacpp"}]})),
+        Reply::Json(404, json!({})),
+        Reply::Json(200, json!({"data": [{"id": "m", "owned_by": "llamacpp"}]})),
+        Reply::Json(
+            200,
+            json!({"default_generation_settings": {"n_ctx": 16384}}),
+        ),
+    ])
+    .await;
+    let model = model(settings(&server, None));
+    let status = model.status(CancellationToken::new()).await;
+    assert_eq!(status.health, ModelHealth::Reachable);
+    assert_eq!(status.detected_context_window_tokens, None);
+    let status = model.status(CancellationToken::new()).await;
+    assert_eq!(status.detected_context_window_tokens, Some(16384));
+    let requests = server.requests();
+    for index in [1, 3] {
+        assert!(
+            requests[index]
+                .0
+                .starts_with("GET /props?model=m&autoload=false ")
+        );
+    }
+}
+
+#[tokio::test]
+async fn compatible_status_does_not_use_another_models_capacity() {
+    let server = Server::new(vec![Reply::Json(
+        200,
+        json!({"data": [{"id": "other", "meta": {"n_ctx": 4096}}]}),
+    )])
+    .await;
+    let model = model(settings(&server, Some("m")));
+    let status = model.status(CancellationToken::new()).await;
+    assert_eq!(status.health, ModelHealth::Reachable);
+    assert_eq!(status.detected_context_window_tokens, None);
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[tokio::test]

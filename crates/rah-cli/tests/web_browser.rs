@@ -1243,17 +1243,17 @@ async fn the_web_ui_works_in_a_real_browser() {
     for (usage, expected) in [
         (
             json!({"input_tokens": 500, "context_window_tokens": 1000}),
-            "Context limit 1,000 tokens (auto) · 50.0%",
+            "Context 50.0% · 500 / 1,000 tokens",
         ),
         (
             json!({"input_tokens": 125, "context_window_tokens": 1000}),
-            "Context limit 1,000 tokens (auto) · 12.5%",
+            "Context 12.5% · 125 / 1,000 tokens",
         ),
         (
             json!({"context_window_tokens": 1000}),
             "Context limit 1,000 tokens (auto)",
         ),
-        (json!({"input_tokens": 42}), "Context limit —"),
+        (json!({"input_tokens": 42}), "Context 42 tokens"),
         (json!({"output_tokens": 10}), "Context limit —"),
     ] {
         let status = page.eval(&format!(
@@ -1262,6 +1262,11 @@ async fn the_web_ui_works_in_a_real_browser() {
         let status = status.as_str().unwrap();
         assert_eq!(status, expected);
     }
+    assert_eq!(
+        page.eval(r#"onEvent(state.current, {type:'model_usage',usage:{input_tokens:3000000,output_tokens:91500}}); byId('status-usage').textContent"#)
+            .await,
+        "Session total 3M in · 91.5K out"
+    );
 
     // Enter sends; the textarea does not keep a newline.
     page.eval(
@@ -3031,7 +3036,8 @@ async fn settings_change_the_model_assistant_tools_and_loop_in_the_browser() {
         "{{ const provider = document.querySelector('#settings-body select'); \
          provider.value = 'model-llamacpp'; provider.dispatchEvent(new Event('change')); \
          const fields = document.querySelectorAll('#settings-body input[type=number]'); \
-         [30, 300, 1800, 32768].forEach((v, i) => fields[i].value = v); {}; true }}",
+         [30, 300, 1800].forEach((v, i) => fields[i].value = v); \
+         byId('model-context-window').value = '32768'; {}; true }}",
         save("Save model")
     ))
     .await;
@@ -3056,7 +3062,7 @@ async fn settings_change_the_model_assistant_tools_and_loop_in_the_browser() {
     page.eval(r#"onEvent(state.current, {type: 'model_usage', usage: {input_tokens: 8192, context_window_tokens: 16384}}); true"#).await;
     assert_eq!(
         page.eval("byId('context-usage').textContent").await,
-        "Context limit 32,768 tokens (manual) · 25.0%"
+        "Context 25.0% · 8,192 / 32,768 tokens"
     );
 
     page.eval("true").await;
@@ -3080,6 +3086,15 @@ async fn settings_change_the_model_assistant_tools_and_loop_in_the_browser() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_context_limit_is_visible_before_the_first_turn() {
+    check_context_limit_before_the_first_turn("llamacpp", "endpoint").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compatible_model_context_limit_is_visible_before_the_first_turn() {
+    check_context_limit_before_the_first_turn("openai-compatible/fixture", "base_url").await;
+}
+
+async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &str) {
     let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
         eprintln!("skipped: set RAH_TEST_BROWSER to a Chromium-based browser to run this test");
         return;
@@ -3088,6 +3103,7 @@ async fn the_context_limit_is_visible_before_the_first_turn() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let mut fixture = tokio::task::JoinSet::new();
+    let compatible = endpoint_key == "base_url";
     fixture.spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let mut socket = BufReader::new(socket);
@@ -3095,6 +3111,9 @@ async fn the_context_limit_is_visible_before_the_first_turn() {
             socket.read_line(&mut request).await.unwrap();
             let body = match request.split_whitespace().nth(1) {
                 Some("/health") => r#"{"status":"ok"}"#,
+                Some("/v1/models") if compatible => {
+                    r#"{"data":[{"id":"fixture","meta":{"n_ctx":32768,"n_ctx_train":131072}}]}"#
+                }
                 Some("/v1/models") => r#"{"data":[{"id":"fixture"}]}"#,
                 Some("/props?model=fixture") => r#"{"default_generation_settings":{"n_ctx":32768}}"#,
                 _ => panic!("Unexpected request: {request}"),
@@ -3110,11 +3129,16 @@ async fn the_context_limit_is_visible_before_the_first_turn() {
             socket.write_all(response.as_bytes()).await.unwrap();
         }
     });
+    let endpoint = if compatible {
+        format!("{endpoint}/v1")
+    } else {
+        endpoint
+    };
     let web = start_with("web-browser-context-limit", |distribution, _| {
         distribution
             .set_model(
-                "llamacpp",
-                json!({"endpoint": endpoint}).as_object().unwrap(),
+                model,
+                json!({(endpoint_key): endpoint}).as_object().unwrap(),
             )
             .unwrap();
     })
@@ -3136,11 +3160,71 @@ async fn the_context_limit_is_visible_before_the_first_turn() {
         true
     );
 
+    if compatible {
+        page.eval("newSession().then(() => true)").await;
+        let usage = "byId('context-usage').textContent";
+        assert_eq!(
+            page.eval(&format!(
+                "onEvent(state.current, {{type:'model_usage',usage:{{input_tokens:8192}}}}); {usage}"
+            ))
+            .await,
+            "Context 25.0% · 8,192 / 32,768 tokens"
+        );
+        page.eval("openSettings('model').then(() => true)").await;
+        let input = "[...byId('settings-body').querySelectorAll('label')].find((label) => label.querySelector('.label').textContent === 'Context window (tokens)').querySelector('input')";
+        let save = "byId('settings-actions').querySelector('button').click()";
+        assert_eq!(
+            page.eval(&format!("{input}.value = '65,536'; {input}.value"))
+                .await,
+            "65,536"
+        );
+        page.eval(&format!("{save}; true")).await;
+        page.wait(
+            "the saved manual capacity",
+            "byId('settings-message').textContent.startsWith('Model saved.') && byId('context-usage').textContent === 'Context 12.5% · 8,192 / 65,536 tokens'",
+        )
+        .await;
+        assert_eq!(page.eval(&format!("{input}.value")).await, "65536");
+        let path = common::config_file(&web.dir);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.contains("model = \"openai-compatible/fixture\""),
+            "{saved}"
+        );
+        assert!(saved.contains("context_window_tokens = 65536"), "{saved}");
+
+        page.eval(&format!("{input}.value = '32k'; {save}; true"))
+            .await;
+        assert_eq!(
+            page.eval("byId('settings-message').textContent").await,
+            "Enter a whole number from 1 to 4,294,967,295, or leave the context window blank for automatic detection."
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+
+        page.eval("onEvent(state.current, {type:'model_usage',usage:{input_tokens:8192,context_window_tokens:65536}}); true").await;
+        page.eval(&format!("{input}.value = ''; {save}; true"))
+            .await;
+        page.wait(
+            "automatic capacity restored by clearing the manual value",
+            "byId('settings-message').textContent.startsWith('Model saved.') && byId('context-usage').textContent === 'Context 25.0% · 8,192 / 32,768 tokens'",
+        )
+        .await;
+        assert!(
+            !std::fs::read_to_string(path)
+                .unwrap()
+                .contains("context_window_tokens")
+        );
+    }
+
     fixture.shutdown().await;
     page.eval("loadStatus().then(() => true)").await;
     assert_eq!(
         page.eval("byId('context-usage').textContent").await,
-        "Context limit unavailable"
+        if compatible {
+            "Context 8,192 tokens"
+        } else {
+            "Context limit unavailable"
+        }
     );
     assert_eq!(
         page.eval("byId('context-usage').title.includes('Settings → Model')")

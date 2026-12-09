@@ -1380,8 +1380,10 @@ function addUsage(session, usage) {
   state.usage.set(session, total);
 }
 
+const compactTokens = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
+
 function formatTokens(count) {
-  return count >= 10000 ? `${(count / 1000).toFixed(count >= 100000 ? 0 : 1)}k` : String(count);
+  return count >= 10000 ? compactTokens.format(count) : String(count);
 }
 
 function clearLatestUsage() {
@@ -1406,15 +1408,17 @@ function renderUsage() {
   if (hasCapacity) {
     const source = configured != null ? "manual" : "auto";
     const size = capacity.toLocaleString("en-US");
-    const percent = hasInput ? ` · ${(100 * input / capacity).toFixed(1)}%` : "";
-    context.textContent = `Context limit ${size} tokens (${source})${percent}`;
+    context.textContent = hasInput
+      ? `Context ${(100 * input / capacity).toFixed(1)}% · ${input.toLocaleString("en-US")} / ${size} tokens`
+      : `Context limit ${size} tokens (${source})`;
     context.title = `Context capacity: ${size} tokens (${source}).`
       + (hasInput ? ` Latest request input: ${input.toLocaleString("en-US")} tokens.` : "");
   } else if (hasInput) {
+    context.textContent = `Context ${input.toLocaleString("en-US")} tokens`;
     context.title += ` Latest request input: ${input.toLocaleString("en-US")} tokens.`;
   }
   if (!total) return;
-  item.textContent = `${formatTokens(total.input)} in · ${formatTokens(total.output)} out`;
+  item.textContent = `Session total ${formatTokens(total.input)} in · ${formatTokens(total.output)} out`;
   item.title = (hasInput && hasCapacity ? `Latest request input: ${input} of ${capacity} context tokens.\n` : "")
     + `Tokens the model reported for this session since the page was opened: `
     + `${total.input} input (${total.cached} cached), ${total.output} output, `
@@ -3892,9 +3896,14 @@ async function loadStatus() {
     status.model && !down ? "" : "bad",
   );
   announceProvider("model", status.model);
-  const capacity = status.model?.context_window_tokens ?? null;
-  const contextModelKey = JSON.stringify([status.model?.plugin, status.model?.kind, status.model?.model, capacity]);
+  const contextModelKey = JSON.stringify([status.model?.plugin, status.model?.kind, status.model?.model]);
   if (state.contextModelKey !== undefined && state.contextModelKey !== contextModelKey) clearLatestUsage();
+  if ((state.contextStatus?.context_window_tokens ?? null) !== (status.model?.context_window_tokens ?? null)) {
+    // A usage event can carry the previous manual capacity along with the input count.
+    for (const total of state.usage.values()) {
+      if (total.lastUsage) delete total.lastUsage.context_window_tokens;
+    }
+  }
   state.contextModelKey = contextModelKey;
   state.contextStatus = status.model;
   renderUsage();
