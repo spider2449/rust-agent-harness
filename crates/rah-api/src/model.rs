@@ -87,10 +87,9 @@ pub enum ModelError {
         message: String,
         retry_after: Option<std::time::Duration>,
     },
-    /// The request is larger than the model's context window, so sending
-    /// less would work (ADR 0052). The text says so and carries nothing the
-    /// provider sent.
-    #[error("the request is larger than the model's context window: {0}")]
+    /// The request could not fit alongside the response in the model's
+    /// context window (ADR 0052). The text carries nothing the provider sent.
+    #[error("the model's context window was insufficient: {0}")]
     ContextOverflow(String),
     #[error("the model rejected the request: {0}")]
     Rejected(String),

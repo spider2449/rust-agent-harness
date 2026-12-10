@@ -342,6 +342,10 @@ earlier turn timeouts did not recur, and their cause is unconfirmed.
 - **The first test run after a build** can be much slower on Windows (a
   scan of the new binaries); the browser tests allow 30 seconds per page
   condition and 90 seconds per DevTools command for that.
+- **Chrome DevTools startup** intermittently refused the loopback connection
+  for `the_context_limit_is_visible_before_the_first_turn` on Windows on
+  2026-12-10. Both context-limit tests passed on a rerun with
+  `--test-threads=1`.
 - **A running `rah` locks `target\debug\rah.exe`,** so `cargo test` fails to
   relink it ("Access is denied"). Stop `rah`, or build the tests elsewhere:
   `$env:CARGO_TARGET_DIR = "target/agent"`.

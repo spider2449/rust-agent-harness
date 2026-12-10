@@ -36,6 +36,8 @@ pub(crate) struct Settings {
     /// Whether the server is on this machine: no proxy is used.
     pub loopback: bool,
     pub llamacpp: bool,
+    /// Custom OpenAI-compatible endpoint, which may front a llama.cpp server.
+    pub compatible_props: bool,
 }
 
 /// An OpenAI-compatible Chat Completions model. Credentials are never exposed
@@ -223,8 +225,10 @@ impl ChatCompletionsModel {
         })?;
         if self.settings.llamacpp {
             self.context_capacity(model, true).await
-        } else if selected.is_some_and(|item| item["owned_by"] == "llamacpp") {
-            // llama.cpp's router can list models without their runtime metadata.
+        } else if selected
+            .is_some_and(|item| self.settings.compatible_props || item["owned_by"] == "llamacpp")
+        {
+            // Routers and proxies can omit runtime metadata and the owner.
             self.props_capacity(model, true).await
         } else {
             None
@@ -394,7 +398,13 @@ impl ModelProvider for ChatCompletionsModel {
         if !event_stream {
             return Err(E::Protocol.into());
         }
-        Ok(Box::pin(events(response, names, cancel, capacity)))
+        Ok(Box::pin(events(
+            response,
+            names,
+            cancel,
+            capacity,
+            self.settings.max_tokens,
+        )))
     }
 }
 
@@ -403,6 +413,7 @@ fn events(
     names: ToolNames,
     cancel: CancellationToken,
     capacity: Option<u64>,
+    max_tokens: Option<u32>,
 ) -> impl Stream<Item = Result<ModelEvent, ModelError>> + Send + 'static {
     async_stream::try_stream! {
         let mut bytes = response.bytes_stream();
@@ -455,7 +466,23 @@ fn events(
         }
         // A finish reason is required; `[DONE]` alone does not complete a
         // response.
-        for (call_id, wire_name, arguments) in parsed.finish().map_err(ModelError::from)? {
+        let usage = parsed.usage();
+        let calls = match parsed.finish() {
+            Err(E::Truncated) => {
+                if let Some(mut usage) = usage {
+                    usage.context_window_tokens = capacity;
+                    yield ModelEvent::Usage { usage };
+                    if ran_short_of_context(usage, capacity, max_tokens) {
+                        Err(ModelError::ContextOverflow(
+                            "generation ran short of space in the model's context window".into(),
+                        ))?;
+                    }
+                }
+                Err(ModelError::from(E::Truncated))?
+            }
+            result => result.map_err(ModelError::from)?,
+        };
+        for (call_id, wire_name, arguments) in calls {
             let name = names
                 .original(&wire_name)
                 .ok_or_else(|| ModelError::from(E::Protocol))?;
@@ -465,12 +492,31 @@ fn events(
                 arguments,
             };
         }
-        let usage = parsed.usage();
         if usage.is_some() || capacity.is_some() {
             let mut usage = usage.unwrap_or_default();
             usage.context_window_tokens = capacity;
             yield ModelEvent::Usage { usage };
         }
         yield ModelEvent::Completed;
+    }
+}
+
+fn ran_short_of_context(
+    usage: rah_protocol::ModelUsage,
+    capacity: Option<u64>,
+    max_tokens: Option<u32>,
+) -> bool {
+    let (Some(input), Some(output)) = (usage.input_tokens, usage.output_tokens) else {
+        return false;
+    };
+    if input == 0 || max_tokens.is_some_and(|limit| output >= u64::from(limit)) {
+        return false;
+    }
+    match capacity {
+        // A backend can stop with one position still reserved.
+        Some(window) => input.saturating_add(output) >= window.saturating_sub(1),
+        // Some compatible servers advertise no capacity. A short generation
+        // after a very long prompt is enough to try the bounded shrink path.
+        None => input >= 32_768 && output <= 2_048,
     }
 }

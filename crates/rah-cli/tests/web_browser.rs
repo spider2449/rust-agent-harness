@@ -11,7 +11,10 @@ mod common;
 use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -3104,18 +3107,22 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let mut fixture = tokio::task::JoinSet::new();
     let compatible = endpoint_key == "base_url";
+    let runtime_capacity = Arc::new(AtomicU32::new(32_768));
+    let reported_capacity = runtime_capacity.clone();
     fixture.spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let mut socket = BufReader::new(socket);
             let mut request = String::new();
             socket.read_line(&mut request).await.unwrap();
             let body = match request.split_whitespace().nth(1) {
-                Some("/health") => r#"{"status":"ok"}"#,
-                Some("/v1/models") if compatible => {
-                    r#"{"data":[{"id":"fixture","meta":{"n_ctx":32768,"n_ctx_train":131072}}]}"#
+                Some("/health") => r#"{"status":"ok"}"#.to_owned(),
+                Some("/v1/models") => r#"{"data":[{"id":"fixture","meta":{"n_ctx_train":131072}}]}"#.to_owned(),
+                Some("/props?model=fixture&autoload=false") if compatible => {
+                    json!({"default_generation_settings": {"n_ctx": reported_capacity.load(Ordering::Relaxed)}}).to_string()
                 }
-                Some("/v1/models") => r#"{"data":[{"id":"fixture"}]}"#,
-                Some("/props?model=fixture") => r#"{"default_generation_settings":{"n_ctx":32768}}"#,
+                Some("/props?model=fixture") if !compatible => {
+                    r#"{"default_generation_settings":{"n_ctx":32768}}"#.to_owned()
+                }
                 _ => panic!("Unexpected request: {request}"),
             };
             let mut line = String::new();
@@ -3222,24 +3229,31 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
 
+        runtime_capacity.store(16_384, Ordering::Relaxed);
         page.eval("onEvent(state.current, {type:'model_usage',usage:{input_tokens:8192,context_window_tokens:65536}}); true").await;
         page.eval(&format!("{input}.value = ''; {save}; true"))
             .await;
         page.wait(
             "automatic capacity restored by clearing the manual value",
-            "byId('settings-message').textContent.startsWith('Model saved.') && byId('context-usage').textContent === 'Context 25.0% · 8,192 / 32,768 tokens'",
+            "byId('settings-message').textContent.startsWith('Model saved.') && byId('context-usage').textContent === 'Context 50.0% · 8,192 / 16,384 tokens'",
         )
         .await;
         observer
             .wait(
                 "the server to restore automatic capacity in the second window",
-                "byId('context-usage').textContent === 'Context limit 32,768 tokens (auto)'",
+                "byId('context-usage').textContent === 'Context limit 16,384 tokens (auto)'",
             )
             .await;
         assert!(
             !std::fs::read_to_string(path)
                 .unwrap()
                 .contains("context_window_tokens")
+        );
+        runtime_capacity.store(0, Ordering::Relaxed);
+        page.eval("loadStatus().then(() => true)").await;
+        assert_eq!(
+            page.eval(usage).await,
+            "Context 8,192 tokens · limit unknown (auto)"
         );
     }
 

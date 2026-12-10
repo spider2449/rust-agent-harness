@@ -22,15 +22,24 @@ command surface the frontends do not share.
 ## Decision
 
 1. **`ModelError::ContextOverflow(String)`** in `rah-api`: the provider says
-   the request does not fit the model's context window. The three HTTP
+   the request or its generation ran out of space in the context window. The HTTP
    providers read at most 8 KiB of the body of a 400, 413 or 422 response and
    map it when it contains one of the phrases OpenAI, Anthropic, llama.cpp
    and their imitators use (`rah_api::model::is_context_overflow`). The body
    is only matched, never repeated: the error text is fixed, so nothing the
-   provider sent reaches the user or the log.
+   provider sent reaches the user or the log. Chat Completions also checks a
+   streamed `length` finish against usage for that same attempt. A configured
+   `max_tokens` reached by the output takes precedence. With a known context
+   capacity, the combined token count must be within one token of capacity or
+   above it. With unknown capacity, a prompt of at least 32,768 tokens and a
+   completion of at most 2,048 tokens qualify for a bounded recovery attempt.
+   This fallback is heuristic. Missing input or output counts leave the error
+   classified as output truncation.
 2. **A hook, `model.overflow`** (`rah_api::hooks::ModelOverflow`), takes the
    request and returns a smaller one. `rah_api::retry::stream` (ADR 0051)
-   runs it when opening fails with `ContextOverflow`. It can send up to
+   runs it when opening fails with `ContextOverflow`. `rah_api::retry::complete`
+   also recovers from this error during generation, discarding provisional
+   text and tool calls from the failed attempt. It can send up to
    three progressively smaller requests immediately, outside the transient
    retry budget. Recovery stops if the compact JSON representation stops
    shrinking or the provider rejects the last attempt. The loops report

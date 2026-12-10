@@ -118,8 +118,15 @@ also set **Context window (tokens)** in **Settings → Model**. The bottom
 status bar shows the manual capacity as soon as the model is active. With
 the field blank, it shows the capacity detected by the status check or
 reported with a model request. The provider must be reachable to report its
-capacity. When input usage is available, the bar also shows the latest
-request's percentage. This is display metadata.
+capacity. For a custom Chat Completions endpoint that lists the selected model
+without a runtime capacity, RAH also checks the model's llama.cpp `/props`
+without requesting a model load. If neither source reports a capacity, the
+status bar shows that the automatic limit is unknown. When input usage and
+capacity are available, the bar also shows the latest request's percentage.
+The setting does not change the server's context window.
+Chat Completions also uses the capacity and the affected request's token counts
+to distinguish context exhaustion during generation from a reply that reached
+`max_tokens`.
 
 ### `permissions`
 
@@ -528,6 +535,8 @@ newest `keep_chars`. Summaries are cached in `storage` and reused; the session
 log is never changed. When a provider says a request does not fit,
 `context-compact` can summarize more and `context-default` can narrow the
 history and shorten tool results, including results from the current turn.
+This also applies when Chat Completions reports a truncated generation whose
+usage points to context exhaustion.
 The loop can make up to three progressively smaller resends without
 re-running tools (ADR 0052). A successful resend continues the same turn.
 A busy or rate-limited model is retried by the loop (`retries`,

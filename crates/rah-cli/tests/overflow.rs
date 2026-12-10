@@ -30,6 +30,7 @@ const DIAGNOSTIC_BYTES: usize = 40_000;
 /// A model whose window holds `window` characters of conversation.
 struct SmallWindow {
     window: usize,
+    overflow_during_generation: bool,
     sizes: Mutex<Vec<usize>>,
     side_history_counts: Mutex<Vec<usize>>,
     overflows: AtomicU32,
@@ -75,7 +76,21 @@ impl ModelProvider for SmallWindow {
         self.sizes.lock().unwrap().push(size);
         if size > self.window {
             self.overflows.fetch_add(1, Ordering::SeqCst);
-            return Err(ModelError::ContextOverflow("too long".into()));
+            let overflow = ModelError::ContextOverflow("too long".into());
+            if self.overflow_during_generation {
+                return Ok(Box::pin(futures::stream::iter([
+                    Ok(ModelEvent::TextDelta {
+                        text: "partial".into(),
+                    }),
+                    Ok(ModelEvent::ToolCall {
+                        call_id: "discarded-call".into(),
+                        name: ToolName::new("test.diagnostic"),
+                        arguments: json!({}),
+                    }),
+                    Err(overflow),
+                ])));
+            }
+            return Err(overflow);
         }
         if matches!(request.items.last(), Some(ContextItem::User { text }) if text == DIAGNOSTIC_TASK)
         {
@@ -109,7 +124,11 @@ impl Plugin for SmallWindowPlugin {
     }
 }
 
-async fn setup(name: &str, with_compact: bool) -> (rah_api::Kernel, TempDir, Arc<SmallWindow>) {
+async fn setup(
+    name: &str,
+    with_compact: bool,
+    overflow_during_generation: bool,
+) -> (rah_api::Kernel, TempDir, Arc<SmallWindow>) {
     let dir = TempDir::new(name);
     let mut distribution = headless(&dir);
     // The window sizes below count only the conversation.
@@ -124,6 +143,7 @@ async fn setup(name: &str, with_compact: bool) -> (rah_api::Kernel, TempDir, Arc
     kernel.unmount(&"model-mock".into()).await.unwrap();
     let model = Arc::new(SmallWindow {
         window: 4000,
+        overflow_during_generation,
         sizes: Mutex::new(Vec::new()),
         side_history_counts: Mutex::new(Vec::new()),
         overflows: AtomicU32::new(0),
@@ -143,7 +163,7 @@ async fn setup(name: &str, with_compact: bool) -> (rah_api::Kernel, TempDir, Arc
 
 #[tokio::test]
 async fn an_overflow_compacts_the_history_and_the_turn_goes_on() {
-    let (kernel, _dir, model) = setup("overflow-compact", true).await;
+    let (kernel, _dir, model) = setup("overflow-compact", true, false).await;
     let handle = kernel.handle();
     let session = new_session(&handle).await;
     let long = "a".repeat(1500);
@@ -188,7 +208,7 @@ async fn an_overflow_compacts_the_history_and_the_turn_goes_on() {
 
 #[tokio::test]
 async fn an_oversized_user_message_ends_the_turn_with_a_clear_error() {
-    let (kernel, _dir, model) = setup("overflow-plain", false).await;
+    let (kernel, _dir, model) = setup("overflow-plain", false, false).await;
     let handle = kernel.handle();
     let session = new_session(&handle).await;
     let huge = "b".repeat(5000);
@@ -240,7 +260,17 @@ impl Plugin for DiagnosticPlugin {
 
 #[tokio::test]
 async fn repeated_overflow_recovers_the_same_turn_without_rerunning_the_tool() {
-    let (kernel, _dir, model) = setup("overflow-long-tool-result", false).await;
+    check_tool_result_overflow("overflow-long-tool-result", false).await;
+}
+
+#[tokio::test]
+async fn overflow_during_generation_discards_partial_output_and_recovers_the_turn() {
+    check_tool_result_overflow("overflow-during-generation", true).await;
+}
+
+async fn check_tool_result_overflow(name: &str, overflow_during_generation: bool) {
+    let (kernel, _dir, model) =
+        setup(name, overflow_during_generation, overflow_during_generation).await;
     kernel
         .update_config(
             &"policy-authority".into(),
@@ -267,7 +297,14 @@ async fn repeated_overflow_recovers_the_same_turn_without_rerunning_the_tool() {
         matches!(events.last(), Some(AgentEvent::Completed { .. })),
         "{events:?}"
     );
-    assert_eq!(reply(&events), "ok");
+    assert_eq!(
+        reply(&events),
+        if overflow_during_generation {
+            "partialpartialok"
+        } else {
+            "ok"
+        }
+    );
     assert_eq!(model.overflows.load(Ordering::SeqCst), 2);
     assert_eq!(executions.load(Ordering::SeqCst), 1);
     let retries: Vec<_> = events
@@ -276,20 +313,28 @@ async fn repeated_overflow_recovers_the_same_turn_without_rerunning_the_tool() {
             AgentEvent::ModelRetrying {
                 attempt,
                 model_request_id,
+                discard_partial,
                 ..
-            } => Some((*attempt, model_request_id)),
+            } => Some((*attempt, model_request_id, *discard_partial)),
             _ => None,
         })
         .collect();
     assert_eq!(retries.len(), 2);
     assert_eq!((retries[0].0, retries[1].0), (1, 2));
     assert_eq!(retries[0].1, retries[1].1);
+    assert!(
+        retries
+            .iter()
+            .all(|retry| retry.2 == overflow_during_generation)
+    );
     let records = handle.get(SESSION).unwrap().read(&session).await.unwrap();
-    assert!(rebuild_context(&records).iter().any(|item| matches!(
+    let context = rebuild_context(&records);
+    assert!(context.iter().any(|item| matches!(
         item,
         ContextItem::ToolResult { output, .. }
             if matches!(output.content.as_slice(), [ToolContent::Text(text)] if text.len() == DIAGNOSTIC_BYTES)
     )));
+    assert!(matches!(context.last(), Some(ContextItem::Assistant { text }) if text == "ok"));
 }
 
 struct AddTool(PluginManifest);
@@ -318,7 +363,7 @@ impl Plugin for AddTool {
 
 #[tokio::test]
 async fn side_questions_use_the_history_window_and_recover_from_model_overflow_without_tools() {
-    let (kernel, _dir, model) = setup("side-question-overflow", true).await;
+    let (kernel, _dir, model) = setup("side-question-overflow", true, false).await;
     kernel
         .update_config(
             &"context-default".into(),

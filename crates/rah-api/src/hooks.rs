@@ -108,7 +108,7 @@ impl WaterfallHook for ToolInputRepair {
     type Value = ToolRequestContext;
 }
 
-/// A model request did not fit the model's context window (ADR 0052). A
+/// A model request or its generation ran out of context space (ADR 0052). A
 /// handler returns a smaller request, for example with old history
 /// summarized. The loop can call the hook on each overflow up to the
 /// recovery limit. A request that does not get smaller ends recovery.

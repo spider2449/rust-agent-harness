@@ -1398,6 +1398,7 @@ function renderUsage() {
   const { input_tokens: input, context_window_tokens: requestCapacity } = total?.lastUsage || {};
   const { context_window_tokens: configured, detected_context_window_tokens: detected, health } = state.contextStatus || {};
   const offline = health?.state === "unavailable";
+  const reachable = health?.state === "reachable";
   const capacity = configured ?? (offline ? null : detected ?? requestCapacity);
   const hasInput = Number.isSafeInteger(input) && input >= 0;
   const hasCapacity = Number.isSafeInteger(capacity) && capacity > 0;
@@ -1414,8 +1415,10 @@ function renderUsage() {
     context.title = `Context capacity: ${size} tokens (${source}).`
       + (hasInput ? ` Latest request input: ${input.toLocaleString("en-US")} tokens.` : "");
   } else if (hasInput) {
-    context.textContent = `Context ${input.toLocaleString("en-US")} tokens`;
+    context.textContent = `Context ${input.toLocaleString("en-US")} tokens${reachable ? " · limit unknown (auto)" : ""}`;
     context.title += ` Latest request input: ${input.toLocaleString("en-US")} tokens.`;
+  } else if (reachable) {
+    context.textContent = "Context limit unknown (auto)";
   }
   if (!total) return;
   item.textContent = `Session total ${formatTokens(total.input)} in · ${formatTokens(total.output)} out`;

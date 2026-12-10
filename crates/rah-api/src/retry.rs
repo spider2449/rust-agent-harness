@@ -252,7 +252,7 @@ where
             },
             Err(error) => (error, false),
         };
-        if let (ModelError::ContextOverflow(_), Some(kernel), false) = (&error, kernel, opened) {
+        if let (ModelError::ContextOverflow(_), Some(kernel)) = (&error, kernel) {
             if overflow_resends == MAX_OVERFLOW_RESENDS {
                 return Err(error);
             }
@@ -276,9 +276,14 @@ where
                 attempt: overflow_resends,
                 retries: MAX_OVERFLOW_RESENDS,
                 delay: Duration::ZERO,
-                reason: "the request is larger than the model's context window; \
-                         continuing with less context",
-                discard_partial: false,
+                reason: if opened {
+                    "generation ran short of space in the model's context window; \
+                     continuing with less context"
+                } else {
+                    "the request is larger than the model's context window; \
+                     continuing with less context"
+                },
+                discard_partial: opened,
             });
             continue;
         }

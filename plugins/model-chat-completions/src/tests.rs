@@ -187,6 +187,7 @@ fn settings(server: &Server, model: Option<&str>) -> Settings {
         temperature: None,
         enable_thinking: None,
         llamacpp: false,
+        compatible_props: true,
         loopback,
     }
 }
@@ -344,6 +345,54 @@ async fn tool_calls_map_back_to_the_original_tool_names() {
     let body = &server.requests()[0].1;
     assert_eq!(body["tools"][0]["function"]["name"], "fs_read");
     assert_eq!(body["tools"][0]["function"]["description"], "a tool");
+}
+
+#[tokio::test]
+async fn length_is_recoverable_when_usage_points_to_context_exhaustion() {
+    for (capacity, max_tokens, output, recoverable) in [
+        (Some(65_536), Some(4096), 571, true),
+        (Some(65_536), Some(571), 571, false),
+        (Some(131_072), None, 571, false),
+        (None, None, 571, true),
+        (None, Some(571), 571, false),
+        (None, None, 8192, false),
+    ] {
+        let reply = frames(&[
+            delta(json!({"content": "partial"})),
+            finish("length"),
+            json!({"choices": [], "usage": {"prompt_tokens": 64964, "completion_tokens": output}}),
+        ]);
+        let server = Server::new(vec![Reply::Sse(reply)]).await;
+        let mut configured = settings(&server, Some("m"));
+        configured.context_window_tokens = capacity.and_then(std::num::NonZeroU32::new);
+        configured.max_tokens = max_tokens;
+        let mut stream = model(configured)
+            .stream(request(user("x"), vec![]), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(ModelEvent::TextDelta { .. }))
+        ));
+        assert_eq!(
+            stream.next().await,
+            Some(Ok(ModelEvent::Usage {
+                usage: ModelUsage {
+                    context_window_tokens: capacity.map(u64::from),
+                    input_tokens: Some(64_964),
+                    output_tokens: Some(output),
+                    cached_input_tokens: None,
+                },
+            })),
+        );
+        let error = stream.next().await.unwrap().unwrap_err();
+        if recoverable {
+            assert!(matches!(error, ModelError::ContextOverflow(_)), "{error:?}");
+        } else {
+            assert!(matches!(error, ModelError::Rejected(_)), "{error:?}");
+        }
+        assert!(stream.next().await.is_none());
+    }
 }
 
 #[tokio::test]
@@ -518,11 +567,11 @@ async fn compatible_status_uses_runtime_capacity_for_the_configured_model() {
 }
 
 #[tokio::test]
-async fn compatible_status_can_query_llamacpp_props_without_autoload() {
+async fn compatible_status_can_query_llamacpp_props_without_autoload_or_an_owner() {
     let server = Server::new(vec![
-        Reply::Json(200, json!({"data": [{"id": "m", "owned_by": "llamacpp"}]})),
+        Reply::Json(200, json!({"data": [{"id": "m"}]})),
         Reply::Json(404, json!({})),
-        Reply::Json(200, json!({"data": [{"id": "m", "owned_by": "llamacpp"}]})),
+        Reply::Json(200, json!({"data": [{"id": "m"}]})),
         Reply::Json(
             200,
             json!({"default_generation_settings": {"n_ctx": 16384}}),
@@ -573,6 +622,7 @@ async fn an_unreachable_server_is_a_transport_error() {
         temperature: None,
         enable_thinking: None,
         llamacpp: false,
+        compatible_props: true,
         loopback,
     });
     let error = collect(&model, request(user("x"), Vec::new()))
@@ -770,6 +820,7 @@ async fn health_reports_reachable_unauthorized_and_down_servers() {
         temperature: None,
         enable_thinking: None,
         llamacpp: false,
+        compatible_props: true,
         loopback,
     });
     assert!(matches!(

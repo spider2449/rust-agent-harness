@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v0.45.50 (2026-12-10)
+
+- Recover from Chat Completions responses cut short by context exhaustion.
+  Shrink the request and retry the same turn using the tool results already collected.
+- Refresh the status bar when model settings switch from a manual context
+  limit to automatic detection, including for compatible endpoints that
+  report runtime capacity through llama.cpp `/props`.
+
 ## v0.45.49 (2026-12-10)
 
 - Enable Compact by default in Desktop and Web. Turning it off in Settings
