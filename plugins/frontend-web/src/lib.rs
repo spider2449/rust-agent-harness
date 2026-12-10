@@ -97,7 +97,7 @@
 //!   input}`, `{type: "cancel"}`, `{type: "approval", id, approve, always,
 //!   command}`.
 //!   Server messages: `{type: "event", session, event}`, `approval_required`,
-//!   `approval_resolved`, `ui`, `error`.
+//!   `approval_resolved`, `model_settings_changed`, `ui`, `error`.
 //!
 //! The plugin answers `tool.approval` through connected browsers: with none
 //! connected it does not answer (a denial), and an unanswered request is

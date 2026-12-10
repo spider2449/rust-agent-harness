@@ -3143,7 +3143,8 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
             .unwrap();
     })
     .await;
-    let browser = Browser::launch(PathBuf::from(program), "web-browser-context-limit");
+    let program = PathBuf::from(program);
+    let browser = Browser::launch(program.clone(), "web-browser-context-limit");
     let mut page = browser.page().await;
     page.call("Page.navigate", json!({ "url": web.url })).await;
     page.wait(
@@ -3161,6 +3162,20 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
     );
 
     if compatible {
+        let observer_browser = Browser::launch(program, "web-browser-context-observer");
+        let mut observer = observer_browser.page().await;
+        observer
+            .call("Page.navigate", json!({ "url": web.url }))
+            .await;
+        observer.wait(
+            "the second window to connect and show automatic capacity",
+            "connected() && byId('context-usage').textContent === 'Context limit 32,768 tokens (auto)'",
+        ).await;
+        // Disable the polling and visibility fallbacks in this window.
+        observer
+            .eval("Object.defineProperty(document, 'hidden', {value:true}); true")
+            .await;
+
         page.eval("newSession().then(() => true)").await;
         let usage = "byId('context-usage').textContent";
         assert_eq!(
@@ -3184,6 +3199,12 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
             "byId('settings-message').textContent.startsWith('Model saved.') && byId('context-usage').textContent === 'Context 12.5% · 8,192 / 65,536 tokens'",
         )
         .await;
+        observer
+            .wait(
+                "the server to refresh manual capacity in the second window",
+                "byId('context-usage').textContent === 'Context limit 65,536 tokens (manual)'",
+            )
+            .await;
         assert_eq!(page.eval(&format!("{input}.value")).await, "65536");
         let path = common::config_file(&web.dir);
         let saved = std::fs::read_to_string(&path).unwrap();
@@ -3209,6 +3230,12 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
             "byId('settings-message').textContent.startsWith('Model saved.') && byId('context-usage').textContent === 'Context 25.0% · 8,192 / 32,768 tokens'",
         )
         .await;
+        observer
+            .wait(
+                "the server to restore automatic capacity in the second window",
+                "byId('context-usage').textContent === 'Context limit 32,768 tokens (auto)'",
+            )
+            .await;
         assert!(
             !std::fs::read_to_string(path)
                 .unwrap()

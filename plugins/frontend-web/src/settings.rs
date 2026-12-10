@@ -138,6 +138,11 @@ pub(crate) async fn save(
             }
         });
         remembered(&mut reply, persist(admin.as_ref(), changes).await);
+        if slot == "model" {
+            shared
+                .approvals
+                .notify(json!({ "type": "model_settings_changed" }));
+        }
     } else {
         remembered(&mut reply, Err("the plugin is not active".into()));
     }

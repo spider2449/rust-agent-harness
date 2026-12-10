@@ -3001,6 +3001,7 @@ function connect() {
     if ($("notice-text").textContent === NOT_CONNECTED) showNotice("");
     // A switch made while this window was not connected sent no notice here.
     loadGroups();
+    refreshStatus();
   });
   socket.addEventListener("message", (message) => {
     const data = JSON.parse(message.data);
@@ -3015,6 +3016,8 @@ function connect() {
       if (state.running) setBusyPhase(`Running ${busy.tool || "a tool"}…`);
     } else if (data.type === "groups") {
       loadGroups();
+    } else if (data.type === "model_settings_changed") {
+      refreshStatus();
     } else if (data.type === "layout") {
       reloadLayout().catch(report);
     } else if (data.type === "ui") {

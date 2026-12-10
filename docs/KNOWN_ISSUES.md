@@ -345,6 +345,9 @@ earlier turn timeouts did not recur, and their cause is unconfirmed.
 - **A running `rah` locks `target\debug\rah.exe`,** so `cargo test` fails to
   relink it ("Access is denied"). Stop `rah`, or build the tests elsewhere:
   `$env:CARGO_TARGET_DIR = "target/agent"`.
+- **MSVC PDB linking** failed with `LNK1318` for `rah.exe` and `web_browser`
+  on Windows on 2026-12-10. Setting `$env:_LINK_ = '/DEBUG:NONE'` for the test
+  command bypassed PDB generation and let the browser tests run.
 - **Repositories owned by another account** (for example after a Windows
   reinstall) need `git config --global --add safe.directory <path>`. RAH's
   Git tools read that setting since the sandbox passes the home directory.
