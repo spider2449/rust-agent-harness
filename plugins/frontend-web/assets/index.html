@@ -198,11 +198,25 @@
     <span class="spacer"></span>
     <span id="context-usage" class="item" title="Waiting for provider status">Context limit &mdash;</span>
     <span id="status-model" class="item"></span>
-    <span id="status-effort" class="item" hidden></span>
+    <button id="status-effort" type="button" class="item link" aria-haspopup="dialog" hidden></button>
     <button id="status-agent" type="button" class="item link"></button>
     <span id="status-plugins" class="status-plugins" aria-label="Plugin status" hidden></span>
     <span id="status-usage" class="item" hidden></span>
   </footer>
+  <dialog id="effort-dialog" class="dialog" aria-labelledby="effort-title">
+    <h2 id="effort-title">Reasoning effort</h2>
+    <form id="effort-form">
+      <label class="field">
+        <span class="label">Level</span>
+        <select id="effort-level" autofocus></select>
+      </label>
+      <p id="effort-error" class="notice" role="alert" hidden></p>
+      <div class="buttons">
+        <button id="effort-cancel" type="button" class="ghost">Cancel</button>
+        <button id="effort-apply" type="submit">Apply</button>
+      </div>
+    </form>
+  </dialog>
   <div id="branch-menu" class="menu" role="listbox" aria-label="Switch branch" hidden></div>
   <dialog id="workspace-dialog" class="dialog" aria-labelledby="workspace-title">
     <h2 id="workspace-title">Open folder or workspace</h2>

@@ -34,6 +34,8 @@
 //! for compatible servers such as llama.cpp. Unset leaves the server default.
 //! Disabling thinking can reduce latency and answer quality; support depends
 //! on the server and model template.
+//! `effort` sends the selected `reasoning_effort` and takes precedence over
+//! `enable_thinking`. Supported levels depend on the server and model.
 //!
 //! Requests stream with `stream_options.include_usage` and are never retried.
 //! Reasoning (`reasoning_content` or `reasoning`) is reported as a signal and
@@ -55,6 +57,15 @@ pub use client::ChatCompletionsModel;
 use client::Settings;
 
 const MAX_OUTPUT_TOKENS: u32 = 1_000_000;
+
+/// Request levels accepted by the configured Chat Completions API.
+pub fn effort_levels(provider: Option<&str>) -> &'static [&'static str] {
+    if provider == Some("deepseek") {
+        &["none", "low", "high", "max"]
+    } else {
+        &["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+    }
+}
 
 /// Defaults for a known server.
 struct Provider {
@@ -194,6 +205,7 @@ struct Config {
     context_window_tokens: Option<std::num::NonZeroU32>,
     temperature: Option<f64>,
     enable_thinking: Option<bool>,
+    effort: Option<String>,
 }
 
 impl Config {
@@ -233,6 +245,13 @@ impl Config {
         {
             return Err("temperature must be between 0 and 2".into());
         }
+        let levels = effort_levels(self.provider.as_deref());
+        let effort = self.effort.filter(|level| !level.is_empty());
+        if let Some(level) = &effort
+            && !levels.contains(&level.as_str())
+        {
+            return Err(format!("effort must be one of {}", levels.join(", ")));
+        }
         let key = match self.api_key_env.filter(|name| !name.trim().is_empty()) {
             Some(variable) => Some((variable, true)),
             None => provider
@@ -246,6 +265,7 @@ impl Config {
             context_window_tokens: self.context_window_tokens,
             temperature: self.temperature,
             enable_thinking: self.enable_thinking,
+            effort,
             loopback,
             llamacpp: provider.is_some_and(|p| p.name == "llamacpp"),
             compatible_props: provider.is_none(),

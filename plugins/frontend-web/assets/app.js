@@ -1151,7 +1151,7 @@ async function startTurn(input) {
 // mock model; the others run in the browser. Typing `/` lists them.
 const SLASH_COMMANDS = [
   { name: "/new", usage: "/new", help: "Start a new session" },
-  { name: "/effort", usage: "/effort [level]", help: "Show or set the model's reasoning effort" },
+  { name: "/effort", usage: "/effort [level]", help: "Choose the model's reasoning effort" },
   { name: "/btw", usage: "/btw [question]", help: "Ask a side question using the session history (Ctrl+; or ⌘+;)" },
   { name: "/plugins", usage: "/plugins", help: "Show the Plugins panel" },
   { name: "/skills", usage: "/skills", help: "Open Skills settings" },
@@ -1310,18 +1310,10 @@ async function runSlash(input) {
       case "/new":
         await newSession();
         break;
-      case "/effort": {
-        const effort = argument
-          ? await api("/model/effort", { method: "PUT", body: JSON.stringify({ level: argument }) })
-          : await api("/model/effort");
-        if (!argument) {
-          showInfo(`Model effort: ${effort.level}. Usage: /effort [${["default", ...effort.levels].join("|")}]`);
-        } else {
-          const applied = `Model effort set to ${effort.level}.`;
-          showInfo(effort.save_error ? `${applied} ${effort.save_error}` : applied);
-        }
+      case "/effort":
+        if (argument) await setModelEffort(argument);
+        else await openEffortPicker();
         break;
-      }
       case "/plugins":
         showPanel("plugins");
         break;
@@ -3798,6 +3790,25 @@ function statusItem(id, text, title, className) {
   node.hidden = !text;
 }
 
+async function openEffortPicker() {
+  const dialog = $("effort-dialog");
+  const effort = await api("/model/effort");
+  if (dialog.open) return;
+  const input = $("effort-level");
+  input.replaceChildren(...["default", ...effort.levels].map((level) =>
+    new Option(EFFORT_LABELS[level] || level, level)));
+  input.value = effort.level;
+  $("effort-error").hidden = true;
+  dialog.showModal();
+}
+
+async function setModelEffort(level) {
+  const effort = await api("/model/effort", { method: "PUT", body: JSON.stringify({ level }) });
+  const applied = `Model effort set to ${effort.level}.`;
+  showInfo(effort.save_error ? `${applied} ${effort.save_error}` : applied);
+  refreshStatus();
+}
+
 // The repository the user works in, among the active folder's `repos` (as
 // the status reports them): the one holding the open file or diff, else the
 // one last used in source control, else the root's (or the first).
@@ -3936,7 +3947,8 @@ async function loadStatus() {
   statusItem(
     "status-effort",
     effort == null ? "" : `Effort: ${effort}`,
-    "Reasoning effort for the next request. Change it with /effort.",
+    "Change reasoning effort for the next request",
+    "link",
   );
   announceProvider("model", status.model);
   const contextModelKey = JSON.stringify([status.model?.plugin, status.model?.kind, status.model?.model]);
@@ -4298,6 +4310,25 @@ async function start() {
     });
   }, { passive: true });
   $("status-root").addEventListener("click", () => openWorkspacePicker().catch(report));
+  $("status-effort").addEventListener("click", () => openEffortPicker().catch(report));
+  $("effort-cancel").addEventListener("click", () => $("effort-dialog").close());
+  $("effort-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const apply = $("effort-apply");
+    if (apply.disabled) return;
+    const errorNotice = $("effort-error");
+    errorNotice.hidden = true;
+    apply.disabled = true;
+    try {
+      await setModelEffort($("effort-level").value);
+      $("effort-dialog").close();
+    } catch (error) {
+      errorNotice.textContent = error.message;
+      errorNotice.hidden = false;
+    } finally {
+      apply.disabled = false;
+    }
+  });
   $("git-branch").addEventListener("click", (event) => {
     event.stopPropagation();
     openBranchMenu($("git-branch"), $("git-branch").dataset.repo || "").catch(report);

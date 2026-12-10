@@ -186,6 +186,7 @@ fn settings(server: &Server, model: Option<&str>) -> Settings {
         context_window_tokens: None,
         temperature: None,
         enable_thinking: None,
+        effort: None,
         llamacpp: false,
         compatible_props: true,
         loopback,
@@ -229,6 +230,7 @@ async fn thinking_template_parameter_is_sent_only_when_configured() {
             .unwrap();
         assert_eq!(text(&events), "ok");
         let requests = server.requests();
+        assert!(requests[0].1.get("reasoning_effort").is_none());
         match mode {
             Some(mode) => assert_eq!(
                 requests[0].1["chat_template_kwargs"],
@@ -237,6 +239,39 @@ async fn thinking_template_parameter_is_sent_only_when_configured() {
             None => assert!(requests[0].1.get("chat_template_kwargs").is_none()),
         }
     }
+}
+
+#[tokio::test]
+async fn reasoning_effort_is_sent_as_a_top_level_request_option() {
+    let server = Server::new(vec![Reply::Sse(text_reply("ok"))]).await;
+    let mut configured = settings(&server, Some("local-model"));
+    configured.enable_thinking = Some(false);
+    configured.effort = Some("high".into());
+    let model = model(configured);
+    assert_eq!(model.reasoning_effort(), Some("high"));
+    let events = collect(&model, request(user("hello"), vec![]))
+        .await
+        .unwrap();
+    assert_eq!(text(&events), "ok");
+    let requests = server.requests();
+    assert_eq!(requests[0].1["reasoning_effort"], "high");
+    assert!(requests[0].1.get("chat_template_kwargs").is_none());
+}
+
+#[test]
+fn reasoning_effort_is_validated_for_the_configured_provider() {
+    let config: Config =
+        serde_json::from_value(json!({"provider":"deepseek", "effort":"max"})).unwrap();
+    assert_eq!(config.resolve().unwrap().0.effort.as_deref(), Some("max"));
+    let config: Config =
+        serde_json::from_value(json!({"provider":"deepseek", "effort":"medium"})).unwrap();
+    assert!(config.resolve().is_err());
+    let config: Config =
+        serde_json::from_value(json!({"provider":"llamacpp", "effort":"medium"})).unwrap();
+    assert_eq!(
+        config.resolve().unwrap().0.effort.as_deref(),
+        Some("medium")
+    );
 }
 
 #[test]
@@ -655,6 +690,7 @@ async fn an_unreachable_server_is_a_transport_error() {
         context_window_tokens: None,
         temperature: None,
         enable_thinking: None,
+        effort: None,
         llamacpp: false,
         compatible_props: true,
         loopback,
@@ -853,6 +889,7 @@ async fn health_reports_reachable_unauthorized_and_down_servers() {
         context_window_tokens: None,
         temperature: None,
         enable_thinking: None,
+        effort: None,
         llamacpp: false,
         compatible_props: true,
         loopback,

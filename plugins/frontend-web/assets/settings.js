@@ -26,14 +26,19 @@ const LOOP_KINDS = {
   "loop-react": "Standard: answer and use tools step by step",
   "loop-plan": "Plan first, then carry out each step",
 };
-const EFFORTS = {
-  "": "Model default",
+const EFFORT_LABELS = {
+  default: "Model default",
+  none: "None",
+  minimal: "Minimal",
   low: "Low",
   medium: "Medium",
   high: "High",
   xhigh: "Extra high",
   max: "Max",
 };
+const ANTHROPIC_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const CHAT_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const DEEPSEEK_EFFORTS = ["none", "low", "high", "max"];
 const LEVELS = ["none", "read", "write", "execute"];
 
 const settings = { tab: "model", plugins: [], tools: [], status: null, webSearch: null, features: [] };
@@ -79,6 +84,10 @@ function select(options, value) {
   }
   node.value = value;
   return node;
+}
+
+function effortOptions(levels) {
+  return Object.fromEntries([["", EFFORT_LABELS.default], ...levels.map((level) => [level, EFFORT_LABELS[level]])]);
 }
 
 function settingsMessage(text, bad) {
@@ -200,7 +209,7 @@ function modelForm() {
     } else if (kind.value === "model-anthropic") {
       inputs.model = textInput(value("model"), "claude-opus-5-5");
       inputs.api_key_env = textInput(value("api_key_env"), "ANTHROPIC_API_KEY");
-      inputs.effort = select(EFFORTS, value("effort") || "");
+      inputs.effort = select(effortOptions(ANTHROPIC_EFFORTS), value("effort") || "");
       inputs.endpoint = textInput(value("endpoint"), "https://api.anthropic.com/v1/messages");
       fields.append(
         field("Model", inputs.model, "Leave empty for claude-opus-5-5."),
@@ -215,10 +224,20 @@ function modelForm() {
       inputs.base_url = textInput(value("base_url"), "https://… or http://host:port/v1");
       inputs.model = textInput(value("model"), "for example deepseek-chat");
       inputs.api_key_env = textInput(value("api_key_env"), "DEEPSEEK_API_KEY");
+      const chatEfforts = () => inputs.provider.value === "deepseek" ? DEEPSEEK_EFFORTS : CHAT_EFFORTS;
+      inputs.effort = select(effortOptions(chatEfforts()), value("effort") || "");
+      inputs.provider.addEventListener("change", () => {
+        const levels = chatEfforts();
+        const selected = levels.includes(inputs.effort.value) ? inputs.effort.value : "";
+        const next = select(effortOptions(levels), selected);
+        inputs.effort.replaceChildren(...next.options);
+        inputs.effort.value = selected;
+      });
       fields.append(
         field("Server", inputs.provider, "A known server fills in the address, model and key variable; the fields below override them."),
         field("Address", inputs.base_url, "The base URL, before /chat/completions. HTTPS or http; a key is sent only over HTTPS or to this machine. Required for another server."),
         field("Model", inputs.model, "Leave empty for the server's default, or when it runs one model."),
+        field("Effort", inputs.effort, "The selected server and model must support this reasoning level."),
         advanced(field("API key variable", inputs.api_key_env, "The name of the environment variable that holds the key, read from rah's environment. The key itself is never stored here.")),
       );
     } else {

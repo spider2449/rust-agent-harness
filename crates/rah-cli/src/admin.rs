@@ -488,6 +488,9 @@ impl Admin {
             .ok_or_else(|| failed(format!("Model `{id}` does not expose an effort setting.")))?;
         let levels = match instance.kind.as_str() {
             "model-anthropic" => rah_plugin_model_anthropic::EFFORTS,
+            "model-chat-completions" => rah_plugin_model_chat_completions::effort_levels(
+                instance.config["provider"].as_str(),
+            ),
             kind => return Err(failed(format!("Model `{kind}` does not support effort."))),
         };
         let current = instance.config["effort"]

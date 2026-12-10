@@ -1983,6 +1983,55 @@ config = { effort = "low" }
 }
 
 #[tokio::test]
+async fn chat_completions_effort_is_selectable_and_persisted() {
+    use reqwest::Method;
+
+    let dir = TempDir::new("web-chat-effort");
+    let config = config_file(&dir);
+    std::fs::write(
+        &config,
+        r#"
+model = "openai-compatible/local-model"
+[model_options]
+base_url = "http://127.0.0.1:1/v1"
+enable_thinking = false
+"#,
+    )
+    .unwrap();
+    let web = start_in(dir, |_| {}).await;
+    let path = "/api/model/effort";
+    let put = |level: &str| {
+        web.request(Method::PUT, path)
+            .json(&json!({ "level": level }))
+    };
+    let current = web.json(web.get(path)).await;
+    assert_eq!(current["level"], "default");
+    assert_eq!(
+        current["levels"],
+        json!(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+    );
+    let updated = web.json(put("high")).await;
+    assert_eq!(updated["level"], "high");
+    assert!(updated["save_error"].is_null(), "{updated}");
+    assert_eq!(
+        web.json(web.get("/api/status")).await["model"]["effort"],
+        "high"
+    );
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("effort = \"high\""), "{text}");
+    assert!(text.contains("enable_thinking = false"), "{text}");
+
+    let reset = web.json(put("default")).await;
+    assert_eq!(reset["level"], "default");
+    assert!(reset["save_error"].is_null(), "{reset}");
+    assert!(
+        !std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("effort =")
+    );
+}
+
+#[tokio::test]
 async fn settings_are_saved_rolled_back_when_invalid_and_restored_at_start() {
     use reqwest::Method;
     let web = start("web-settings-saved", |_| {}).await;

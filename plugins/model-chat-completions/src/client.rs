@@ -33,6 +33,7 @@ pub(crate) struct Settings {
     pub temperature: Option<f64>,
     /// A per-request template setting for servers such as llama.cpp.
     pub enable_thinking: Option<bool>,
+    pub effort: Option<String>,
     /// Whether the server is on this machine: no proxy is used.
     pub loopback: bool,
     pub llamacpp: bool,
@@ -303,7 +304,9 @@ impl ChatCompletionsModel {
         if let Some(temperature) = self.settings.temperature {
             body.insert("temperature".into(), temperature.into());
         }
-        if let Some(enable_thinking) = self.settings.enable_thinking {
+        if let Some(effort) = &self.settings.effort {
+            body.insert("reasoning_effort".into(), json!(effort));
+        } else if let Some(enable_thinking) = self.settings.enable_thinking {
             body.insert(
                 "chat_template_kwargs".into(),
                 json!({"enable_thinking": enable_thinking}),
@@ -344,6 +347,10 @@ fn default_model(models: &[Value], llamacpp: bool) -> Option<&Value> {
 
 #[async_trait]
 impl ModelProvider for ChatCompletionsModel {
+    fn reasoning_effort(&self) -> Option<&str> {
+        Some(self.settings.effort.as_deref().unwrap_or("default"))
+    }
+
     fn configured_context_window_tokens(&self) -> Option<std::num::NonZeroU32> {
         self.settings.context_window_tokens
     }

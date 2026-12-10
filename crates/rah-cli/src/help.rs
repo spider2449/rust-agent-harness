@@ -228,6 +228,10 @@ pub fn fallback(kind: &str) -> Help {
                 "enable_thinking",
                 "Optional thinking toggle for compatible templates (such as llama.cpp); unset uses the server default. Disabling can reduce answer quality.",
             ),
+            (
+                "effort",
+                "Optional reasoning effort sent with Chat Completions requests. Available levels depend on the server and model.",
+            ),
         ],
         "model-llamacpp" => &[
             (

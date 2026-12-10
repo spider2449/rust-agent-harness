@@ -1216,10 +1216,61 @@ async fn effort_slash_command_uses_model_settings_in_the_browser() {
     .await;
     page.send_message("/effort").await;
     page.wait(
-        "the current effort",
-        "notices.some(text => text.startsWith('Model effort: high.'))",
+        "the selectable current effort",
+        "byId('effort-dialog').open && byId('effort-level').value === 'high'",
     )
     .await;
+    page.eval("byId('effort-level').value = 'max'; byId('effort-apply').click(); true")
+        .await;
+    page.wait(
+        "the selected effort to be applied",
+        "!byId('effort-dialog').open && byId('status-effort').textContent === 'Effort: max'",
+    )
+    .await;
+    page.eval("byId('status-effort').click(); true").await;
+    page.wait(
+        "the status button to open the same picker",
+        "byId('effort-dialog').open && byId('effort-level').value === 'max'",
+    )
+    .await;
+    page.eval("byId('effort-cancel').click(); true").await;
+    assert_eq!(
+        page.eval(
+            r#"api('/settings/model', {
+            method: 'PUT',
+            body: JSON.stringify({ kind: 'model-chat-completions', config: {
+                base_url: 'http://127.0.0.1:1/v1', model: 'local-model',
+            } }),
+        }).then(reply => reply.state)"#
+        )
+        .await,
+        "active",
+    );
+    page.wait(
+        "the Chat Completions status",
+        "byId('status-effort').textContent === 'Effort: default'",
+    )
+    .await;
+    page.eval("byId('status-effort').click(); true").await;
+    page.wait(
+        "the Chat Completions effort choices",
+        "byId('effort-dialog').open && byId('effort-level').value === 'default' &&
+         [...byId('effort-level').options].map(option => option.value).join() === 'default,none,minimal,low,medium,high,xhigh,max'",
+    ).await;
+    page.eval("byId('effort-cancel').click(); true").await;
+    page.eval("openSettings('model').then(() => true)").await;
+    assert_eq!(
+        page.eval(r#"(() => {
+            const fields = [...byId('settings-body').querySelectorAll('label.field')];
+            const input = name => fields.find(field => field.querySelector('.label')?.textContent === name).querySelector('select');
+            const server = input('Server');
+            server.value = 'deepseek';
+            server.dispatchEvent(new Event('change'));
+            return [...input('Effort').options].map(option => option.value).join();
+        })()"#).await,
+        ",none,low,high,max",
+    );
+    page.eval("byId('settings-close').click(); true").await;
     assert_eq!(page.eval("byId('input').value").await, "");
     assert_eq!(
         page.eval("document.querySelector('#transcript .entry.user') === null")
