@@ -329,6 +329,7 @@ mod tests {
                 model: Some("llamacpp".into()),
                 permissions: Some(Permissions::Full),
                 root: None,
+                compact: None,
             })
         );
 

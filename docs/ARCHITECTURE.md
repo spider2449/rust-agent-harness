@@ -161,8 +161,9 @@ Implemented:
   `lsp-diagnostics` (opt-in: appends language server diagnostics to the
   output of completed `write` tools through `tool.after_invoke`; servers
   start through `sandbox`, ADR 0048);
-  `context-compact` (opt-in: summarizes history beyond a size limit with the
-  model before `context-default` applies its window; summaries are cached by
+  `context-compact` (enabled by default in user configurations: summarizes
+  history beyond a size limit with the model before `context-default` applies
+  its window; summaries are cached by
   the history prefix they cover, and kept in `storage` when it is mounted);
   `storage-fs` (the `storage` service as one file per entry under
   `storage` in the data directory, mounted by every preset; `rah` resolves

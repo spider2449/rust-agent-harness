@@ -2255,12 +2255,28 @@ async fn features_are_switched_at_once_and_kept_in_the_file() {
     // The tests' file turns `titles` on; `todo` is off.
     assert_eq!(enabled(&features, "titles"), Some(true), "{features}");
     assert_eq!(enabled(&features, "todo"), Some(false), "{features}");
+    assert_eq!(enabled(&features, "compact"), Some(true), "{features}");
     assert!(features[0]["summary"].is_string(), "{features}");
 
     let switch = |name: &str, on: bool| {
         web.request(Method::PUT, &format!("/api/features/{name}"))
             .json(&json!({ "enabled": on }))
     };
+    for state in [false, true] {
+        let (status, reply) = web.status(switch("compact", state)).await;
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["remembered"], true, "{reply}");
+        let features = web.json(web.get("/api/features")).await;
+        assert_eq!(enabled(&features, "compact"), Some(state), "{features}");
+        assert_eq!(
+            from_file(&web.dir)
+                .plugin
+                .iter()
+                .any(|spec| spec.kind == "context-compact"),
+            state
+        );
+    }
+
     let (status, reply) = web.status(switch("todo", true)).await;
     assert_eq!(status, 200, "{reply}");
     assert_eq!(reply["remembered"], true, "{reply}");

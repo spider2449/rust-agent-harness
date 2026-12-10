@@ -199,6 +199,7 @@ pub struct UserSettings {
     pub model: Option<String>,
     pub permissions: Option<Permissions>,
     pub root: Option<String>,
+    pub compact: Option<bool>,
 }
 
 fn strings(values: &[&str]) -> Value {
@@ -474,6 +475,7 @@ mod tests {
                 model: Some("anthropic/claude-sonnet-5-5".into()),
                 permissions: Some(Permissions::AutoEdit),
                 root: Some("D:\\work \"x\"".into()),
+                compact: None,
             })
         );
         assert_eq!(distribution.features, ["web-search", "shell=git"]);

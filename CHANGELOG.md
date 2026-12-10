@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## v0.45.49 (2026-12-10)
+
+- Enable Compact by default in Desktop and Web. Turning it off in Settings
+  saves the preference across restarts.
+- Restore context usage indicators and refresh context capacity when model
+  settings change.
+- Expand Blender production tools and add direct diagnostics.
+- Group Maya tool permissions in one Settings row.
+- Dual-license RAH under MIT and Apache-2.0.
+
 ## v0.45.48 (2026-12-09)
 
 - Recover from provider context overflows with up to three progressively

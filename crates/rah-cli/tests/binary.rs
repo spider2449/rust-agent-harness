@@ -528,7 +528,7 @@ fn config_check_reports_every_problem_and_starts_only_the_model() {
         .unwrap();
     let stdout = text(&output.stdout);
     assert!(output.status.success(), "{stdout}");
-    assert!(stdout.contains("configuration ok: 13 plugins"), "{stdout}");
+    assert!(stdout.contains("configuration ok: 14 plugins"), "{stdout}");
     assert!(stdout.contains("mock: starts"), "{stdout}");
     assert!(
         stdout.contains(concat!("rah ", env!("CARGO_PKG_VERSION"))),

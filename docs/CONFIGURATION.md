@@ -313,7 +313,7 @@ writes it to `rah.toml` ([ADR 0069](adr/0069-features-through-the-admin-service.
 | `web-search` | `web.search`, `web.multi_search`, `web.fetch`; the policy asks before each call. |
 | `format` | Runs the project's formatter on files the write tools changed. |
 | `lsp` | Appends language server diagnostics to the output of file-writing tools. |
-| `compact` | Summarizes old history with the model instead of dropping it. |
+| `compact` | Summarizes old history with the model. On by default in the standard user configuration. |
 | `instructions` | Gives the model the workspace's `AGENTS.md` (text only; it grants nothing). |
 | `telemetry` | One JSON line per turn, request and tool call; the Web UI's Usage view. |
 | `todo` | A to-do list the model keeps per session, shown in the Web UI. |
@@ -519,6 +519,9 @@ date and how `shell.exec` runs programs
 ([ADR 0065](adr/0065-built-in-agent-prompt-and-environment.md));
 `system = ""` sends none and `environment = false` leaves the facts out.
 
+In the standard user configuration, turn off Compact in **Settings → Features
+& display** or set `compact = false` in `rah.toml`. A distribution that lists
+its own plugins can enable the feature through `features = ["compact"]`.
 The `compact` feature (`context-compact`) summarizes the old part of a long
 conversation with the model once it passes `trigger_chars`, keeping the
 newest `keep_chars`. Summaries are cached in `storage` and reused; the session

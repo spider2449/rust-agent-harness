@@ -185,6 +185,15 @@ fn set_feature(doc: &mut DocumentMut, request: &str, enabled: bool) -> Result<()
         item.as_str()
             .is_none_or(|text| crate::features::parse_request(text).0 != name)
     });
+    if name == "compact" {
+        features.fmt();
+        if enabled {
+            doc.remove("compact");
+        } else {
+            doc["compact"] = toml_edit::value(false);
+        }
+        return Ok(());
+    }
     if enabled {
         features.push(request);
     }
@@ -246,7 +255,21 @@ fn remove_plugin(doc: &mut DocumentMut, id: &str, model: Option<&str>) -> Result
     if model == Some(id) {
         return Err("the model cannot be removed; choose another model instead".into());
     }
+    let removes_last_compact = {
+        let mut compact_entries = entries(doc)?
+            .iter()
+            .filter(|entry| entry.get("use").and_then(Item::as_str) == Some("context-compact"))
+            .peekable();
+        if compact_entries.peek().is_none() {
+            id == "context-compact"
+        } else {
+            compact_entries.all(|entry| entry_id(entry) == Some(id))
+        }
+    };
     drop_entries(doc, id)?;
+    if removes_last_compact {
+        set_feature(doc, "compact", false)?;
+    }
     if base_ids().iter().any(|base| base == id) {
         let remove = array(doc, "remove")?;
         if !remove.iter().any(|item| item.as_str() == Some(id)) {
@@ -320,6 +343,9 @@ fn set_plugin(
 ) -> Result<(), String> {
     if !config.is_object() && !config.is_null() {
         return Err(format!("the configuration of `{id}` must be a table"));
+    }
+    if kind == "context-compact" && doc.get("compact").and_then(Item::as_bool) == Some(false) {
+        doc.remove("compact");
     }
     if kind == POLICY
         && let Some(permissions) = permissions_of(config)
@@ -714,6 +740,38 @@ mod tests {
             })
             .unwrap_err();
         assert!(error.contains("unknown feature"), "{error}");
+    }
+
+    #[test]
+    fn compact_switch_preserves_existing_plugin_configuration() {
+        let file = File::new(
+            "compact-feature",
+            "model = \"mock\"\nfeatures = [\"compact\"]\n\
+             [[plugin]]\nuse = \"context-compact\"\nid = \"custom-compact\"\n\
+             config = { keep_chars = 200 }\n",
+        );
+        let instances = || {
+            file.composed()
+                .plugin
+                .into_iter()
+                .filter(|spec| spec.kind == "context-compact")
+                .collect::<Vec<_>>()
+        };
+        let before = instances();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].plugin_id().as_str(), "custom-compact");
+        for enabled in [false, true] {
+            file.apply(ConfigChange::Feature {
+                name: "compact".into(),
+                enabled,
+            })
+            .unwrap();
+            if enabled {
+                assert_eq!(instances(), before);
+            } else {
+                assert!(instances().is_empty());
+            }
+        }
     }
 
     #[test]

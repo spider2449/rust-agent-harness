@@ -485,12 +485,28 @@ impl Distribution {
         Ok(())
     }
 
-    /// Applies every feature `features` lists in the distribution file, then
-    /// forgets them, so a feature is never applied twice.
+    /// Applies the features listed in the distribution file and the defaults
+    /// for user configurations.
     pub fn apply_features(&mut self) -> Result<(), String> {
+        let compact = self.user.as_ref().map(|user| user.compact != Some(false));
         for request in std::mem::take(&mut self.features) {
+            if compact == Some(false) && parse_request(&request).0 == "compact" {
+                continue;
+            }
             self.enable(&request)
                 .map_err(|error| format!("features: {error}"))?;
+        }
+        match compact {
+            Some(true)
+                if !self
+                    .plugin
+                    .iter()
+                    .any(|spec| spec.plugin_id().as_str() == "context-compact") =>
+            {
+                self.enable("compact")?;
+            }
+            Some(false) => self.plugin.retain(|spec| spec.kind != "context-compact"),
+            _ => {}
         }
         Ok(())
     }

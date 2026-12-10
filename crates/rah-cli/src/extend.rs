@@ -45,6 +45,7 @@ struct DistributionFile {
     model_options: Option<Map<String, Value>>,
     permissions: Option<String>,
     root: Option<String>,
+    compact: Option<bool>,
     extends: Option<String>,
     #[serde(default)]
     remove: Vec<String>,
@@ -93,7 +94,8 @@ pub(crate) fn parse(text: &str) -> Result<Distribution, BootError> {
     let has_user_keys = file.model.is_some()
         || file.model_options.is_some()
         || file.permissions.is_some()
-        || file.root.is_some();
+        || file.root.is_some()
+        || file.compact.is_some();
     if has_user_keys {
         return parse_user(file);
     }
@@ -125,8 +127,8 @@ pub(crate) fn parse(text: &str) -> Result<Distribution, BootError> {
 fn parse_user(file: DistributionFile) -> Result<Distribution, BootError> {
     if file.extends.is_some() {
         return Err(invalid(
-            "`extends` cannot be combined with `model`, `model_options`, `permissions` \
-             or `root`: those keys already start from the guarded base"
+            "`extends` cannot be combined with `model`, `model_options`, `permissions`, \
+             `root` or `compact`: those keys already start from the guarded base"
                 .into(),
         ));
     }
@@ -160,6 +162,7 @@ fn parse_user(file: DistributionFile) -> Result<Distribution, BootError> {
         model: file.model,
         permissions,
         root: file.root,
+        compact: file.compact,
     });
     Ok(distribution)
 }
@@ -434,6 +437,7 @@ config = { max_rounds = 4 }
                 model: Some("anthropic/claude-sonnet-5-5".into()),
                 permissions: Some(Permissions::AutoEdit),
                 root: Some("D:/work/project".into()),
+                compact: None,
             })
         );
     }
