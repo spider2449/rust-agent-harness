@@ -1,8 +1,9 @@
 //! Keeps a [`ConfigChange`] in the configuration file (ADR 0067 §5), so a
-//! setting saved in the Web UI is what the next start runs. Only a file with
-//! user keys is changed: its `[[plugin]]` entries are changes to the base
-//! composition, so a setting is written as the difference from what the file
-//! composes without it, and later additions to the base still reach it.
+//! setting saved in the Web UI is what the next start runs. General settings
+//! saves target a file with user keys. Its `[[plugin]]` entries are changes
+//! to the base composition, so a setting is written as the difference from
+//! what the file composes without it, and later additions to the base still
+//! reach it.
 //!
 //! The file is edited in place with `toml_edit`, keeping comments and order,
 //! checked by parsing it again, and replaced atomically.
@@ -29,7 +30,7 @@ pub fn persist(path: &Path, change: &ConfigChange, data_home: Option<&Path>) -> 
         .map_err(|error| format!("cannot read `{}`: {error}", path.display()))?;
     let current =
         Distribution::parse(&text).map_err(|error| format!("`{}`: {error}", path.display()))?;
-    if current.user.is_none() {
+    if current.user.is_none() && !matches!(change, ConfigChange::ModelEffort { .. }) {
         return Err(format!(
             "`{}` lists its plugins, so settings are not saved to it; a file with \
              `model = \"<provider>/<id>\"` keeps them (`rah config init` writes one)",
@@ -49,6 +50,15 @@ pub fn persist(path: &Path, change: &ConfigChange, data_home: Option<&Path>) -> 
                 return Err(format!("`{kind}` is not a model plugin"));
             }
             set_model(&mut doc, kind, config);
+        }
+        ConfigChange::ModelEffort { id, kind, level } => {
+            let model = current.plugin.iter().find(|spec| is_model_kind(&spec.kind));
+            if !model.is_some_and(|spec| spec.plugin_id() == *id && spec.kind == *kind) {
+                return Err(
+                    "The running model differs from the model in the configuration file.".into(),
+                );
+            }
+            set_model_effort(&mut doc, id.as_str(), level.as_deref());
         }
         ConfigChange::Plugin { id, kind, config } => {
             set_plugin(&mut doc, id.as_str(), kind, config, data_home)?;
@@ -331,6 +341,47 @@ fn set_model(doc: &mut DocumentMut, kind: &str, config: &Value) {
             }
         }
         doc["model_options"] = Item::Table(table);
+    }
+}
+
+fn set_model_effort(doc: &mut DocumentMut, id: &str, level: Option<&str>) {
+    // Remove all overrides on reset, including any shadowed by a plugin entry.
+    if level.is_none()
+        && let Some(options) = doc
+            .get_mut("model_options")
+            .and_then(Item::as_table_like_mut)
+    {
+        options.remove("effort");
+    }
+    if let Some(entries) = doc.get_mut("plugin").and_then(Item::as_array_of_tables_mut) {
+        if let Some(level) = level {
+            if let Some(entry) = entries
+                .iter_mut()
+                .filter(|entry| entry_id(entry) == Some(id))
+                .last()
+            {
+                if entry.get("config").is_none() {
+                    entry["config"] = toml_edit::value(InlineTable::new());
+                }
+                entry["config"]["effort"] = toml_edit::value(level);
+                return;
+            }
+        } else {
+            for entry in entries
+                .iter_mut()
+                .filter(|entry| entry_id(entry) == Some(id))
+            {
+                if let Some(config) = entry.get_mut("config").and_then(Item::as_table_like_mut) {
+                    config.remove("effort");
+                }
+            }
+        }
+    }
+    if let Some(level) = level {
+        if doc.get("model_options").is_none() {
+            doc["model_options"] = Item::Table(Table::new());
+        }
+        doc["model_options"]["effort"] = toml_edit::value(level);
     }
 }
 

@@ -3,7 +3,7 @@ use std::time::Duration;
 use futures::{Stream, StreamExt};
 use rah_api::{
     CancellationToken, async_trait,
-    model::{ModelError, ModelProvider, ModelStream},
+    model::{ModelError, ModelHealth, ModelProvider, ModelStatus, ModelStream},
 };
 use rah_protocol::{ModelEvent, ModelRequest, ToolName};
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
@@ -27,6 +27,8 @@ const FALLBACK_MODELS: [&str; 4] = [
     "claude-sonnet-5-5",
 ];
 const MAX_EVENTS: usize = 32_768;
+const MODEL_METADATA_LIMIT: usize = 64 * 1024;
+const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Request settings that do not depend on the conversation.
 pub(crate) struct Settings {
@@ -65,12 +67,82 @@ impl AnthropicModel {
             settings,
         })
     }
+
+    async fn model_metadata(&self) -> (ModelHealth, Option<u64>) {
+        let Ok(mut url) = reqwest::Url::parse(&self.endpoint) else {
+            return (ModelHealth::Unknown, None);
+        };
+        let Ok(mut segments) = url.path_segments_mut() else {
+            return (ModelHealth::Unknown, None);
+        };
+        segments
+            .pop_if_empty()
+            .pop()
+            .push("models")
+            .push(&self.settings.model);
+        drop(segments);
+        let response = self
+            .client
+            .get(url)
+            .header("x-api-key", &self.key)
+            .header("anthropic-version", API_VERSION)
+            .send()
+            .await;
+        let Ok(mut response) = response else {
+            return (
+                ModelHealth::Unavailable("cannot reach Anthropic".into()),
+                None,
+            );
+        };
+        if matches!(response.status().as_u16(), 401 | 403) {
+            return (
+                ModelHealth::Unavailable("Anthropic authentication was refused".into()),
+                None,
+            );
+        }
+        if !response.status().is_success() || self.settings.context_window_tokens.is_some() {
+            return (ModelHealth::Reachable, None);
+        }
+        let mut body = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) if chunk.len() <= MODEL_METADATA_LIMIT - body.len() => {
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                _ => return (ModelHealth::Reachable, None),
+            }
+        }
+        let capacity = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|metadata| metadata["max_input_tokens"].as_u64())
+            .filter(|capacity| *capacity > 0);
+        (ModelHealth::Reachable, capacity)
+    }
 }
 
 #[async_trait]
 impl ModelProvider for AnthropicModel {
     fn configured_context_window_tokens(&self) -> Option<std::num::NonZeroU32> {
         self.settings.context_window_tokens
+    }
+
+    fn reasoning_effort(&self) -> Option<&str> {
+        Some(self.settings.effort.as_deref().unwrap_or("default"))
+    }
+
+    async fn status(&self, cancel: CancellationToken) -> ModelStatus {
+        let (health, detected_context_window_tokens) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => (ModelHealth::Unknown, None),
+            status = tokio::time::timeout(STATUS_TIMEOUT, self.model_metadata()) => {
+                status.unwrap_or_else(|_| (ModelHealth::Unavailable("Anthropic status check timed out".into()), None))
+            }
+        };
+        ModelStatus {
+            health,
+            detected_context_window_tokens,
+        }
     }
 
     async fn stream(

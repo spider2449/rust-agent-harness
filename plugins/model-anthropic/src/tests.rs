@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt;
 use rah_api::{
     CancellationToken, Kernel, MountOptions, PluginStatus,
-    model::{ModelError, ModelProvider},
+    model::{ModelError, ModelHealth, ModelProvider},
 };
 use rah_protocol::{
     ContextItem, ModelEvent, ModelRequest, ModelUsage, PermissionLevel, ToolDefinition, ToolName,
@@ -202,6 +202,54 @@ fn settings(model: &str) -> Settings {
         context_window_tokens: None,
         effort: None,
         refusal_fallback: true,
+    }
+}
+
+#[tokio::test]
+async fn status_reads_model_capacity_and_keeps_manual_overrides() {
+    let server = Server::new(vec![
+        Reply::Body(200, r#"{"max_input_tokens":1000000,"max_tokens":128000}"#),
+        Reply::Body(200, r#"{"max_input_tokens":1000000}"#),
+        Reply::Body(200, r#"{"max_tokens":128000}"#),
+    ])
+    .await;
+    let endpoint = format!("{}/v1/messages", server.origin);
+    let mut configured = settings("org/claude");
+    configured.effort = Some("high".into());
+    let model = AnthropicModel::new(endpoint.clone(), KEY.into(), configured).unwrap();
+    let status = model.status(CancellationToken::new()).await;
+    assert_eq!(status.health, ModelHealth::Reachable);
+    assert_eq!(status.detected_context_window_tokens, Some(1_000_000));
+    assert_eq!(model.reasoning_effort(), Some("high"));
+
+    let mut manual = settings("org/claude");
+    manual.context_window_tokens = std::num::NonZeroU32::new(32768);
+    let manual = AnthropicModel::new(endpoint, KEY.into(), manual).unwrap();
+    assert_eq!(manual.reasoning_effort(), Some("default"));
+    assert_eq!(
+        manual
+            .status(CancellationToken::new())
+            .await
+            .detected_context_window_tokens,
+        None
+    );
+    assert_eq!(
+        manual
+            .configured_context_window_tokens()
+            .map(|value| value.get()),
+        Some(32768)
+    );
+    assert_eq!(
+        model
+            .status(CancellationToken::new())
+            .await
+            .detected_context_window_tokens,
+        None
+    );
+    for (head, payload) in server.requests() {
+        assert!(head.starts_with("GET /v1/models/org%2Fclaude "), "{head}");
+        assert!(head.to_ascii_lowercase().contains("x-api-key:"));
+        assert!(payload.is_null());
     }
 }
 

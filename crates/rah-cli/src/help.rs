@@ -214,7 +214,10 @@ pub fn fallback(kind: &str) -> Help {
                 "base_url",
                 "Server address; requests go to `<base_url>/chat/completions`.",
             ),
-            ("model", "Model id; the sole served model when unset."),
+            (
+                "model",
+                "Model id; leave unset to use the sole served model or the only running llama.cpp model.",
+            ),
             (
                 "api_key_env",
                 "Name of the environment variable that holds the API key, not the key itself.",

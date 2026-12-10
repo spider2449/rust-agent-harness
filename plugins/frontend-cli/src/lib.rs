@@ -254,7 +254,7 @@ async fn until_active(kernel: &KernelHandle, id: &PluginId) {
 const TURN_COMMANDS: [&str; 2] = ["/call", "/notool"];
 
 /// REPL commands: usage and description, as `/help` lists them.
-const COMMANDS: [(&str, &str); 18] = [
+const COMMANDS: [(&str, &str); 19] = [
     ("/new", "start a new session"),
     ("/sessions", "list sessions"),
     ("/resume <id>", "switch to a session"),
@@ -267,6 +267,10 @@ const COMMANDS: [(&str, &str); 18] = [
         "rename the current session (no title clears it)",
     ),
     ("/history", "show the current session log"),
+    (
+        "/effort [level]",
+        "show or set the model's reasoning effort",
+    ),
     (
         "/btw <question>",
         "ask a side question using the session history",
@@ -446,6 +450,29 @@ where
             "" => {}
             "/quit" | "/exit" => break,
             "/" | "/help" => out.write_all(help().as_bytes()).await?,
+            "/effort" => {
+                let message = if let Some(admin) = kernel.get(ADMIN) {
+                    let argument = argument.trim();
+                    match admin
+                        .model_effort((!argument.is_empty()).then_some(argument))
+                        .await
+                    {
+                        Ok(effort) if argument.is_empty() => format!(
+                            "Model effort: {}. Usage: /effort [default|{}]",
+                            effort.level,
+                            effort.levels.join("|")
+                        ),
+                        Ok(effort) => match effort.save_error {
+                            Some(error) => format!("Model effort set to {}. {error}", effort.level),
+                            None => format!("Model effort set to {}.", effort.level),
+                        },
+                        Err(error) => format!("error: {error}"),
+                    }
+                } else {
+                    "error: model effort is unavailable without the admin service".to_owned()
+                };
+                line(&mut out, &message).await?;
+            }
             "/new" => match sessions.create().await {
                 Ok(info) => {
                     current = info.id;

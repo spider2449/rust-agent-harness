@@ -1919,6 +1919,70 @@ async fn wait_kind(kernel: &Kernel, kind: &str) -> Option<String> {
 }
 
 #[tokio::test]
+async fn model_effort_api_updates_only_effort_and_checks_the_active_provider() {
+    use reqwest::Method;
+
+    let dir = TempDir::new("web-model-effort");
+    let config = config_file(&dir);
+    std::fs::write(
+        &config,
+        r#"
+model = "anthropic/claude-test"
+[model_options]
+api_key_env = "CARGO_PKG_NAME"
+endpoint = "http://127.0.0.1:1/v1/messages"
+max_tokens = 4000
+
+[[plugin]]
+use = "model-anthropic"
+config = { effort = "low" }
+"#,
+    )
+    .unwrap();
+    let web = start_in(dir, |_| {}).await;
+    let path = "/api/model/effort";
+    let put = |level: &str| {
+        web.request(Method::PUT, path)
+            .json(&json!({ "level": level }))
+    };
+    let current = web.json(web.get(path)).await;
+    assert_eq!(current["level"], "low");
+    assert_eq!(
+        current["levels"],
+        json!(["low", "medium", "high", "xhigh", "max"])
+    );
+
+    let (status, _) = web.status(put("unsupported")).await;
+    assert_eq!(status, 400);
+    let updated = web.json(put("max")).await;
+    assert_eq!(updated["level"], "max");
+    assert!(updated["save_error"].is_null(), "{updated}");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("effort = \"max\""), "{text}");
+    assert!(text.contains("max_tokens = 4000"), "{text}");
+
+    let reset = web.json(put("default")).await;
+    assert!(reset["save_error"].is_null(), "{reset}");
+    assert_eq!(web.json(web.get(path)).await["level"], "default");
+    assert!(
+        !std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("effort =")
+    );
+
+    web.json(
+        web.request(Method::PUT, "/api/settings/model")
+            .json(&json!({
+                "id": "model-anthropic", "kind": "model-mock", "config": {}
+            })),
+    )
+    .await;
+    let (status, body) = web.status(put("high")).await;
+    assert_eq!(status, 400);
+    assert_eq!(body["error"], "Model `model-mock` does not support effort.");
+}
+
+#[tokio::test]
 async fn settings_are_saved_rolled_back_when_invalid_and_restored_at_start() {
     use reqwest::Method;
     let web = start("web-settings-saved", |_| {}).await;

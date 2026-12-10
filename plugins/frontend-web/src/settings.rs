@@ -20,7 +20,7 @@ use axum::{
 };
 use rah_api::{
     PluginId, PluginStatus,
-    admin::{ADMIN, AdminError, ConfigChange, MountRequest, PluginAdmin},
+    admin::{ADMIN, AdminError, ConfigChange, ModelEffort, MountRequest, PluginAdmin},
     host::HostNotice,
     storage::STORAGE,
     ui::{MAX_PANEL_ID_BYTES, ViewSpec, panels},
@@ -74,6 +74,36 @@ pub(crate) struct Save {
     kind: String,
     #[serde(default)]
     config: Value,
+}
+
+pub(crate) async fn model_effort(State(shared): State<AppState>) -> ApiResult {
+    let effort = admin(&shared)?.model_effort(None).await?;
+    Ok(Json(effort_reply(&effort)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetEffort {
+    level: String,
+}
+
+pub(crate) async fn set_model_effort(
+    State(shared): State<AppState>,
+    Json(request): Json<SetEffort>,
+) -> ApiResult {
+    let effort = admin(&shared)?.model_effort(Some(&request.level)).await?;
+    shared
+        .approvals
+        .notify(json!({ "type": "model_settings_changed" }));
+    Ok(Json(effort_reply(&effort)))
+}
+
+fn effort_reply(effort: &ModelEffort) -> Value {
+    json!({
+        "level": effort.level,
+        "levels": effort.levels,
+        "save_error": effort.save_error,
+    })
 }
 
 /// `PUT /api/settings/{slot}`.

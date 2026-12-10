@@ -37,7 +37,8 @@ use client::Settings;
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 pub const DEFAULT_MAX_TOKENS: u32 = 64_000;
 const MAX_OUTPUT_TOKENS: u32 = 128_000;
-const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// Effort levels accepted by this plugin.
+pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 fn is_loopback(url: &reqwest::Url) -> bool {
     url.host_str().is_some_and(|host| {

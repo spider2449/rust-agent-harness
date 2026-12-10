@@ -190,6 +190,98 @@ config = {{ prompt = "say hello" }}
     assert_eq!(messages[2]["content"][0]["content"], "hello");
 }
 
+#[tokio::test]
+async fn repl_effort_updates_requests_and_survives_restart() {
+    use std::io::Write;
+
+    let done = message(
+        &[json!({"type":"text","text":""})],
+        &[json!({"type":"text_delta","text":"Done."})],
+        "end_turn",
+    );
+    let (origin, requests) = fixture(vec![done.clone(), done.clone(), done]).await;
+    let dir = TempDir::new("repl-effort");
+    let config = dir.0.join("rah.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+model = "anthropic/claude-test"
+
+[model_options]
+endpoint = "{origin}/v1/messages"
+api_key_env = "{KEY_ENV}"
+max_tokens = 4000
+"#
+        ),
+    )
+    .unwrap();
+    let run = |input: &'static str| {
+        let config = config.clone();
+        let home = dir.home();
+        let root = dir.workspace();
+        tokio::task::spawn_blocking(move || {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_rah"))
+                .arg("--config")
+                .arg(config)
+                .arg("--root")
+                .arg(root)
+                .env(KEY_ENV, "fixture-key")
+                .env("RAH_HOME", home)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                output.status.success(),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            stdout
+        })
+    };
+    let first = run("/effort\n/effort high\n/effort huge\n/effort\nfirst turn\n/quit\n")
+        .await
+        .unwrap();
+    assert!(first.contains("Model effort: default."), "{first}");
+    assert!(first.contains("Model effort set to high."), "{first}");
+    assert!(first.contains("error: Usage: /effort"), "{first}");
+    assert!(first.contains("Model effort: high."), "{first}");
+    assert!(
+        std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("effort = \"high\"")
+    );
+
+    let second = run("/effort\nsecond turn\n/effort default\nthird turn\n/quit\n")
+        .await
+        .unwrap();
+    assert!(second.contains("Model effort: high."), "{second}");
+    assert!(second.contains("Model effort set to default."), "{second}");
+    assert!(
+        !std::fs::read_to_string(config)
+            .unwrap()
+            .contains("effort =")
+    );
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for (_, body) in &requests[..2] {
+        assert_eq!(body["output_config"]["effort"], "high");
+        assert_eq!(body["max_tokens"], 4000);
+    }
+    assert!(requests[2].1.get("output_config").is_none());
+}
+
 #[test]
 fn anthropic_without_a_key_runs_but_reports_the_inactive_model() {
     let dir = TempDir::new("anthropic-no-key");

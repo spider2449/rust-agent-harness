@@ -104,24 +104,18 @@ impl ChatCompletionsModel {
         Ok(model)
     }
 
-    /// `GET <base_url>/models`: the sole served model.
+    /// `GET <base_url>/models`: the sole served or uniquely loaded model.
     async fn discover(&self) -> Result<String, E> {
         let url = format!("{}/models", self.settings.base_url);
         let catalog = self.get_json(&url, DISCOVERY_LIMIT).await?;
-        let mut ids: Vec<&str> = Vec::new();
-        for item in catalog["data"].as_array().ok_or(E::Protocol)? {
-            let id = item["id"].as_str().ok_or(E::Protocol)?;
-            if !valid_model_id(id) {
-                return Err(E::Protocol);
-            }
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
+        let models = catalog["data"].as_array().ok_or(E::Protocol)?;
+        if models.iter().any(|item| model_id(item).is_none()) {
+            return Err(E::Protocol);
         }
-        match ids.as_slice() {
-            [id] => Ok((*id).to_owned()),
-            _ => Err(E::NoModel),
-        }
+        default_model(models, self.settings.llamacpp)
+            .and_then(model_id)
+            .map(str::to_owned)
+            .ok_or(E::NoModel)
     }
 
     async fn get_json(&self, url: &str, limit: usize) -> Result<Value, E> {
@@ -151,7 +145,7 @@ impl ChatCompletionsModel {
         serde_json::from_slice(&bytes).map_err(|_| E::ChunkJson)
     }
 
-    async fn context_capacity(&self, model: &str, status_only: bool) -> Option<u64> {
+    async fn context_capacity(&self, model: &str) -> Option<u64> {
         if let Some(capacity) = self.configured_context_window_tokens() {
             return Some(u64::from(capacity.get()));
         }
@@ -161,14 +155,11 @@ impl ChatCompletionsModel {
         let mut cache = self.capacity.lock().await;
         if let Some((id, capacity)) = cache.as_ref()
             && id == model
-            && (capacity.is_some() || !status_only)
         {
             return *capacity;
         }
-        let capacity = self.props_capacity(model, status_only).await;
-        if capacity.is_some() || !status_only {
-            *cache = Some((model.to_owned(), capacity));
-        }
+        let capacity = self.props_capacity(model, false).await;
+        *cache = Some((model.to_owned(), capacity));
         capacity
     }
 
@@ -204,35 +195,44 @@ impl ChatCompletionsModel {
         let models = catalog
             .as_ref()
             .and_then(|catalog| catalog["data"].as_array());
-        let selected = models.and_then(|models| match self.settings.model.as_deref() {
-            Some(model) => models.iter().find(|item| item["id"] == model),
-            None => {
-                let first = models.first()?;
-                let id = first["id"].as_str().filter(|id| valid_model_id(id))?;
-                models.iter().all(|item| item["id"] == id).then_some(first)
-            }
+        let discovered = self
+            .discovered
+            .try_lock()
+            .ok()
+            .and_then(|model| model.clone());
+        let target = self.settings.model.as_deref().or(discovered.as_deref());
+        let selected = models.and_then(|models| match target {
+            Some(model) => models.iter().find(|item| item["id"] == model).or_else(|| {
+                models.iter().find(|item| {
+                    item["aliases"]
+                        .as_array()
+                        .is_some_and(|aliases| aliases.iter().any(|alias| alias == model))
+                })
+            }),
+            None => default_model(models, self.settings.llamacpp),
         });
-        if let Some(capacity) = selected
+        let model = target.or_else(|| selected.and_then(model_id))?;
+        let reported = selected
             .and_then(|item| item["meta"]["n_ctx"].as_u64())
-            .filter(|n| *n > 0)
-        {
-            return Some(capacity);
-        }
-        let model = self.settings.model.as_deref().or_else(|| {
-            selected
-                .and_then(|item| item["id"].as_str())
-                .filter(|id| valid_model_id(id))
-        })?;
-        if self.settings.llamacpp {
-            self.context_capacity(model, true).await
-        } else if selected
-            .is_some_and(|item| self.settings.compatible_props || item["owned_by"] == "llamacpp")
-        {
-            // Routers and proxies can omit runtime metadata and the owner.
+            .filter(|n| *n > 0);
+        let capacity = if reported.is_none()
+            && (self.settings.llamacpp
+                || selected.is_some_and(|item| {
+                    self.settings.compatible_props || item["owned_by"] == "llamacpp"
+                })) {
             self.props_capacity(model, true).await
         } else {
-            None
+            reported
+        };
+        // Every status refresh reads the server. A successful probe can also
+        // satisfy the next request without another /props lookup.
+        if self.settings.llamacpp
+            && capacity.is_some()
+            && let Ok(mut cache) = self.capacity.try_lock()
+        {
+            *cache = Some((model.to_owned(), capacity));
         }
+        capacity
     }
 
     /// Any answer from /models means the server is up, except a refused key.
@@ -317,6 +317,31 @@ fn valid_model_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
 }
 
+fn model_id(item: &Value) -> Option<&str> {
+    item["id"].as_str().filter(|id| valid_model_id(id))
+}
+
+fn default_model(models: &[Value], llamacpp: bool) -> Option<&Value> {
+    let first = models.first()?;
+    let id = model_id(first)?;
+    if models.iter().all(|item| model_id(item) == Some(id)) {
+        return Some(first);
+    }
+    // A llama.cpp router also lists models that have no running instance.
+    let mut ready = models.iter().filter(|item| {
+        (llamacpp || item["owned_by"] == "llamacpp")
+            && matches!(
+                item["status"]["value"].as_str(),
+                Some("loaded" | "sleeping")
+            )
+    });
+    let model = ready.next()?;
+    let id = model_id(model)?;
+    ready
+        .all(|item| model_id(item) == Some(id))
+        .then_some(model)
+}
+
 #[async_trait]
 impl ModelProvider for ChatCompletionsModel {
     fn configured_context_window_tokens(&self) -> Option<std::num::NonZeroU32> {
@@ -352,7 +377,7 @@ impl ModelProvider for ChatCompletionsModel {
         let capacity = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ModelError::Cancelled),
-            capacity = self.context_capacity(&model, false) => capacity,
+            capacity = self.context_capacity(&model) => capacity,
         };
         let body = self.body(model, &request, &names)?;
         let post = self

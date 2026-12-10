@@ -13,11 +13,12 @@ use std::{
 use rah_api::{
     KernelHandle, MountOptions, Plugin, PluginError, PluginId, PluginManifest, PluginStatus, Scope,
     admin::{
-        ADMIN, AdminError, ConfigChange, ConfigKeyHelp, FeatureInfo, MountRequest, PluginAdmin,
-        PluginInstance, Workspace,
+        ADMIN, AdminError, ConfigChange, ConfigKeyHelp, FeatureInfo, ModelEffort, MountRequest,
+        PluginAdmin, PluginInstance, Workspace,
     },
     agent_loop::{LOOP, RUNNING_TURNS, RunningTurns, WORKSPACE_TURNS, WorkspaceTurns},
     async_trait,
+    model::MODEL,
     tools::{TOOL_GUARD, TOOL_GUARD_SERVICE, ToolGuard},
 };
 use rah_plugin_host_process::ProcessPlugin;
@@ -476,6 +477,74 @@ impl Admin {
         Ok(status)
     }
 
+    async fn model_effort_owned(&self, level: Option<&str>) -> Result<ModelEffort, AdminError> {
+        let models = self.kernel.get_all(MODEL);
+        let Some((id, _)) = models.first() else {
+            return Err(failed("No model provider is active."));
+        };
+        let id = PluginId::new(id);
+        let instance = self
+            .instance(&id)
+            .ok_or_else(|| failed(format!("Model `{id}` does not expose an effort setting.")))?;
+        let levels = match instance.kind.as_str() {
+            "model-anthropic" => rah_plugin_model_anthropic::EFFORTS,
+            kind => return Err(failed(format!("Model `{kind}` does not support effort."))),
+        };
+        let current = instance.config["effort"]
+            .as_str()
+            .filter(|level| !level.is_empty())
+            .unwrap_or("default");
+        let Some(level) = level else {
+            return Ok(ModelEffort {
+                level: current.to_owned(),
+                levels,
+                save_error: None,
+            });
+        };
+        if level != "default" && !levels.contains(&level) {
+            return Err(failed(format!(
+                "Usage: /effort [default|{}]",
+                levels.join("|")
+            )));
+        }
+        // Restarting the default provider would move it behind the others.
+        if models.len() > 1 {
+            return Err(failed(
+                "Changing effort requires a single active model provider.",
+            ));
+        }
+        let override_level = (level != "default").then(|| level.to_owned());
+        if level != current {
+            let mut config = instance.config.as_object().cloned().unwrap_or_default();
+            match &override_level {
+                Some(level) => config.insert("effort".into(), Value::String(level.clone())),
+                None => config.remove("effort"),
+            };
+            let _change = self.running.try_change()?;
+            let status = self.configure_owned(&id, Value::Object(config)).await?;
+            if status != PluginStatus::Active {
+                let restored = self.configure_owned(&id, instance.config).await;
+                return Err(failed(format!(
+                    "Model `{id}` did not start with the new effort ({status:?}); restoration result: {restored:?}"
+                )));
+            }
+        }
+        let save_error = self
+            .persist(ConfigChange::ModelEffort {
+                id,
+                kind: instance.kind,
+                level: override_level,
+            })
+            .await
+            .err()
+            .map(|error| error.to_string());
+        Ok(ModelEffort {
+            level: level.to_owned(),
+            levels,
+            save_error,
+        })
+    }
+
     async fn restart_owned(&self, id: &PluginId) -> Result<PluginStatus, AdminError> {
         let _loop_change = self.loop_change(id)?;
         self.unlocked(id)?;
@@ -737,6 +806,12 @@ impl PluginAdmin for Admin {
     async fn configure(&self, id: &PluginId, config: Value) -> Result<PluginStatus, AdminError> {
         let id = id.to_owned();
         self.operation(move |admin| async move { admin.configure_owned(&id, config).await })
+            .await
+    }
+
+    async fn model_effort(&self, level: Option<&str>) -> Result<ModelEffort, AdminError> {
+        let level = level.map(str::to_owned);
+        self.operation(move |admin| async move { admin.model_effort_owned(level.as_deref()).await })
             .await
     }
 

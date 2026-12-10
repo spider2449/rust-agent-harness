@@ -40,12 +40,14 @@ pub(crate) async fn status(State(shared): State<AppState>) -> ApiResult {
     };
     let (workspace, status) = tokio::join!(workspace(&shared), probe);
     let mut model = provider(kernel, models.first().map(|(id, _)| id.clone()));
-    if let (Some(model), Some(status)) = (model.as_object_mut(), status) {
+    if let (Some(model), Some(status), Some((_, provider))) =
+        (model.as_object_mut(), status, models.first())
+    {
         model.insert("health".into(), model_health(status.health));
-        if let Some(capacity) = models
-            .first()
-            .and_then(|(_, provider)| provider.configured_context_window_tokens())
-        {
+        if let Some(effort) = provider.reasoning_effort() {
+            model.insert("effort".into(), json!(effort));
+        }
+        if let Some(capacity) = provider.configured_context_window_tokens() {
             model.insert("context_window_tokens".into(), json!(capacity.get()));
         }
         if let Some(capacity) = status.detected_context_window_tokens {

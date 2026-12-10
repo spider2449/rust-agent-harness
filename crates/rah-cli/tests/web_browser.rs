@@ -1145,6 +1145,91 @@ async fn example_personal_plugins_import_enable_configure_and_run_in_the_workspa
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn effort_slash_command_uses_model_settings_in_the_browser() {
+    let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
+        eprintln!("skipped: set RAH_TEST_BROWSER to a Chromium-based browser to run this test");
+        return;
+    };
+    let _one = ONE_BROWSER.lock().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+    let mut fixture = tokio::task::JoinSet::new();
+    fixture.spawn(async move {
+        let body = r#"{"max_input_tokens":1000000,"max_tokens":128000}"#;
+        while let Ok((socket, _)) = listener.accept().await {
+            let mut socket = BufReader::new(socket);
+            let mut request = String::new();
+            socket.read_line(&mut request).await.unwrap();
+            assert!(request.starts_with("GET /v1/models/"), "{request}");
+            request.clear();
+            while socket.read_line(&mut request).await.unwrap() > 2 {
+                request.clear();
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        }
+    });
+    let web = start("web-effort").await;
+    let browser = Browser::launch(PathBuf::from(program), "web-effort");
+    let mut page = browser.page().await;
+    page.call("Page.navigate", json!({ "url": web.url })).await;
+    page.wait("the page to connect", "connected()").await;
+    page.eval("byId('new-session').click(); true").await;
+    page.wait("the session to open", "idle()").await;
+    page.eval(
+        "byId('input').value = '/eff'; byId('input').dispatchEvent(new Event('input')); true",
+    )
+    .await;
+    assert_eq!(
+        page.eval("byId('slash-menu').querySelector('code')?.textContent")
+            .await,
+        "/effort [level]"
+    );
+    assert_eq!(
+        page.eval(&format!(
+            r#"api("/settings/model", {{
+          method: "PUT",
+          body: JSON.stringify({{
+            kind: "model-anthropic",
+            config: {{ api_key_env: "CARGO_PKG_NAME", endpoint: {} }},
+          }}),
+        }}).then(reply => reply.state)"#,
+            json!(endpoint)
+        ))
+        .await,
+        "active"
+    );
+    page.wait(
+        "status before a model request",
+        "byId('status-effort').textContent === 'Effort: default' &&
+         byId('context-usage').textContent === 'Context limit 1,000,000 tokens (auto)'",
+    )
+    .await;
+    page.send_message("/effort high").await;
+    page.wait(
+        "the effort to be set",
+        "notices.includes('Model effort set to high.') && byId('status-effort').textContent === 'Effort: high'",
+    )
+    .await;
+    page.send_message("/effort").await;
+    page.wait(
+        "the current effort",
+        "notices.some(text => text.startsWith('Model effort: high.'))",
+    )
+    .await;
+    assert_eq!(page.eval("byId('input').value").await, "");
+    assert_eq!(
+        page.eval("document.querySelector('#transcript .entry.user') === null")
+            .await,
+        true
+    );
+    assert!(page.errors().is_empty(), "{:?}", page.errors());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_web_ui_works_in_a_real_browser() {
     let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
         eprintln!("skipped: set RAH_TEST_BROWSER to a Chromium-based browser to run this test");
@@ -1659,10 +1744,9 @@ async fn the_web_ui_works_in_a_real_browser() {
     page.wait("the command menu", "shown(byId('slash-menu'))")
         .await;
     assert_eq!(
-        page.eval(&format!("{menu}.length")).await,
-        11,
-        "{}",
-        page.eval(menu).await
+        page.eval(&format!("{menu}.includes('/effort [level]')"))
+            .await,
+        true
     );
     page.screenshot("slash-menu").await;
     page.eval(&key("Escape")).await;
@@ -3094,7 +3178,7 @@ async fn the_context_limit_is_visible_before_the_first_turn() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn compatible_model_context_limit_is_visible_before_the_first_turn() {
-    check_context_limit_before_the_first_turn("openai-compatible/fixture", "base_url").await;
+    check_context_limit_before_the_first_turn("openai-compatible", "base_url").await;
 }
 
 async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &str) {
@@ -3116,6 +3200,10 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
             socket.read_line(&mut request).await.unwrap();
             let body = match request.split_whitespace().nth(1) {
                 Some("/health") => r#"{"status":"ok"}"#.to_owned(),
+                Some("/v1/models") if compatible => json!({"data":[
+                    {"id":"on-disk","owned_by":"llamacpp","status":{"value":"unloaded"},"context_length":131072},
+                    {"id":"fixture","owned_by":"llamacpp","status":{"value":"loaded"}}
+                ]}).to_string(),
                 Some("/v1/models") => r#"{"data":[{"id":"fixture","meta":{"n_ctx_train":131072}}]}"#.to_owned(),
                 Some("/props?model=fixture&autoload=false") if compatible => {
                     json!({"default_generation_settings": {"n_ctx": reported_capacity.load(Ordering::Relaxed)}}).to_string()
@@ -3142,11 +3230,12 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
         endpoint
     };
     let web = start_with("web-browser-context-limit", |distribution, _| {
+        let mut options = json!({(endpoint_key): endpoint});
+        if compatible {
+            options["provider"] = json!("llamacpp");
+        }
         distribution
-            .set_model(
-                model,
-                json!({(endpoint_key): endpoint}).as_object().unwrap(),
-            )
+            .set_model(model, options.as_object().unwrap())
             .unwrap();
     })
     .await;
@@ -3215,10 +3304,7 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
         assert_eq!(page.eval(&format!("{input}.value")).await, "65536");
         let path = common::config_file(&web.dir);
         let saved = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            saved.contains("model = \"openai-compatible/fixture\""),
-            "{saved}"
-        );
+        assert!(saved.contains("model = \"openai-compatible\""), "{saved}");
         assert!(saved.contains("context_window_tokens = 65536"), "{saved}");
 
         page.eval(&format!("{input}.value = '32k'; {save}; true"))
@@ -3229,10 +3315,22 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
 
-        runtime_capacity.store(16_384, Ordering::Relaxed);
+        // The provider may answer the first automatic probes without a capacity.
+        runtime_capacity.store(0, Ordering::Relaxed);
         page.eval("onEvent(state.current, {type:'model_usage',usage:{input_tokens:8192,context_window_tokens:65536}}); true").await;
         page.eval(&format!("{input}.value = ''; {save}; true"))
             .await;
+        page.wait(
+            "automatic detection pending after clearing the manual value",
+            "byId('settings-message').textContent.startsWith('Model saved.') && byId('context-usage').textContent === 'Detecting context limit…'",
+        ).await;
+        observer
+            .wait(
+                "automatic detection pending in the second window",
+                "byId('context-usage').textContent === 'Detecting context limit…'",
+            )
+            .await;
+        runtime_capacity.store(16_384, Ordering::Relaxed);
         page.wait(
             "automatic capacity restored by clearing the manual value",
             "byId('settings-message').textContent.startsWith('Model saved.') && byId('context-usage').textContent === 'Context 50.0% · 8,192 / 16,384 tokens'",
@@ -3253,7 +3351,7 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
         page.eval("loadStatus().then(() => true)").await;
         assert_eq!(
             page.eval(usage).await,
-            "Context 8,192 tokens · limit unknown (auto)"
+            "Context 8,192 tokens · limit not reported"
         );
     }
 

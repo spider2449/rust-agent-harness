@@ -104,6 +104,15 @@ pub trait PluginAdmin: Send + Sync {
     /// dependents.
     async fn configure(&self, id: &PluginId, config: Value) -> Result<PluginStatus, AdminError>;
 
+    /// Reads the default model's effort, or changes it and attempts to save
+    /// the new value. The level `default` removes the configured override.
+    async fn model_effort(&self, level: Option<&str>) -> Result<ModelEffort, AdminError> {
+        let _ = level;
+        Err(AdminError::Failed(
+            "This distribution does not expose model effort.".into(),
+        ))
+    }
+
     async fn restart(&self, id: &PluginId) -> Result<PluginStatus, AdminError>;
 
     /// Stops a plugin and keeps its kind, configuration and bindings, so
@@ -170,6 +179,14 @@ pub trait PluginAdmin: Send + Sync {
     }
 }
 
+/// The default model's effort as configured by the user.
+pub struct ModelEffort {
+    pub level: String,
+    pub levels: &'static [&'static str],
+    /// Present when the running model was updated but the file was not.
+    pub save_error: Option<String>,
+}
+
 /// A change for the distribution to keep in its configuration file, so it
 /// still holds after a restart (ADR 0067 §5). A frontend applies the change
 /// at runtime first and asks to persist it only once it took effect.
@@ -178,6 +195,12 @@ pub enum ConfigChange {
     /// The model the distribution runs is `kind` with `config`, whatever
     /// instance id it has at runtime.
     Model { kind: String, config: Value },
+    /// Changes only the effort override of the configured default model.
+    ModelEffort {
+        id: PluginId,
+        kind: String,
+        level: Option<String>,
+    },
     /// Plugin `id` runs as `kind` with `config` (mounted, or configured).
     Plugin {
         id: PluginId,

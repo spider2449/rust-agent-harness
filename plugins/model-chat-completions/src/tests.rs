@@ -555,7 +555,7 @@ async fn compatible_status_uses_runtime_capacity_for_the_configured_model() {
         200,
         json!({"data": [
             {"id": "other", "meta": {"n_ctx": 4096}},
-            {"id": "llama5090", "meta": {"n_ctx": 32768, "n_ctx_train": 131072}}
+            {"id": "org/model", "aliases": ["llama5090"], "meta": {"n_ctx": 32768, "n_ctx_train": 131072}}
         ]}),
     )])
     .await;
@@ -564,6 +564,40 @@ async fn compatible_status_uses_runtime_capacity_for_the_configured_model() {
     assert_eq!(status.health, ModelHealth::Reachable);
     assert_eq!(status.detected_context_window_tokens, Some(32768));
     assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn llama_router_status_and_requests_use_the_only_loaded_model() {
+    let catalog = json!({"data":[
+        {"id":"on-disk", "owned_by":"llamacpp", "status":{"value":"unloaded"}, "context_length":131072},
+        {"id":"org/loaded", "owned_by":"llamacpp", "status":{"value":"loaded"}}
+    ]});
+    let server = Server::new(vec![
+        Reply::Json(200, catalog.clone()),
+        Reply::Json(200, json!({"default_generation_settings":{"n_ctx":8192}})),
+        Reply::Json(200, catalog.clone()),
+        Reply::Sse(text_reply("hi")),
+        Reply::Json(200, catalog),
+        Reply::Json(200, json!({"default_generation_settings":{"n_ctx":16384}})),
+    ])
+    .await;
+    let mut configured = settings(&server, None);
+    configured.llamacpp = true;
+    let model = model(configured);
+    let status = model.status(CancellationToken::new()).await;
+    assert_eq!(status.detected_context_window_tokens, Some(8192));
+    collect(&model, request(user("hi"), vec![])).await.unwrap();
+    let status = model.status(CancellationToken::new()).await;
+    assert_eq!(status.detected_context_window_tokens, Some(16384));
+    let requests = server.requests();
+    assert_eq!(requests[3].1["model"], "org/loaded");
+    for index in [1, 5] {
+        assert!(
+            requests[index]
+                .0
+                .starts_with("GET /props?model=org%2Floaded&autoload=false ")
+        );
+    }
 }
 
 #[tokio::test]

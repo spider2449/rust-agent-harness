@@ -32,6 +32,7 @@ const state = {
   usage: new Map(),
   contextModelKey: undefined,
   contextStatus: null,
+  contextRetry: null,
 };
 
 // The token arrives in the URL fragment, which browsers never send to a
@@ -1150,6 +1151,7 @@ async function startTurn(input) {
 // mock model; the others run in the browser. Typing `/` lists them.
 const SLASH_COMMANDS = [
   { name: "/new", usage: "/new", help: "Start a new session" },
+  { name: "/effort", usage: "/effort [level]", help: "Show or set the model's reasoning effort" },
   { name: "/btw", usage: "/btw [question]", help: "Ask a side question using the session history (Ctrl+; or ⌘+;)" },
   { name: "/plugins", usage: "/plugins", help: "Show the Plugins panel" },
   { name: "/skills", usage: "/skills", help: "Open Skills settings" },
@@ -1308,6 +1310,18 @@ async function runSlash(input) {
       case "/new":
         await newSession();
         break;
+      case "/effort": {
+        const effort = argument
+          ? await api("/model/effort", { method: "PUT", body: JSON.stringify({ level: argument }) })
+          : await api("/model/effort");
+        if (!argument) {
+          showInfo(`Model effort: ${effort.level}. Usage: /effort [${["default", ...effort.levels].join("|")}]`);
+        } else {
+          const applied = `Model effort set to ${effort.level}.`;
+          showInfo(effort.save_error ? `${applied} ${effort.save_error}` : applied);
+        }
+        break;
+      }
       case "/plugins":
         showPanel("plugins");
         break;
@@ -1381,6 +1395,7 @@ function addUsage(session, usage) {
 }
 
 const compactTokens = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
+const CONTEXT_RETRY_DELAYS = [250, 750, 1500, 3000];
 
 function formatTokens(count) {
   return count >= 10000 ? compactTokens.format(count) : String(count);
@@ -1399,7 +1414,7 @@ function renderUsage() {
   const { context_window_tokens: configured, detected_context_window_tokens: detected, health } = state.contextStatus || {};
   const offline = health?.state === "unavailable";
   const reachable = health?.state === "reachable";
-  const capacity = configured ?? (offline ? null : detected ?? requestCapacity);
+  const capacity = configured ?? (offline ? null : detected ?? (state.contextRetry ? null : requestCapacity));
   const hasInput = Number.isSafeInteger(input) && input >= 0;
   const hasCapacity = Number.isSafeInteger(capacity) && capacity > 0;
   context.textContent = offline ? "Context limit unavailable" : "Context limit —";
@@ -1414,11 +1429,14 @@ function renderUsage() {
       : `Context limit ${size} tokens (${source})`;
     context.title = `Context capacity: ${size} tokens (${source}).`
       + (hasInput ? ` Latest request input: ${input.toLocaleString("en-US")} tokens.` : "");
+  } else if (state.contextRetry) {
+    context.textContent = "Detecting context limit…";
+    context.title = "Waiting for the provider to report its automatic context limit.";
   } else if (hasInput) {
-    context.textContent = `Context ${input.toLocaleString("en-US")} tokens${reachable ? " · limit unknown (auto)" : ""}`;
+    context.textContent = `Context ${input.toLocaleString("en-US")} tokens${reachable ? " · limit not reported" : ""}`;
     context.title += ` Latest request input: ${input.toLocaleString("en-US")} tokens.`;
   } else if (reachable) {
-    context.textContent = "Context limit unknown (auto)";
+    context.textContent = "Context limit not reported";
   }
   if (!total) return;
   item.textContent = `Session total ${formatTokens(total.input)} in · ${formatTokens(total.output)} out`;
@@ -3859,6 +3877,19 @@ function announceProvider(label, provider) {
   showInfo(`${verb} ${label} ${provider.plugin}${model}. The next message uses it.`);
 }
 
+function retryContextStatus(retry) {
+  const delay = CONTEXT_RETRY_DELAYS[retry.attempt++];
+  if (delay === undefined) {
+    state.contextRetry = null;
+    renderUsage();
+    return;
+  }
+  retry.timer = setTimeout(async () => {
+    await loadStatus().catch(() => {});
+    if (state.contextRetry === retry) retryContextStatus(retry);
+  }, delay);
+}
+
 async function loadStatus() {
   // Overlapping requests can answer out of order; an older answer would
   // undo a newer one and announce a switch back.
@@ -3901,14 +3932,32 @@ async function loadStatus() {
     down ? `${modelTitle}\nNot reachable now: ${reason}` : modelTitle,
     status.model && !down ? "" : "bad",
   );
+  const effort = status.model?.effort;
+  statusItem(
+    "status-effort",
+    effort == null ? "" : `Effort: ${effort}`,
+    "Reasoning effort for the next request. Change it with /effort.",
+  );
   announceProvider("model", status.model);
   const contextModelKey = JSON.stringify([status.model?.plugin, status.model?.kind, status.model?.model]);
-  if (state.contextModelKey !== undefined && state.contextModelKey !== contextModelKey) clearLatestUsage();
-  if ((state.contextStatus?.context_window_tokens ?? null) !== (status.model?.context_window_tokens ?? null)) {
+  const modelChanged = state.contextModelKey !== contextModelKey;
+  if (state.contextModelKey !== undefined && modelChanged) clearLatestUsage();
+  const previousOverride = state.contextStatus?.context_window_tokens ?? null;
+  const override = status.model?.context_window_tokens ?? null;
+  if (previousOverride !== override) {
     // A usage event can carry the previous manual capacity along with the input count.
     for (const total of state.usage.values()) {
       if (total.lastUsage) delete total.lastUsage.context_window_tokens;
     }
+  }
+  const detect = status.model && override === null && status.model.detected_context_window_tokens == null;
+  if (modelChanged || !detect) {
+    clearTimeout(state.contextRetry?.timer);
+    state.contextRetry = null;
+  }
+  if (detect && (previousOverride !== null || (modelChanged && !down && status.model.health?.state === "reachable"))) {
+    state.contextRetry = { attempt: 0 };
+    retryContextStatus(state.contextRetry);
   }
   state.contextModelKey = contextModelKey;
   state.contextStatus = status.model;

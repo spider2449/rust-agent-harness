@@ -373,6 +373,10 @@ fn router(shared: AppState) -> Router {
         )
         .route("/settings/{slot}", put(settings::save))
         .route(
+            "/model/effort",
+            get(settings::model_effort).put(settings::set_model_effort),
+        )
+        .route(
             "/preferences",
             get(settings::preferences).put(settings::set_preferences),
         )

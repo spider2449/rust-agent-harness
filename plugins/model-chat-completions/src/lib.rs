@@ -27,8 +27,8 @@
 //! as a llama-server on the local network). A key is sent only over HTTPS or
 //! to a loopback address, so it never crosses the network in clear text; a
 //! key with plain HTTP to another host fails the configuration.
-//! Without a model, `<base_url>/models` is asked on the first request and its
-//! sole model is used.
+//! Without a configured model, `<base_url>/models` supplies the sole served
+//! model or the only running model reported by a llama.cpp router.
 //!
 //! `enable_thinking`, when set, sends `chat_template_kwargs.enable_thinking`
 //! for compatible servers such as llama.cpp. Unset leaves the server default.

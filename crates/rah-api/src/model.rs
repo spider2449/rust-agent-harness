@@ -25,6 +25,12 @@ pub trait ModelProvider: Send + Sync {
         None
     }
 
+    /// Configured reasoning effort for display. Providers with an effort
+    /// setting return `default` when the provider chooses the level.
+    fn reasoning_effort(&self) -> Option<&str> {
+        None
+    }
+
     /// Opens one streamed model request. The stream ends after
     /// `ModelEvent::Completed` or an error, and stops promptly once `cancel`
     /// fires. Provider wire formats stay inside the implementing plugin.
