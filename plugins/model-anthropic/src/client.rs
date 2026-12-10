@@ -7,7 +7,7 @@ use rah_api::{
 };
 use rah_protocol::{ModelEvent, ModelRequest, ToolName};
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
     error::E,
@@ -119,6 +119,34 @@ impl AnthropicModel {
             .filter(|capacity| *capacity > 0);
         (ModelHealth::Reachable, capacity)
     }
+    fn body(&self, request: &ModelRequest, names: &ToolNames) -> Result<(Value, bool), E> {
+        let model = request.model.as_deref().unwrap_or(&self.settings.model);
+        let (system, messages) = wire::conversation(&request.items, names);
+        let tools = wire::tools(&request.tools, names)?;
+        // Top-level automatic caching: the history is append-only between
+        // turns, so the cached prefix is reused across a tool loop.
+        let mut body = json!({
+            "model": model,
+            "max_tokens": self.settings.max_tokens,
+            "messages": messages,
+            "stream": true,
+            "cache_control": {"type": "ephemeral"},
+        });
+        if let Some(system) = system {
+            body["system"] = system.into();
+        }
+        if !tools.is_empty() {
+            body["tools"] = tools.into();
+        }
+        if let Some(effort) = &self.settings.effort {
+            body["output_config"] = json!({"effort": effort});
+        }
+        let fallback = self.settings.refusal_fallback && FALLBACK_MODELS.contains(&model);
+        if fallback {
+            body["fallbacks"] = "default".into();
+        }
+        Ok((body, fallback))
+    }
 }
 
 #[async_trait]
@@ -129,6 +157,11 @@ impl ModelProvider for AnthropicModel {
 
     fn reasoning_effort(&self) -> Option<&str> {
         Some(self.settings.effort.as_deref().unwrap_or("default"))
+    }
+
+    async fn request_body_bytes(&self, request: &ModelRequest) -> Option<usize> {
+        let names = ToolNames::new(&request.tools).with_history(&request.items);
+        rah_api::model::json_bytes(&self.body(request, &names).ok()?.0).ok()
     }
 
     async fn status(&self, cancel: CancellationToken) -> ModelStatus {
@@ -150,35 +183,10 @@ impl ModelProvider for AnthropicModel {
         request: ModelRequest,
         cancel: CancellationToken,
     ) -> Result<ModelStream, ModelError> {
-        let model = request
-            .model
-            .clone()
-            .unwrap_or_else(|| self.settings.model.clone());
-        let names = ToolNames::new(&request.tools);
-        let (system, messages) = wire::conversation(&request.items, &names)?;
-        let tools = wire::tools(&request.tools, &names)?;
-        // Top-level automatic caching: the history is append-only between
-        // turns, so the cached prefix is reused across a tool loop.
-        let mut body = json!({
-            "model": model,
-            "max_tokens": self.settings.max_tokens,
-            "messages": messages,
-            "stream": true,
-            "cache_control": {"type": "ephemeral"},
-        });
-        if let Some(system) = system {
-            body["system"] = system.into();
-        }
-        if !tools.is_empty() {
-            body["tools"] = tools.into();
-        }
-        if let Some(effort) = &self.settings.effort {
-            body["output_config"] = json!({"effort": effort});
-        }
-        let fallback = self.settings.refusal_fallback && FALLBACK_MODELS.contains(&model.as_str());
-        if fallback {
-            body["fallbacks"] = "default".into();
-        }
+        let names = ToolNames::new(&request.tools).with_history(&request.items);
+        let (body, fallback) = self.body(&request, &names)?;
+        let body = body.to_string();
+        rah_api::model::check_request_body_size(body.len(), wire::MAX_REQUEST_BYTES)?;
         let mut post = self
             .client
             .post(&self.endpoint)
@@ -186,7 +194,7 @@ impl ModelProvider for AnthropicModel {
             .header(ACCEPT, "text/event-stream")
             .header("anthropic-version", API_VERSION)
             .header("x-api-key", &self.key)
-            .body(body.to_string());
+            .body(body);
         if fallback {
             post = post.header("anthropic-beta", FALLBACK_BETA);
         }

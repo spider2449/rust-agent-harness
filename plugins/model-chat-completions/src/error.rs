@@ -23,6 +23,10 @@ pub(crate) enum E {
     ChunkJson,
     #[error("unexpected Chat Completions protocol state")]
     Protocol,
+    #[error("the stream ended without a finish reason")]
+    MissingFinish,
+    #[error("the model sent a malformed or undeclared tool call")]
+    InvalidToolCall,
     #[error("unsupported tool definition")]
     ToolSchema,
     #[error("the server rejected authentication")]
@@ -40,6 +44,7 @@ pub(crate) enum E {
 impl From<E> for ModelError {
     fn from(error: E) -> Self {
         match error {
+            E::InvalidToolCall => ModelError::ToolCallRejected,
             E::ContextOverflow => ModelError::ContextOverflow(error.to_string()),
             E::Unavailable { retry_after, .. } => ModelError::Unavailable {
                 message: error.to_string(),
@@ -52,7 +57,7 @@ impl From<E> for ModelError {
             | E::NoModel
             | E::Truncated
             | E::Filtered => ModelError::Rejected(error.to_string()),
-            E::Sse | E::ChunkJson | E::Protocol | E::ToolSchema => {
+            E::Sse | E::ChunkJson | E::Protocol | E::MissingFinish | E::ToolSchema => {
                 ModelError::Protocol(error.to_string())
             }
         }

@@ -39,7 +39,7 @@
 //!   and importing enable nothing. All of it runs only on the user's click;
 //!   the model has no tool for any of it.
 //!
-//! Every model request gets one system item ([`HINT`]) after the leading
+//! Requests offering the builder tools get one system item ([`HINT`]) after the leading
 //! system items: a request for a RAH plugin starts with `plugins.guide`. A
 //! plugin for anything else is ordinary workspace work, an unclear request
 //! is asked about, and a missing tool is only offered as a plugin, never
@@ -141,15 +141,11 @@ pub const CONFIRM_FIELD: &str = "confirm";
 /// The longest plugin description, in characters.
 pub const MAX_DESCRIPTION_CHARS: usize = 200;
 const GUIDE: &str = include_str!("guide.md");
-/// The system item every model request gets, so a request for a RAH plugin
-/// reaches these tools, and only such a request.
-pub const HINT: &str = "You run inside RAH (Rust Agent Harness), which has a plugin builder: \
-     `plugins.guide` and `plugins.save` write a personal RAH plugin, a small program that adds \
-     tools to RAH, saved in the user's plugin directory rather than in the project. Use them \
-     only when the user asks for a RAH plugin or to add a tool to RAH. A plugin for anything \
-     else (the user's project, an editor, a browser, a build tool) is ordinary work in the \
-     workspace. If it is unclear which the user means, ask. When a task needs a tool you do \
-     not have, say so and offer a personal plugin; do not write one unless the user agrees.";
+/// Guidance for the model when the builder tools are available.
+pub const HINT: &str = "Use `plugins.guide` and `plugins.save` only when the user asks for a RAH plugin \
+     or a tool for RAH. These tools save personal plugins in the user's plugin directory. Handle \
+     other plugins as workspace tasks. If the intended host is unclear, ask. If a tool is missing, \
+     say so and offer a personal plugin; do not write one unless the user agrees.";
 const DEFAULT_MAX_FILES: usize = 16;
 const DEFAULT_MAX_FILE_BYTES: usize = 128 * 1024;
 /// The largest `max_file_bytes`: a file must fit in one tool call.
@@ -292,6 +288,12 @@ impl Plugin for PluginBuilderPlugin {
         // Without this, a model asked for "a plugin" in a project workspace
         // tends to search the project for a plugin system instead.
         scope.hook_waterfall::<ModelBeforeRequest, _, _>(0, |mut request| async move {
+            if ![GUIDE_TOOL, SAVE_TOOL]
+                .iter()
+                .all(|name| request.tools.iter().any(|tool| tool.name.as_str() == *name))
+            {
+                return request;
+            }
             let at = request
                 .items
                 .iter()

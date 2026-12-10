@@ -11,10 +11,10 @@
 //! ```
 //!
 //! Without front matter the name is the directory name and the description
-//! is the first non-empty line. Every model request gets one system item
-//! listing the skills (name and description); `skills.load {name}` (`read`)
-//! returns a skill's full text, so only skills in use take context. The
-//! directory is read on every request, so edits apply immediately. Skills
+//! is the first non-empty line. Requests offering `skills.load` get a system
+//! item with skill names and descriptions. `skills.load {name}` (`read`)
+//! returns a skill's full text. The directory is read again for each request
+//! offering the tool, so edits apply immediately. Skills
 //! are text only: they grant no permission and define no executable tools.
 //!
 //! A skill that cannot be used as written is still skipped or read as well
@@ -105,7 +105,18 @@ impl Plugin for SkillsPlugin {
         scope.hook_waterfall::<ModelBeforeRequest, _, _>(0, move |mut request| {
             let (lister, notices) = (lister.clone(), notices.clone());
             async move {
-                let Scan { skills, problems, startup } = lister.scan().await;
+                if !request
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name.as_str() == LOAD_TOOL)
+                {
+                    return request;
+                }
+                let Scan {
+                    skills,
+                    problems,
+                    startup,
+                } = lister.scan().await;
                 report(&notices, problems);
                 if !skills.is_empty() {
                     let at = request
@@ -113,15 +124,14 @@ impl Plugin for SkillsPlugin {
                         .iter()
                         .position(|item| !matches!(item, ContextItem::System { .. }))
                         .unwrap_or(request.items.len());
-                    let mut text = lister.listing(&skills);
+                    let mut text = listing(&skills);
                     if let Some(instructions) = startup {
-                        text.push_str("\nSuperpowers startup instructions (use skills.load for the Skill tool):\n");
+                        text.push_str(
+                            "\nSuperpowers startup instructions (Skill means skills.load):\n",
+                        );
                         text.push_str(&instructions);
                     }
-                    request.items.insert(
-                        at,
-                        ContextItem::System { text },
-                    );
+                    request.items.insert(at, ContextItem::System { text });
                 }
                 request
             }
@@ -205,21 +215,17 @@ struct Library {
     max_bytes: u64,
 }
 
-impl Library {
-    fn listing(&self, skills: &[Skill]) -> String {
-        let mut text = format!(
-            "Available RAH skills from the configured skills directory `{}` (including packages). \
-             This list is refreshed for each model request. Answer skill discovery questions from \
-             these names and descriptions without searching the filesystem. To use a matching \
-             skill, call skills.load with its exact listed name and read its instructions:\n",
-            self.dir.display()
-        );
-        for skill in skills {
-            text.push_str(&format!("- {}: {}\n", skill.name, skill.description));
-        }
-        text
+fn listing(skills: &[Skill]) -> String {
+    let mut text = String::from(
+        "Available RAH skills. Use this list for discovery and call skills.load with the exact name of a matching skill:\n",
+    );
+    for skill in skills {
+        text.push_str(&format!("- {}: {}\n", skill.name, skill.description));
     }
+    text
+}
 
+impl Library {
     /// The text of `<dir>/<directory>/SKILL.md`, if it is a bounded regular
     /// file.
     async fn read(&self, directory: &str) -> Option<String> {
@@ -421,13 +427,15 @@ impl Library {
     }
 }
 
+const LOAD_TOOL: &str = "skills.load";
+
 struct LoadSkill(Arc<Library>);
 
 #[async_trait]
 impl Tool for LoadSkill {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
-            name: ToolName::new("skills.load"),
+            name: ToolName::new(LOAD_TOOL),
             description: "Read a listed skill. For a package skill, pass path to read a UTF-8 companion file relative to the skill directory.".into(),
             input_schema: json!({
                 "type": "object",

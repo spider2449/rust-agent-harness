@@ -319,7 +319,7 @@ async fn model_requests_say_a_plugin_means_a_personal_rah_plugin() {
     let dir = TempDir::new("hint");
     let kernel = Kernel::new();
     mount_builder(&kernel, &dir.0).await;
-    let request = ModelRequest {
+    let mut request = ModelRequest {
         items: vec![
             ContextItem::System {
                 text: "prompt".into(),
@@ -330,6 +330,13 @@ async fn model_requests_say_a_plugin_means_a_personal_rah_plugin() {
         ],
         ..ModelRequest::default()
     };
+    let without_tools = kernel
+        .handle()
+        .waterfall::<ModelBeforeRequest>(request.clone())
+        .await
+        .unwrap();
+    assert_eq!(without_tools.items, request.items);
+    request.tools = ToolInvoker::new(kernel.handle()).definitions();
     let items = kernel
         .handle()
         .waterfall::<ModelBeforeRequest>(request)

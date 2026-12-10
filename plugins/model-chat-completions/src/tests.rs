@@ -304,9 +304,13 @@ async fn streams_text_and_sends_a_chat_completions_request() {
         ContextItem::System {
             text: "be brief".into(),
         },
-        ContextItem::User { text: "hi".into() },
+        ContextItem::User {
+            text: "繁體\n\"路徑\"".into(),
+        },
     ];
-    let events = collect(&model, request(history, Vec::new())).await.unwrap();
+    let request = request(history, Vec::new());
+    let body_bytes = model.request_body_bytes(&request).await.unwrap();
+    let events = collect(&model, request).await.unwrap();
     assert_eq!(text(&events), "hello there");
     assert_eq!(
         events[events.len() - 2],
@@ -325,6 +329,11 @@ async fn streams_text_and_sends_a_chat_completions_request() {
     let (head, body) = &requests[0];
     assert!(head.starts_with("POST /v1/chat/completions "), "{head}");
     assert!(
+        head.to_ascii_lowercase()
+            .lines()
+            .any(|line| line == format!("content-length: {body_bytes}"))
+    );
+    assert!(
         head.to_ascii_lowercase().contains(&format!(
             "authorization: bearer {}",
             KEY.to_ascii_lowercase()
@@ -338,7 +347,7 @@ async fn streams_text_and_sends_a_chat_completions_request() {
     assert_eq!(body["temperature"], 0.25);
     assert_eq!(
         body["messages"],
-        json!([{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}])
+        json!([{"role": "system", "content": "be brief"}, {"role": "user", "content": "繁體\n\"路徑\""}])
     );
     // No tools: the field is left out, since some servers reject `[]`.
     assert!(body.get("tools").is_none(), "{body}");
@@ -380,6 +389,175 @@ async fn tool_calls_map_back_to_the_original_tool_names() {
     let body = &server.requests()[0].1;
     assert_eq!(body["tools"][0]["function"]["name"], "fs_read");
     assert_eq!(body["tools"][0]["function"]["description"], "a tool");
+}
+
+#[tokio::test]
+async fn strata_rejected_calls_retry_once_with_the_declared_function_names() {
+    use rah_api::retry::{self, RetryPolicy};
+    use rah_protocol::{AgentEvent, ModelRequestId, SessionId, ToolContent, ToolOutput};
+
+    let rejected = frames(&[
+        delta(
+            json!({"content": "<tool_call><function=blender.capture_viewport></function></tool_call>"}),
+        ),
+        delta(
+            json!({"tool_calls":[{"index":0,"id":"discarded","function":{"name":"blender_capture_viewport","arguments":"{}"}}]}),
+        ),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],
+               "strata_rejected_tool_calls":[{"name":"blender.capture_viewport"}]}),
+    ]);
+    let accepted = frames(&[
+        delta(
+            json!({"tool_calls":[{"index":0,"id":"actual","function":{"name":"blender_capture_viewport","arguments":"{}"}}]}),
+        ),
+        finish("tool_calls"),
+    ]);
+    for repeated in [false, true] {
+        let server = Server::new(vec![
+            Reply::Sse(rejected.clone()),
+            Reply::Sse(if repeated {
+                rejected.clone()
+            } else {
+                accepted.clone()
+            }),
+        ])
+        .await;
+        let model = model(settings(&server, Some("m")));
+        let mut items = user("Inspect the viewport");
+        items.extend([
+            ContextItem::ToolCall {
+                call_id: "select".into(),
+                name: ToolName::new("tools.select"),
+                arguments: json!({"names":["blender.capture_viewport"]}),
+            },
+            ContextItem::ToolResult {
+                call_id: "select".into(),
+                output: ToolOutput {
+                    content: vec![ToolContent::Json(
+                        json!({"selected_tools":["blender.capture_viewport"]}),
+                    )],
+                    is_error: false,
+                },
+            },
+        ]);
+        let notices = Mutex::new(Vec::new());
+        let result = retry::complete(
+            &model,
+            &Kernel::new().handle(),
+            request(
+                items,
+                vec![viewport_selector(), tool("blender.capture_viewport")],
+            ),
+            &CancellationToken::new(),
+            &RetryPolicy::standard(),
+            (&SessionId::new(), &ModelRequestId::new()),
+            |event| {
+                if let AgentEvent::ModelRetrying {
+                    discard_partial, ..
+                } = event
+                {
+                    notices.lock().unwrap().push(discard_partial);
+                }
+            },
+        )
+        .await;
+        assert_eq!(notices.into_inner().unwrap(), [true]);
+        if repeated {
+            assert_eq!(result.unwrap_err(), ModelError::ToolCallRejected);
+        } else {
+            let (text, calls) = result.unwrap();
+            assert!(text.is_empty());
+            assert_eq!(
+                calls,
+                [(
+                    "actual".into(),
+                    ToolName::new("blender.capture_viewport"),
+                    json!({})
+                )]
+            );
+        }
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        let first = &requests[0].1;
+        assert_eq!(
+            first["tools"][1]["function"]["name"],
+            "blender_capture_viewport"
+        );
+        assert_eq!(
+            first["tools"][0]["function"]["parameters"]["properties"]["names"]["items"]["enum"],
+            json!(["blender_capture_viewport", "blender_capture_viewport_2"])
+        );
+        let history_arguments: Value = serde_json::from_str(
+            first["messages"][1]["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            history_arguments,
+            json!({"names":["blender_capture_viewport"]})
+        );
+        let selection = first["messages"][2]["content"].as_str().unwrap();
+        assert!(selection.contains("blender_capture_viewport"));
+        assert!(!selection.contains("blender.capture_viewport"));
+        let second = &requests[1].1;
+        assert_eq!(second["tools"], first["tools"]);
+        assert!(
+            second["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("exact function name")
+        );
+    }
+}
+
+fn viewport_selector() -> ToolDefinition {
+    let mut selector = tool("tools.select");
+    selector.input_schema = json!({"type":"object","properties":{"names":{"type":"array","items":{"type":"string","enum":["blender.capture_viewport", "blender_capture_viewport"]}}}});
+    selector
+}
+
+#[tokio::test]
+async fn selector_aliases_round_trip_without_enabling_deferred_functions() {
+    let selected = frames(&[
+        delta(
+            json!({"tool_calls":[{"index":0,"id":"selection","function":{"name":"tools_select","arguments":"{\"names\":[\"blender_capture_viewport\",\"blender_capture_viewport_2\"]}"}}]}),
+        ),
+        finish("tool_calls"),
+    ]);
+    let deferred_call = frames(&[
+        delta(
+            json!({"tool_calls":[{"index":0,"id":"deferred","function":{"name":"blender_capture_viewport","arguments":"{}"}}]}),
+        ),
+        finish("tool_calls"),
+    ]);
+    let server = Server::new(vec![Reply::Sse(selected), Reply::Sse(deferred_call)]).await;
+    let model = model(settings(&server, Some("m")));
+    let events = collect(
+        &model,
+        request(user("Select viewport tools"), vec![viewport_selector()]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        events,
+        [
+            ModelEvent::ToolCall {
+                call_id: "selection".into(),
+                name: ToolName::new("tools.select"),
+                arguments: json!({"names":["blender.capture_viewport","blender_capture_viewport"]}),
+            },
+            ModelEvent::Completed
+        ]
+    );
+    assert!(matches!(
+        collect(
+            &model,
+            request(user("Inspect the viewport"), vec![viewport_selector()])
+        )
+        .await,
+        Err(ModelError::ToolCallRejected)
+    ));
 }
 
 #[tokio::test]
@@ -431,7 +609,7 @@ async fn length_is_recoverable_when_usage_points_to_context_exhaustion() {
 }
 
 #[tokio::test]
-async fn a_call_to_an_unknown_tool_is_a_protocol_error() {
+async fn a_call_to_an_unknown_tool_is_a_tool_call_rejection() {
     let reply = frames(&[
         delta(
             json!({"tool_calls": [{"index": 0, "id": "c", "function": {"name": "nope", "arguments": "{}"}}]}),
@@ -443,7 +621,43 @@ async fn a_call_to_an_unknown_tool_is_a_protocol_error() {
     let error = collect(&model, request(user("x"), vec![tool("fs.read")]))
         .await
         .unwrap_err();
-    assert!(matches!(error, ModelError::Protocol(_)), "{error:?}");
+    assert_eq!(error, ModelError::ToolCallRejected);
+}
+
+#[tokio::test]
+async fn a_strata_incomplete_call_does_not_run_with_empty_arguments() {
+    let reply = frames(&[
+        delta(
+            json!({"tool_calls": [{"index": 0, "id": "c", "function": {"name": "fs_read", "arguments": ""}}]}),
+        ),
+        json!({"choices": [{"index":0,"delta":{},"finish_reason":"stop"}],
+               "strata_unread_tool_markup":{"reason":"cut_off","chars":0}}),
+    ]);
+    let server = Server::new(vec![Reply::Sse(reply)]).await;
+    let model = model(settings(&server, Some("m")));
+    let mut stream = model
+        .stream(
+            request(user("x"), vec![tool("fs.read")]),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stream.next().await, Some(Err(ModelError::ToolCallRejected)));
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn a_stream_that_ends_before_its_finish_reason_can_be_reopened() {
+    let incomplete = format!("data: {}\n\n", delta(json!({"content":"partial"})));
+    let server = Server::new(vec![Reply::Sse(incomplete)]).await;
+    let model = model(settings(&server, Some("m")));
+    let error = collect(&model, request(user("x"), vec![]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ModelError::StreamInterrupted(_)),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]
@@ -535,7 +749,7 @@ async fn failures_are_typed_and_carry_no_secrets() {
         errors[4]
     );
     assert!(
-        matches!(&errors[5], ModelError::Protocol(_)),
+        matches!(&errors[5], ModelError::StreamInterrupted(message) if message.contains("incomplete frame")),
         "{:?}",
         errors[5]
     );

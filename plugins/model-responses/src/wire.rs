@@ -60,6 +60,29 @@ impl ToolNames {
         names
     }
 
+    /// Give replayed tool calls distinct names without making them callable.
+    pub fn with_history(mut self, items: &[ContextItem]) -> Self {
+        let mut used: HashSet<String> = self.to_original.keys().cloned().collect();
+        for item in items {
+            let ContextItem::ToolCall { name, .. } = item else {
+                continue;
+            };
+            let original = name.as_str();
+            if self.to_wire.contains_key(original) {
+                continue;
+            }
+            let base = sanitize(original);
+            let mut wire = base.clone();
+            let mut suffix = 2;
+            while !used.insert(wire.clone()) {
+                wire = format!("{base}_{suffix}");
+                suffix += 1;
+            }
+            self.to_wire.insert(original.to_owned(), wire);
+        }
+        self
+    }
+
     pub fn wire(&self, original: &str) -> String {
         self.to_wire
             .get(original)
@@ -78,9 +101,7 @@ pub(crate) fn tools(definitions: &[ToolDefinition], names: &ToolNames) -> Result
         .iter()
         .filter(|d| seen.insert(d.name.as_str().to_owned()))
         .map(|d| {
-            let size = serde_json::to_vec(&d.input_schema)
-                .map_err(|_| E::ToolSchema)?
-                .len();
+            let size = rah_api::model::json_bytes(&d.input_schema).map_err(|_| E::ToolSchema)?;
             if !d.input_schema.is_object() || size > MAX_BYTES {
                 return Err(E::ToolSchema);
             }
@@ -172,8 +193,8 @@ pub(crate) fn input(
     names: &ToolNames,
     llamacpp: bool,
     images: bool,
-) -> Result<Vec<Value>, E> {
-    let input: Vec<Value> = items
+) -> Vec<Value> {
+    items
         .iter()
         .map(|item| match item {
             ContextItem::System { text } => json!({"role": "system", "content": text}),
@@ -200,11 +221,7 @@ pub(crate) fn input(
                 "output": self::output(output, images),
             }),
         })
-        .collect();
-    if serde_json::to_vec(&input).map_err(|_| E::Protocol)?.len() > MAX_INPUT_BYTES {
-        return Err(E::Protocol);
-    }
-    Ok(input)
+        .collect()
 }
 
 pub(crate) fn bounded(items: &[Value]) -> Result<(), E> {
@@ -560,7 +577,7 @@ mod tests {
                 },
             },
         ];
-        let openai = input(&items, &names, false, true).unwrap();
+        let openai = input(&items, &names, false, true);
         assert_eq!(openai[2], json!({"role": "assistant", "content": "a"}));
         assert_eq!(
             openai[3],
@@ -570,7 +587,7 @@ mod tests {
             openai[4],
             json!({"type":"function_call_output","call_id":"c1","output":"[error] nope"})
         );
-        let llama = input(&items, &names, true, true).unwrap();
+        let llama = input(&items, &names, true, true);
         assert_eq!(llama[2]["type"], "message");
     }
 
@@ -591,14 +608,14 @@ mod tests {
             },
         }];
         assert_eq!(
-            input(&items, &names, true, true).unwrap()[0]["output"],
+            input(&items, &names, true, true)[0]["output"],
             json!([
                 {"type": "input_text", "text": "window"},
                 {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
             ])
         );
         assert_eq!(
-            input(&items, &names, true, false).unwrap()[0]["output"],
+            input(&items, &names, true, false)[0]["output"],
             json!("window\n[image/png image, 1 KiB]")
         );
     }

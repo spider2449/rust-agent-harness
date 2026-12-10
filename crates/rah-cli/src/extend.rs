@@ -381,7 +381,7 @@ use = "context-default"
         .unwrap();
         assert_eq!(
             spec(&distribution, "context-default").config,
-            json!({ "memory_dir": "memory" })
+            json!({ "memory_dir": "memory", "tool_catalog_bytes": 24000 })
         );
     }
 

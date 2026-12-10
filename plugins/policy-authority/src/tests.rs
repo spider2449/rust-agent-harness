@@ -39,6 +39,32 @@ fn unassigned_tools_are_denied_even_when_they_declare_no_permission() {
     assert!(reason.contains("no permission assignment"), "{reason}");
 }
 
+#[tokio::test]
+async fn an_unavailable_selector_leaves_the_regular_tool_offer_intact() {
+    let kernel = Kernel::new();
+    kernel
+        .mount(
+            Arc::new(PolicyAuthorityPlugin::new("policy")),
+            MountOptions::default(),
+        )
+        .await
+        .unwrap();
+    let ordinary = definition("ordinary.read", PermissionLevel::Read);
+    let request = rah_protocol::ModelRequest {
+        tools: vec![
+            definition(TOOL_SELECTION_NAME, PermissionLevel::Read),
+            ordinary.clone(),
+        ],
+        ..Default::default()
+    };
+    let request = kernel
+        .handle()
+        .waterfall::<ModelBeforeRequest>(request)
+        .await
+        .unwrap();
+    assert_eq!(request.tools, [ordinary]);
+}
+
 #[test]
 fn assigned_levels_map_to_allow_ask_and_deny() {
     let policy = parse(json!({

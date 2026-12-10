@@ -4141,6 +4141,103 @@ async fn composer_recovers_focus_and_preserves_ime_confirmation() {
 }
 
 #[tokio::test]
+async fn composer_arrows_recall_recorded_inputs_and_restore_the_draft() {
+    let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
+        return;
+    };
+    let _one = ONE_BROWSER.lock().await;
+    let web = start("web-composer-history").await;
+    let browser = Browser::launch(PathBuf::from(program), "web-composer-history");
+    let mut page = browser.page().await;
+    page.call("Page.navigate", json!({"url":web.url})).await;
+    page.wait("connected", "connected()").await;
+    page.eval("byId('new-session').click(); true").await;
+    page.wait("composer", "!!state.current && !byId('input').disabled")
+        .await;
+
+    for (index, input) in ["/notool 第一筆", "/notool 第二筆\n下一行"]
+        .into_iter()
+        .enumerate()
+    {
+        page.send_message(input).await;
+        page.wait(
+            "recorded user input",
+            &format!(
+                "idle() && document.querySelectorAll('#transcript .entry.user').length === {}",
+                index + 1
+            ),
+        )
+        .await;
+    }
+    page.eval(r#"
+        window.historySession = state.current;
+        window.historyKey = (key, modifiers = {}) => {
+            const input = byId('input');
+            input.dispatchEvent(new KeyboardEvent('keydown', {key, bubbles: true, cancelable: true, ...modifiers}));
+            return input.value;
+        };
+        window.historyDraft = (text, caret = text.length) => {
+            const input = byId('input');
+            input.value = text;
+            input.setSelectionRange(caret, caret);
+            input.dispatchEvent(new Event('input'));
+        };
+        historyDraft('草稿', 1);
+        true
+    "#).await;
+    for (key, expected) in [
+        ("ArrowUp", "/notool 第二筆\n下一行"),
+        ("ArrowUp", "/notool 第一筆"),
+        ("ArrowUp", "/notool 第一筆"),
+        ("ArrowDown", "/notool 第二筆\n下一行"),
+        ("ArrowDown", "草稿"),
+    ] {
+        assert_eq!(page.eval(&format!("historyKey('{key}')")).await, expected);
+    }
+    assert_eq!(page.eval("byId('input').selectionStart").await, 1);
+    assert_eq!(
+        page.eval("historyKey('ArrowUp', {isComposing: true})")
+            .await,
+        "草稿"
+    );
+    assert_eq!(
+        page.eval("historyKey('ArrowUp', {shiftKey: true})").await,
+        "草稿"
+    );
+    assert_eq!(
+        page.eval("historyDraft('line one\\nline two', 12); historyKey('ArrowUp')")
+            .await,
+        "line one\nline two"
+    );
+
+    assert_eq!(
+        page.eval("historyDraft('/'); historyKey('ArrowUp')").await,
+        "/"
+    );
+    assert_eq!(page.eval("!byId('slash-menu').hidden").await, true);
+    page.eval("historyKey('Escape'); byId('input').value = ''; byId('new-session').click(); true")
+        .await;
+    page.wait(
+        "a different session",
+        "state.current !== historySession && !byId('input').disabled",
+    )
+    .await;
+    assert_eq!(page.eval("historyKey('ArrowUp')").await, "");
+    page.eval("openSession(historySession).then(() => true)")
+        .await;
+    assert_eq!(
+        page.eval("historyKey('ArrowUp')").await,
+        "/notool 第二筆\n下一行"
+    );
+    assert_eq!(
+        page.eval("document.querySelectorAll('#transcript .entry.user').length")
+            .await,
+        2
+    );
+    assert!(page.errors().is_empty(), "{:?}", page.errors());
+}
+
+#[tokio::test]
 async fn left_panel_and_transcript_entries_collapse_independently() {
     let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
         return;

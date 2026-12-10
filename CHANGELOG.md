@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## v0.45.51 (2026-12-10)
+
+- Offer full tool schemas on demand for large catalogs. Keep the initial name
+  index compact and expose selected tools on the next model request.
+- Shorten built-in prompts, omit unused tool guidance and empty tool arrays,
+  and remove repeated JSON from model-facing tool results.
+- Bound paginated tool data in model requests and preserve complete pages in
+  the session log.
+- Check the exact serialized HTTP body size before sending and use it to
+  verify that overflow recovery has made the request smaller.
+- Keep Chat Completions tool aliases consistent across selection and replay.
+  Recover interrupted streams and retry a rejected tool-call response once
+  through the existing retry budget.
+- Choose reasoning effort in Web and Desktop model settings, from the status
+  bar or with `/effort`. Chat Completions sends the configured effort.
+- Press Up or Down in the Web and Desktop composer to recall sent messages
+  from the current session and return to the unsent draft.
+
 ## v0.45.50 (2026-12-10)
 
 - Recover from Chat Completions responses cut short by context exhaustion.

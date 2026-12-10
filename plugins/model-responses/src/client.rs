@@ -169,6 +169,19 @@ impl ResponsesModel {
         matches!(self.flavor, Flavor::LlamaCpp { .. })
     }
 
+    fn body(&self, model: &Served, request: &ModelRequest, names: &ToolNames) -> Result<Value, E> {
+        let mut body = json!({
+            "model": model.id,
+            "input": wire::input(&request.items, names, self.is_llamacpp(), model.images),
+            "stream": true,
+            "store": false,
+        });
+        if !request.tools.is_empty() {
+            body["tools"] = wire::tools(&request.tools, names)?.into();
+        }
+        Ok(body)
+    }
+
     /// The model to ask, and whether it takes image input. OpenAI models are
     /// assumed to; a llama-server model only when the server says so.
     async fn model(&self, requested: Option<String>) -> Result<Served, E> {
@@ -351,6 +364,12 @@ impl ResponsesModel {
 
 #[async_trait]
 impl ModelProvider for ResponsesModel {
+    async fn request_body_bytes(&self, request: &ModelRequest) -> Option<usize> {
+        let model = self.model(request.model.clone()).await.ok()?;
+        let names = ToolNames::new(&request.tools).with_history(&request.items);
+        rah_api::model::json_bytes(&self.body(&model, request, &names).ok()?).ok()
+    }
+
     fn configured_context_window_tokens(&self) -> Option<std::num::NonZeroU32> {
         self.configured_capacity
     }
@@ -375,20 +394,15 @@ impl ModelProvider for ResponsesModel {
             model = self.model(request.model.clone()) => model?,
         };
         let llamacpp = self.is_llamacpp();
-        let names = ToolNames::new(&request.tools);
-        let body = json!({
-            "model": model.id,
-            "input": wire::input(&request.items, &names, llamacpp, model.images)?,
-            "tools": wire::tools(&request.tools, &names)?,
-            "stream": true,
-            "store": false,
-        });
+        let names = ToolNames::new(&request.tools).with_history(&request.items);
+        let body = self.body(&model, &request, &names)?.to_string();
+        rah_api::model::check_request_body_size(body.len(), wire::MAX_INPUT_BYTES)?;
         let mut post = self
             .client
             .post(&self.endpoint)
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "text/event-stream")
-            .body(body.to_string());
+            .body(body);
         if !self.key.is_empty() {
             post = post.bearer_auth(&self.key);
         }

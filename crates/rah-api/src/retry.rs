@@ -2,10 +2,7 @@
 //! The loops can also retry a provider-marked stream interruption by
 //! discarding that attempt's provisional output before opening the request again.
 
-use std::{
-    io::{self, Write},
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
 use rah_protocol::{AgentEvent, ModelEvent, ModelRequest, ModelRequestId, SessionId, ToolName};
@@ -118,9 +115,8 @@ fn jittered(gap: Duration, floor: Duration) -> Duration {
 /// the wait with [`ModelError::Cancelled`]. When the retries are used up, the
 /// last error is returned.
 ///
-/// When the provider says the request does not fit its context window
-/// ([`ModelError::ContextOverflow`]) and a `kernel` is given, the
-/// `model.overflow` hook may return a smaller request (ADR 0052). Up to three
+/// On a context overflow or an oversized HTTP body with a `kernel` given,
+/// the `model.overflow` hook may return a smaller request (ADR 0052). Up to three
 /// smaller requests can be sent without delay or using the transient retry budget.
 pub async fn stream(
     model: &dyn ModelProvider,
@@ -241,6 +237,7 @@ where
 {
     let mut attempt = 0;
     let mut overflow_resends = 0;
+    let mut corrected_tool_call = false;
     loop {
         if cancel.is_cancelled() {
             return Err(ModelError::Cancelled);
@@ -252,7 +249,31 @@ where
             },
             Err(error) => (error, false),
         };
-        if let (ModelError::ContextOverflow(_), Some(kernel)) = (&error, kernel) {
+        if opened
+            && matches!(error, ModelError::ToolCallRejected)
+            && !request.tools.is_empty()
+            && !corrected_tool_call
+            && attempt < policy.retries
+        {
+            corrected_tool_call = true;
+            attempt += 1;
+            request.items.insert(0, rah_protocol::ContextItem::System {
+                text: "The last tool call was rejected. Use a structured tool call with the exact function name from the available function definitions. Catalog IDs are inputs to tool selection. Use plain text for the final answer.".into(),
+            });
+            on_retry(Retrying {
+                attempt,
+                retries: policy.retries,
+                delay: Duration::ZERO,
+                reason: "the provider rejected a tool call; retrying with the declared function names",
+                discard_partial: true,
+            });
+            continue;
+        }
+        if let (
+            ModelError::ContextOverflow(_) | ModelError::RequestBodyTooLarge { .. },
+            Some(kernel),
+        ) = (&error, kernel)
+        {
             if overflow_resends == MAX_OVERFLOW_RESENDS {
                 return Err(error);
             }
@@ -267,7 +288,15 @@ where
             if request.tools.is_empty() {
                 smaller.tools.clear();
             }
-            if smaller == request || request_bytes(&smaller) >= request_bytes(&request) {
+            if smaller == request {
+                return Err(error);
+            }
+            let shrank = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ModelError::Cancelled),
+                shrank = request_shrank(model, &request, &smaller) => shrank,
+            };
+            if !shrank {
                 return Err(error);
             }
             request = smaller;
@@ -276,12 +305,18 @@ where
                 attempt: overflow_resends,
                 retries: MAX_OVERFLOW_RESENDS,
                 delay: Duration::ZERO,
-                reason: if opened {
-                    "generation ran short of space in the model's context window; \
-                     continuing with less context"
-                } else {
-                    "the request is larger than the model's context window; \
-                     continuing with less context"
+                reason: match (&error, opened) {
+                    (ModelError::RequestBodyTooLarge { .. }, _) => {
+                        "the JSON request body exceeds the HTTP size limit; continuing with less context"
+                    }
+                    (_, true) => {
+                        "generation ran short of space in the model's context window; \
+                                  continuing with less context"
+                    }
+                    (_, false) => {
+                        "the request is larger than the model's context window; \
+                                   continuing with less context"
+                    }
                 },
                 discard_partial: opened,
             });
@@ -317,25 +352,19 @@ where
     }
 }
 
-/// Measure progress without allocating a second copy of image data or tool
-/// output. JSON length is a provider-neutral proxy for the request size.
-fn request_bytes(request: &ModelRequest) -> usize {
-    #[derive(Default)]
-    struct ByteCount(usize);
-
-    impl Write for ByteCount {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
+async fn request_shrank(
+    model: &dyn ModelProvider,
+    before: &ModelRequest,
+    after: &ModelRequest,
+) -> bool {
+    if let Some(before_bytes) = model.request_body_bytes(before).await
+        && let Some(after_bytes) = model.request_body_bytes(after).await
+    {
+        return after_bytes < before_bytes;
     }
-
-    let mut count = ByteCount::default();
-    serde_json::to_writer(&mut count, request).map_or(usize::MAX, |()| count.0)
+    // Plugins with no HTTP size use the same neutral encoding for both requests.
+    let bytes = |request: &ModelRequest| crate::model::json_bytes(request).unwrap_or(usize::MAX);
+    bytes(after) < bytes(before)
 }
 
 #[cfg(test)]
@@ -396,6 +425,7 @@ mod tests {
     struct Scripted {
         errors: Mutex<Vec<ModelError>>,
         opened: AtomicU32,
+        body_bytes: Option<usize>,
     }
 
     impl Scripted {
@@ -404,12 +434,17 @@ mod tests {
             Arc::new(Self {
                 errors: Mutex::new(errors),
                 opened: AtomicU32::new(0),
+                body_bytes: None,
             })
         }
     }
 
     #[async_trait]
     impl ModelProvider for Scripted {
+        async fn request_body_bytes(&self, _request: &ModelRequest) -> Option<usize> {
+            self.body_bytes
+        }
+
         async fn stream(
             &self,
             _request: ModelRequest,
@@ -648,6 +683,55 @@ mod tests {
             assert!(matches!(opened.err(), Some(ModelError::ContextOverflow(_))));
             assert_eq!(model.opened.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn unchanged_http_body_size_prevents_a_resend_even_when_neutral_context_shrinks() {
+        let kernel = kernel_with(true).await;
+        let model = Scripted {
+            errors: Mutex::new(vec![ModelError::ContextOverflow("too long".into())]),
+            opened: AtomicU32::new(0),
+            body_bytes: Some(128),
+        };
+        let result = stream(
+            &model,
+            Some(&kernel.handle()),
+            big_request(),
+            &CancellationToken::new(),
+            &fast(0),
+            |_| panic!("the HTTP body did not shrink"),
+        )
+        .await;
+        assert!(matches!(result.err(), Some(ModelError::ContextOverflow(_))));
+        assert_eq!(model.opened.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_json_body_uses_the_overflow_hook() {
+        let body = serde_json::json!({"input": "繁體\n\"路徑\""});
+        let bytes = crate::model::json_bytes(&body).unwrap();
+        assert!(crate::model::check_request_body_size(bytes, bytes).is_ok());
+        let oversized = crate::model::check_request_body_size(bytes, bytes - 1).unwrap_err();
+        assert_eq!(
+            oversized,
+            ModelError::RequestBodyTooLarge {
+                bytes,
+                limit: bytes - 1
+            }
+        );
+        let kernel = kernel_with(true).await;
+        let model = Scripted::new(vec![oversized]);
+        let result = stream(
+            model.as_ref(),
+            Some(&kernel.handle()),
+            big_request(),
+            &CancellationToken::new(),
+            &fast(0),
+            |notice| assert!(notice.reason.contains("HTTP size limit")),
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(model.opened.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test(start_paused = true)]

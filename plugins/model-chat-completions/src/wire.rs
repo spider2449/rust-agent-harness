@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use rah_api::tools::describe_image;
+use rah_api::tools::{TOOL_SELECTION_NAME, describe_image};
 use rah_protocol::{ContextItem, ModelUsage, ToolContent, ToolDefinition, ToolOutput};
 use serde_json::{Map, Value, json};
 
@@ -20,6 +20,7 @@ pub(crate) const MAX_CALLS: usize = 128;
 pub(crate) struct ToolNames {
     to_wire: HashMap<String, String>,
     to_original: HashMap<String, String>,
+    catalog: HashMap<String, String>,
 }
 
 fn sanitize(name: &str) -> String {
@@ -43,22 +44,55 @@ fn sanitize(name: &str) -> String {
 impl ToolNames {
     pub fn new(definitions: &[ToolDefinition]) -> Self {
         let mut names = Self::default();
+        let mut used = HashSet::new();
+        if let Some(selector) = definitions
+            .iter()
+            .find(|tool| tool.name.as_str() == TOOL_SELECTION_NAME)
+            && let Some(entries) = selector
+                .input_schema
+                .pointer("/properties/names/items/enum")
+                .and_then(Value::as_array)
+        {
+            names.reserve(TOOL_SELECTION_NAME, &mut used);
+            // Reserve the whole index in its original order so selecting a
+            // subset never changes the aliases advertised by the selector.
+            for id in entries.iter().filter_map(Value::as_str) {
+                let alias = names.reserve(id, &mut used);
+                names.catalog.insert(alias, id.to_owned());
+            }
+        }
         for definition in definitions {
             let original = definition.name.as_str();
-            if names.to_wire.contains_key(original) {
-                continue;
-            }
-            let base = sanitize(original);
-            let mut wire = base.clone();
-            let mut suffix = 2;
-            while names.to_original.contains_key(&wire) {
-                wire = format!("{base}_{suffix}");
-                suffix += 1;
-            }
-            names.to_wire.insert(original.to_owned(), wire.clone());
+            let wire = names.reserve(original, &mut used);
             names.to_original.insert(wire, original.to_owned());
         }
         names
+    }
+
+    fn reserve(&mut self, original: &str, used: &mut HashSet<String>) -> String {
+        if let Some(wire) = self.to_wire.get(original) {
+            return wire.clone();
+        }
+        let base = sanitize(original);
+        let mut wire = base.clone();
+        let mut suffix = 2;
+        while !used.insert(wire.clone()) {
+            wire = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        self.to_wire.insert(original.to_owned(), wire.clone());
+        wire
+    }
+
+    /// Give replayed tool calls distinct names without making them callable.
+    pub fn with_history(mut self, items: &[ContextItem]) -> Self {
+        let mut used: HashSet<String> = self.to_wire.values().cloned().collect();
+        for item in items {
+            if let ContextItem::ToolCall { name, .. } = item {
+                self.reserve(name.as_str(), &mut used);
+            }
+        }
+        self
     }
 
     pub fn wire(&self, original: &str) -> String {
@@ -71,6 +105,24 @@ impl ToolNames {
     pub fn original(&self, wire: &str) -> Option<&str> {
         self.to_original.get(wire).map(String::as_str)
     }
+
+    pub fn decode_selection(&self, arguments: &mut Value) {
+        if let Some(entries) = arguments.get_mut("names").and_then(Value::as_array_mut) {
+            for entry in entries {
+                if let Some(id) = entry.as_str().and_then(|alias| self.catalog.get(alias)) {
+                    *entry = id.clone().into();
+                }
+            }
+        }
+    }
+
+    fn encode_selection(&self, entries: &mut [Value]) {
+        for entry in entries {
+            if let Some(alias) = entry.as_str().and_then(|id| self.to_wire.get(id)) {
+                *entry = alias.clone().into();
+            }
+        }
+    }
 }
 
 pub(crate) fn tools(definitions: &[ToolDefinition], names: &ToolNames) -> Result<Vec<Value>, E> {
@@ -79,20 +131,30 @@ pub(crate) fn tools(definitions: &[ToolDefinition], names: &ToolNames) -> Result
         .iter()
         .filter(|d| seen.insert(d.name.as_str().to_owned()))
         .map(|d| {
-            let size = serde_json::to_vec(&d.input_schema)
-                .map_err(|_| E::ToolSchema)?
-                .len();
-            if !d.input_schema.is_object() || size > MAX_BYTES {
+            if !d.input_schema.is_object() {
                 return Err(E::ToolSchema);
             }
-            Ok(json!({
+            let mut tool = json!({
                 "type": "function",
                 "function": {
                     "name": names.wire(d.name.as_str()),
                     "description": d.description,
                     "parameters": d.input_schema,
                 },
-            }))
+            });
+            if d.name.as_str() == TOOL_SELECTION_NAME
+                && let Some(entries) = tool
+                    .pointer_mut("/function/parameters/properties/names/items/enum")
+                    .and_then(Value::as_array_mut)
+            {
+                names.encode_selection(entries);
+            }
+            let size = rah_api::model::json_bytes(&tool["function"]["parameters"])
+                .map_err(|_| E::ToolSchema)?;
+            if size > MAX_BYTES {
+                return Err(E::ToolSchema);
+            }
+            Ok(tool)
         })
         .collect()
 }
@@ -117,11 +179,39 @@ fn output(output: &ToolOutput) -> String {
     }
 }
 
+fn selection_output(output: &ToolOutput, names: &ToolNames) -> Option<String> {
+    if output.is_error {
+        return None;
+    }
+    let [ToolContent::Json(selection)] = output.content.as_slice() else {
+        return None;
+    };
+    let functions: Vec<&String> = selection["selected_tools"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|id| {
+            names
+                .to_wire
+                .get(id)
+                .filter(|wire| names.original(wire) == Some(id))
+        })
+        .collect();
+    if functions.is_empty() {
+        return Some("Tool selection recorded.".into());
+    }
+    Some(format!(
+        "Selected functions: {}. Invoke them with native tool calls using these exact function names.",
+        json!(functions)
+    ))
+}
+
 /// Converts neutral context into Chat Completions messages. Tool calls join
 /// the assistant message right before them (or a new one with no content),
 /// as the format requires; results become `tool` messages.
-pub(crate) fn messages(items: &[ContextItem], names: &ToolNames) -> Result<Vec<Value>, E> {
+pub(crate) fn messages(items: &[ContextItem], names: &ToolNames) -> Vec<Value> {
     let mut messages: Vec<Value> = Vec::with_capacity(items.len());
+    let mut selections = HashSet::new();
     for item in items {
         match item {
             ContextItem::System { text } => {
@@ -138,12 +228,24 @@ pub(crate) fn messages(items: &[ContextItem], names: &ToolNames) -> Result<Vec<V
                 name,
                 arguments,
             } => {
+                let arguments = if name.as_str() == TOOL_SELECTION_NAME {
+                    selections.insert(call_id);
+                    let mut arguments = arguments.clone();
+                    if let Some(entries) = arguments.get_mut("names").and_then(Value::as_array_mut)
+                    {
+                        names.encode_selection(entries);
+                    }
+                    arguments.to_string()
+                } else {
+                    selections.remove(call_id);
+                    arguments.to_string()
+                };
                 let call = json!({
                     "id": call_id,
                     "type": "function",
                     "function": {
                         "name": names.wire(name.as_str()),
-                        "arguments": arguments.to_string(),
+                        "arguments": arguments,
                     },
                 });
                 let open = messages
@@ -164,21 +266,20 @@ pub(crate) fn messages(items: &[ContextItem], names: &ToolNames) -> Result<Vec<V
                     })),
                 }
             }
-            ContextItem::ToolResult { call_id, output } => messages.push(json!({
-                "role": "tool",
-                "tool_call_id": call_id,
-                "content": self::output(output),
-            })),
+            ContextItem::ToolResult { call_id, output } => {
+                let selected = selections
+                    .remove(call_id)
+                    .then(|| selection_output(output, names))
+                    .flatten();
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": selected.unwrap_or_else(|| self::output(output)),
+                }));
+            }
         }
     }
-    if serde_json::to_vec(&messages)
-        .map_err(|_| E::Protocol)?
-        .len()
-        > MAX_INPUT_BYTES
-    {
-        return Err(E::Protocol);
-    }
-    Ok(messages)
+    messages
 }
 
 /// What one chunk adds to the response.
@@ -207,6 +308,8 @@ pub(crate) struct Response {
     text: usize,
     finish: Option<String>,
     usage: ModelUsage,
+    pub rejected_tool_calls: bool,
+    unread_tool_markup: bool,
 }
 
 fn text_field<'a>(delta: &'a Value, key: &str) -> Result<Option<&'a str>, E> {
@@ -225,6 +328,12 @@ impl Response {
         if chunk.get("error").is_some_and(|error| !error.is_null()) {
             return Err(E::Api);
         }
+        self.rejected_tool_calls |= chunk["strata_rejected_tool_calls"]
+            .as_array()
+            .is_some_and(|calls| !calls.is_empty());
+        self.unread_tool_markup |= chunk["strata_unread_tool_markup"]["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty());
         if let Some(usage) = chunk.get("usage").filter(|usage| usage.is_object()) {
             self.usage = ModelUsage {
                 context_window_tokens: None,
@@ -274,7 +383,7 @@ impl Response {
                 updates.push(Update::Text(text.to_owned()));
             }
             for call in calls {
-                self.call(call)?;
+                self.call(call).map_err(|_| E::InvalidToolCall)?;
             }
             match choice.get("finish_reason") {
                 None | Some(Value::Null) => {}
@@ -348,29 +457,32 @@ impl Response {
     /// A call without an id gets `call_<index>`, unique within the response.
     pub fn finish(&self) -> Result<Vec<CompletedCall>, E> {
         match self.finish.as_deref() {
-            None => return Err(E::Protocol),
+            None => return Err(E::MissingFinish),
             Some("length") => return Err(E::Truncated),
             Some("content_filter") => return Err(E::Filtered),
             Some(_) => {}
+        }
+        if self.unread_tool_markup {
+            return Err(E::InvalidToolCall);
         }
         let mut ids = HashSet::new();
         self.calls
             .iter()
             .map(|(index, call)| {
                 if call.name.is_empty() {
-                    return Err(E::Protocol);
+                    return Err(E::InvalidToolCall);
                 }
                 let id = call.id.clone().unwrap_or_else(|| format!("call_{index}"));
                 if !ids.insert(id.clone()) {
-                    return Err(E::Protocol);
+                    return Err(E::InvalidToolCall);
                 }
                 let arguments = if call.arguments.trim().is_empty() {
                     Value::Object(Map::new())
                 } else {
-                    serde_json::from_str(&call.arguments).map_err(|_| E::ChunkJson)?
+                    serde_json::from_str(&call.arguments).map_err(|_| E::InvalidToolCall)?
                 };
                 if !arguments.is_object() {
-                    return Err(E::Protocol);
+                    return Err(E::InvalidToolCall);
                 }
                 Ok((id, call.name.clone(), arguments))
             })
@@ -438,6 +550,16 @@ mod tests {
     }
 
     #[test]
+    fn historical_names_do_not_reenable_deferred_tools() {
+        let active = definition("fs_read");
+        let items = [call("earlier", "fs.read")];
+        let names = ToolNames::new(&[active]).with_history(&items);
+        assert_ne!(names.wire("fs.read"), names.wire("fs_read"));
+        assert_eq!(names.original(&names.wire("fs.read")), None);
+        assert_eq!(names.original(&names.wire("fs_read")), Some("fs_read"));
+    }
+
+    #[test]
     fn tool_calls_join_the_assistant_message_before_them() {
         let names = ToolNames::new(&[definition("fs.read")]);
         let items = [
@@ -450,7 +572,7 @@ mod tests {
             result("c2", vec![ToolContent::Json(json!({"ok": true}))], false),
             call("c3", "fs.read"),
         ];
-        let messages = messages(&items, &names).unwrap();
+        let messages = messages(&items, &names);
         assert_eq!(messages.len(), 6, "{messages:?}");
         assert_eq!(messages[0], json!({"role": "system", "content": "s"}));
         assert_eq!(messages[2]["content"], "a");
@@ -482,7 +604,7 @@ mod tests {
             vec![ToolContent::Text("window".into()), image],
             false,
         )];
-        let messages = messages(&items, &ToolNames::default()).unwrap();
+        let messages = messages(&items, &ToolNames::default());
         assert_eq!(messages[0]["content"], "window\n[image/png image, 1 KiB]");
     }
 
@@ -589,14 +711,14 @@ mod tests {
                     ),
                     delta(json!({"tool_calls": [{"index": 0, "id": "b"}]})),
                 ],
-                E::Protocol,
+                E::InvalidToolCall,
             ),
             (
                 vec![
                     delta(json!({"tool_calls": [{"index": 0, "function": {"name": "x"}}]})),
                     delta(json!({"tool_calls": [{"index": 0, "function": {"name": "y"}}]})),
                 ],
-                E::Protocol,
+                E::InvalidToolCall,
             ),
             (
                 vec![finish("stop"), delta(json!({"content": "late"}))],
@@ -614,7 +736,7 @@ mod tests {
         }
 
         let ends: Vec<(Vec<Value>, E)> = vec![
-            (vec![delta(json!({"content": "cut"}))], E::Protocol),
+            (vec![delta(json!({"content": "cut"}))], E::MissingFinish),
             (vec![finish("length")], E::Truncated),
             (vec![finish("content_filter")], E::Filtered),
             (
@@ -622,7 +744,7 @@ mod tests {
                     delta(json!({"tool_calls": [{"index": 0, "function": {"arguments": "{}"}}]})),
                     finish("tool_calls"),
                 ],
-                E::Protocol,
+                E::InvalidToolCall,
             ),
             (
                 vec![
@@ -631,7 +753,7 @@ mod tests {
                     ),
                     finish("tool_calls"),
                 ],
-                E::ChunkJson,
+                E::InvalidToolCall,
             ),
             (
                 vec![
@@ -640,7 +762,7 @@ mod tests {
                     ),
                     finish("tool_calls"),
                 ],
-                E::Protocol,
+                E::InvalidToolCall,
             ),
             (
                 vec![
@@ -650,7 +772,7 @@ mod tests {
                     ]})),
                     finish("tool_calls"),
                 ],
-                E::Protocol,
+                E::InvalidToolCall,
             ),
         ];
         for (chunks, expected) in ends {
@@ -670,7 +792,7 @@ mod tests {
             .collect();
         assert_eq!(
             response.chunk(&delta(json!({"tool_calls": calls}))),
-            Err(E::Protocol)
+            Err(E::InvalidToolCall)
         );
     }
 }

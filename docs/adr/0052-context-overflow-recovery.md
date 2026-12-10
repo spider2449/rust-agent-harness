@@ -41,8 +41,11 @@ command surface the frontends do not share.
    also recovers from this error during generation, discarding provisional
    text and tool calls from the failed attempt. It can send up to
    three progressively smaller requests immediately, outside the transient
-   retry budget. Recovery stops if the compact JSON representation stops
-   shrinking or the provider rejects the last attempt. The loops report
+   retry budget. Recovery stops if the encoded HTTP body stops shrinking or
+   the provider rejects the last attempt. Providers without a body size use
+   the compact neutral JSON representation. The HTTP providers also apply a
+   32 MiB limit to the complete encoded JSON before posting and use the same
+   recovery hook when the limit is exceeded. The loops report
    each resend as an `AgentEvent::ModelRetrying` with the cause and no delay.
 3. **`context-compact` attaches to it.** It summarizes with the same
    machinery and cache as the normal path but with limits taken from the

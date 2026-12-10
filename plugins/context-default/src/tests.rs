@@ -51,6 +51,114 @@ fn a_wide_window_without_settings_changes_nothing() {
 }
 
 #[test]
+fn model_context_keeps_a_single_copy_of_equivalent_tool_json() {
+    let structured = ToolContent::Json(json!({"answer": [1, 2, 3], "status": "partial"}));
+    let note = ToolContent::Text("Some entries are unavailable.".into());
+    let duplicate =
+        ToolContent::Text("{\n  \"status\": \"partial\", \"answer\": [1, 2, 3]\n}".into());
+    let distinct = ToolContent::Text(r#"{"answer":[1]}"#.into());
+    let tool_result = |id: &str, text: ToolContent| ContextItem::ToolResult {
+        call_id: id.into(),
+        output: ToolOutput {
+            content: vec![note.clone(), text, structured.clone()],
+            is_error: true,
+        },
+    };
+    let request = request(vec![
+        user("Check the results"),
+        call("1"),
+        tool_result("1", duplicate),
+        call("2"),
+        tool_result("2", distinct),
+    ]);
+    let shaped = shape(request.clone(), None, None, WIDE);
+    assert_eq!(shaped.items[..2], request.items[..2]);
+    assert_eq!(
+        shaped.items[2],
+        ContextItem::ToolResult {
+            call_id: "1".into(),
+            output: ToolOutput {
+                content: vec![note, structured],
+                is_error: true,
+            },
+        }
+    );
+    assert_eq!(shaped.items[3..], request.items[3..]);
+    assert!(
+        serde_json::to_vec(&shaped).unwrap().len() < serde_json::to_vec(&request).unwrap().len()
+    );
+}
+
+#[test]
+fn paginated_results_keep_recent_items_and_preserve_page_offsets() {
+    let rows: Vec<_> = (0..100)
+        .map(|index| json!({"index": index, "name": "物".repeat(32)}))
+        .collect();
+    let page_result = |id: &str, offset: usize, rows: &[Value], is_error| ContextItem::ToolResult {
+        call_id: id.into(),
+        output: ToolOutput {
+            content: vec![ToolContent::Json(json!({
+                "name": "Mesh",
+                "items": rows,
+                "offset": offset,
+                "total": 600,
+                "next_offset": offset + rows.len()
+            }))],
+            is_error,
+        },
+    };
+    let request = request(vec![
+        user("Inspect the mesh"),
+        call("1"),
+        page_result("1", 0, &rows, false),
+        call("2"),
+        page_result("2", 100, &rows, false),
+        call("3"),
+        page_result("3", 200, &rows, false),
+        call("4"),
+        page_result("4", 300, &rows[..4], false),
+        call("5"),
+        page_result("5", 400, &rows, true),
+    ]);
+    let shaped = shape(request.clone(), None, None, WIDE);
+    assert_eq!(shaped.items[7..], request.items[7..]);
+    let mut retained = Vec::new();
+    let mut items_bytes = json_bytes(&rows[..4]).unwrap() - 2;
+    let (pairs, remainder) = shaped.items[1..7].as_chunks::<2>();
+    assert!(remainder.is_empty());
+    for (index, pair) in pairs.iter().enumerate() {
+        let id = (index + 1).to_string();
+        assert_eq!(pair[0], call(&id));
+        let ContextItem::ToolResult { call_id, output } = &pair[1] else {
+            panic!("missing result for call {id}");
+        };
+        assert_eq!(call_id, &id);
+        let [ToolContent::Json(page)] = output.content.as_slice() else {
+            panic!("expected a structured page");
+        };
+        let preview = page["items"].as_array().unwrap();
+        assert_eq!(preview, &rows[..preview.len()]);
+        assert_eq!(page["offset"], index * 100);
+        assert_eq!(page["next_offset"], (index + 1) * 100);
+        assert_eq!(page["total"], 600);
+        assert_eq!(page["name"], "Mesh");
+        assert_eq!(
+            page["rah_page_preview"]["omitted_items"],
+            100 - preview.len()
+        );
+        let array_bytes = json_bytes(preview).unwrap() - 2;
+        assert!(array_bytes <= PAGE_ITEMS_BYTES);
+        items_bytes += array_bytes;
+        retained.push(preview.len());
+    }
+    assert!(items_bytes <= ALL_PAGE_ITEMS_BYTES);
+    assert!(retained[0] < retained[1]);
+    assert_eq!(retained[1], retained[2]);
+    assert_eq!(request.items[2], page_result("1", 0, &rows, false));
+    assert!(json_bytes(&shaped).unwrap() < json_bytes(&request).unwrap());
+}
+
+#[test]
 fn the_window_starts_at_a_user_message_and_marks_the_omission() {
     let items = vec![
         user("one"),

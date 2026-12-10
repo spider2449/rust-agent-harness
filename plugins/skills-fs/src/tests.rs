@@ -67,7 +67,7 @@ async fn mounted(dir: &TempDir) -> Kernel {
 async fn requests_list_the_skills_after_leading_system_items() {
     let dir = library("list");
     let kernel = mounted(&dir).await;
-    let request = ModelRequest {
+    let mut request = ModelRequest {
         items: vec![
             ContextItem::System {
                 text: "prompt".into(),
@@ -76,6 +76,13 @@ async fn requests_list_the_skills_after_leading_system_items() {
         ],
         ..ModelRequest::default()
     };
+    let without_tools = kernel
+        .handle()
+        .waterfall::<ModelBeforeRequest>(request.clone())
+        .await
+        .unwrap();
+    assert_eq!(without_tools.items, request.items);
+    request.tools = ToolInvoker::new(kernel.handle()).definitions();
     let items = kernel
         .handle()
         .waterfall::<ModelBeforeRequest>(request)
@@ -86,13 +93,8 @@ async fn requests_list_the_skills_after_leading_system_items() {
     let ContextItem::System { text } = &items[1] else {
         panic!("{items:?}")
     };
-    assert!(
-        text.contains(&format!(
-            "configured skills directory `{}`",
-            dir.0.display()
-        )),
-        "{text}"
-    );
+    assert!(text.contains("Available RAH skills"), "{text}");
+    assert!(!text.contains(&dir.0.display().to_string()), "{text}");
     assert!(
         text.contains("- commit-message: Writes commit messages.\n"),
         "{text}"
@@ -157,6 +159,7 @@ async fn a_missing_directory_adds_nothing() {
         .unwrap();
     let request = ModelRequest {
         items: vec![ContextItem::User { text: "hi".into() }],
+        tools: ToolInvoker::new(kernel.handle()).definitions(),
         ..ModelRequest::default()
     };
     let items = kernel
@@ -206,6 +209,7 @@ async fn skills_that_cannot_be_used_as_written_are_reported_once_each() {
     // The scan at start runs in the plugin's scope; a request scans again.
     let request = ModelRequest {
         items: vec![ContextItem::User { text: "hi".into() }],
+        tools: ToolInvoker::new(kernel.handle()).definitions(),
         ..ModelRequest::default()
     };
     for _ in 0..2 {

@@ -286,12 +286,13 @@ async fn streams_text_and_sends_a_messages_request() {
     let mut configured = settings("claude-test");
     configured.effort = Some("high".into());
     let mut history = vec![ContextItem::System {
-        text: "be brief".into(),
+        text: "繁體\n\"路徑\"".into(),
     }];
     history.extend(user("hi"));
-    let events = collect(&anthropic(&server, configured), request(history))
-        .await
-        .unwrap();
+    let model = anthropic(&server, configured);
+    let request = request(history);
+    let body_bytes = model.request_body_bytes(&request).await.unwrap();
+    let events = collect(&model, request).await.unwrap();
     assert_eq!(events[0], ModelEvent::ReasoningStarted);
     assert_eq!(text(&events), "hello there");
     assert_eq!(events.last(), Some(&ModelEvent::Completed));
@@ -299,6 +300,10 @@ async fn streams_text_and_sends_a_messages_request() {
     let (head, body) = &server.requests()[0];
     let head = head.to_ascii_lowercase();
     assert!(head.starts_with("post /v1/messages http/1.1"));
+    assert!(
+        head.lines()
+            .any(|line| line == format!("content-length: {body_bytes}"))
+    );
     assert!(head.contains(&format!("x-api-key: {}", KEY.to_ascii_lowercase())));
     assert!(head.contains("anthropic-version: 2023-06-01"));
     assert!(!head.contains("authorization:"));
@@ -310,7 +315,7 @@ async fn streams_text_and_sends_a_messages_request() {
     assert_eq!(body["stream"], true);
     assert_eq!(body["cache_control"], json!({"type":"ephemeral"}));
     assert_eq!(body["output_config"], json!({"effort":"high"}));
-    assert_eq!(body["system"], "be brief");
+    assert_eq!(body["system"], "繁體\n\"路徑\"");
     assert_eq!(
         body["messages"],
         json!([{"role":"user","content":[{"type":"text","text":"hi"}]}])

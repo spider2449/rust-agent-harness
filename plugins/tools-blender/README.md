@@ -9,7 +9,9 @@
 
 若尚未連線，第一個場景操作會自動開啟一個新的 Blender 視窗。要操作既有檔案，先在該視窗按 **Connect**。同一時間只連接一個實例。切換時，先在原視窗按 **Disconnect**，再連線到另一個視窗。關閉 RAH 功能開關會卸載工具，Blender 視窗和編輯內容會保留。
 
-如果診斷顯示已連線但 Bridge 需要更新，可在同一個 Blender 視窗的 **Text Editor → Open** 開啟 `blender.prepare_bridge` 回傳的新檔案，按 **Run Script** 更新目前連線。這會保留開啟的場景和未儲存的編輯。若要讓更新在重開 Blender 後仍有效，再從 **Preferences → Add-ons** 安裝同一個檔案。
+如果診斷顯示已連線但 Bridge 需要更新，可在同一個 Blender 視窗的 **Text Editor → Open** 開啟 `blender.prepare_bridge` 回傳的新檔案，按 **Run Script** 更新目前連線。這會保留開啟的場景和未儲存的編輯。用 **Check connection** 或 `blender.doctor {}` 查看目前連線的 `bridge_version`、`bridge_current` 和 `rig_tools_supported`。
+
+**Preferences → Add-ons** 顯示的是磁碟上已安裝的版本。要讓新版在重開 Blender 後載入，先停用已安裝的 **RAH Bridge**，再用 **Install from Disk** 安裝 `blender.prepare_bridge` 產生的新檔案並啟用。如果連線中斷，回 3D Viewport 按 **N → RAH → Connect**。
 
 Windows 完整版使用隨附的 `runtime\bin\python.exe`，精簡版使用 PATH 上的 Python 3.10 以上版本。範例設定見 [blender.toml](blender.toml)。
 
@@ -76,6 +78,8 @@ Windows 完整版使用隨附的 `runtime\bin\python.exe`，精簡版使用 PATH
 PNG 序列在暫存目錄算圖，完整後才發佈到指定的新目錄。可使用 RAH 的停止操作取消背景算圖。貼圖烘焙使用指定或活動 UV map，要求待烘焙的面已有節點材質。背景烘焙輸出 PNG，原場景的節點與材質保持原狀。
 
 Blender 可能為同名物件或材質加上編號，後續操作請使用工具回傳的實際名稱。分頁結果包含 `items`、`total`、`offset` 和 `next_offset`。預設每頁 50 筆，`limit` 可設為 1–100。動畫通道使用 `location_x`、`rotation_y`、`scale_z` 這類名稱，旋轉鍵以度數輸入與回傳。
+
+模型收到縮短的分頁時，`rah_page_preview` 會標明省略的筆數。若需要該頁的其餘資料，可從原 `offset` 加上已顯示的筆數繼續，以較小的 `limit` 查詢。完整結果仍可在 session 中查看。
 
 `blender.transform_batch` 每批最多 32 個物件，使用各物件的局部座標。旋轉以物件目前的 Euler 順序及度數表示。桌面版須在 Object Mode，並啟用至少兩步的 Global Undo。整批先驗證再修改，執行中失敗會還原已修改的變換。成功後可在 Blender 按一次 **Ctrl+Z** 復原整批。
 

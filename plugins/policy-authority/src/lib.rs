@@ -46,8 +46,10 @@ use std::{
 
 use rah_api::{
     Plugin, PluginError, PluginId, PluginManifest, Scope, async_trait,
-    hooks::{ToolBeforeInvoke, ToolDecision, ToolRequestContext},
-    tools::{TOOL_ADMISSION, TOOL_ADMISSION_SERVICE, ToolAdmission, ToolPermit},
+    hooks::{ModelBeforeRequest, ToolBeforeInvoke, ToolDecision, ToolRequestContext},
+    tools::{
+        TOOL_ADMISSION, TOOL_ADMISSION_SERVICE, TOOL_SELECTION_NAME, ToolAdmission, ToolPermit,
+    },
 };
 use rah_protocol::{PermissionLevel, ToolDefinition};
 use serde::Deserialize;
@@ -89,6 +91,15 @@ impl Plugin for PolicyAuthorityPlugin {
         let config: PolicyConfig = rah_api::config::parse(scope.config())?;
         let in_flight = InFlight::new(config.max_in_flight.unwrap_or(DEFAULT_MAX_IN_FLIGHT));
         let policy = std::sync::Arc::new(Policy::new(config)?);
+        let request_policy = policy.clone();
+        scope.hook_waterfall::<ModelBeforeRequest, _, _>(5, move |mut request| {
+            // If selection needs approval, keep the normal catalog available.
+            request.tools.retain(|tool| {
+                tool.name.as_str() != TOOL_SELECTION_NAME
+                    || matches!(request_policy.decide(tool), ToolDecision::Allow)
+            });
+            async move { request }
+        });
         scope.hook_bail::<ToolBeforeInvoke, _, _>(POLICY_PRIORITY, move |request| {
             let decision = policy.decide_call(&request);
             async move { Some(decision) }

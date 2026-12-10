@@ -289,7 +289,7 @@ impl ChatCompletionsModel {
         body.insert("model".into(), model.into());
         body.insert(
             "messages".into(),
-            wire::messages(&request.items, names)?.into(),
+            wire::messages(&request.items, names).into(),
         );
         let tools = wire::tools(&request.tools, names)?;
         // Some servers reject an empty list.
@@ -351,6 +351,12 @@ impl ModelProvider for ChatCompletionsModel {
         Some(self.settings.effort.as_deref().unwrap_or("default"))
     }
 
+    async fn request_body_bytes(&self, request: &ModelRequest) -> Option<usize> {
+        let model = self.model(request.model.clone()).await.ok()?;
+        let names = ToolNames::new(&request.tools).with_history(&request.items);
+        rah_api::model::json_bytes(&self.body(model, request, &names).ok()?).ok()
+    }
+
     fn configured_context_window_tokens(&self) -> Option<std::num::NonZeroU32> {
         self.settings.context_window_tokens
     }
@@ -380,13 +386,14 @@ impl ModelProvider for ChatCompletionsModel {
                 return Err(error.into());
             }
         };
-        let names = ToolNames::new(&request.tools);
+        let names = ToolNames::new(&request.tools).with_history(&request.items);
         let capacity = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ModelError::Cancelled),
             capacity = self.context_capacity(&model) => capacity,
         };
-        let body = self.body(model, &request, &names)?;
+        let body = self.body(model, &request, &names)?.to_string();
+        rah_api::model::check_request_body_size(body.len(), wire::MAX_INPUT_BYTES)?;
         let post = self
             .authorized(
                 self.client
@@ -394,7 +401,7 @@ impl ModelProvider for ChatCompletionsModel {
             )
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "text/event-stream")
-            .body(body.to_string());
+            .body(body);
         let response = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ModelError::Cancelled),
@@ -462,7 +469,7 @@ fn events(
             let chunk = match next {
                 None => break 'read,
                 Some(Err(None)) => Err(ModelError::Cancelled)?,
-                Some(Err(Some(_))) => Err(ModelError::from(E::Transport))?,
+                Some(Err(Some(_))) => Err(ModelError::StreamInterrupted("HTTP response stopped streaming".into()))?,
                 Some(Ok(chunk)) => chunk,
             };
             total += chunk.len();
@@ -494,30 +501,47 @@ fn events(
             }
         }
         if !done {
-            sse.finish().map_err(ModelError::from)?;
+            sse.finish().map_err(|_| ModelError::StreamInterrupted("the SSE response ended in an incomplete frame".into()))?;
         }
         // A finish reason is required; `[DONE]` alone does not complete a
         // response.
         let usage = parsed.usage();
-        let calls = match parsed.finish() {
-            Err(E::Truncated) => {
+        let finished = if parsed.rejected_tool_calls {
+            Err(E::InvalidToolCall)
+        } else {
+            parsed.finish().and_then(|calls| {
+                if calls.iter().any(|(_, wire_name, _)| names.original(wire_name).is_none()) {
+                    Err(E::InvalidToolCall)
+                } else {
+                    Ok(calls)
+                }
+            })
+        };
+        let calls = match finished {
+            Ok(calls) => calls,
+            Err(error) => {
                 if let Some(mut usage) = usage {
                     usage.context_window_tokens = capacity;
                     yield ModelEvent::Usage { usage };
-                    if ran_short_of_context(usage, capacity, max_tokens) {
+                    if error == E::Truncated && ran_short_of_context(usage, capacity, max_tokens) {
                         Err(ModelError::ContextOverflow(
                             "generation ran short of space in the model's context window".into(),
                         ))?;
                     }
                 }
-                Err(ModelError::from(E::Truncated))?
+                if error == E::MissingFinish && !done {
+                    Err(ModelError::StreamInterrupted(error.to_string()))?;
+                }
+                Err(ModelError::from(error))?
             }
-            result => result.map_err(ModelError::from)?,
         };
-        for (call_id, wire_name, arguments) in calls {
+        for (call_id, wire_name, mut arguments) in calls {
             let name = names
                 .original(&wire_name)
-                .ok_or_else(|| ModelError::from(E::Protocol))?;
+                .ok_or(ModelError::ToolCallRejected)?;
+            if name == rah_api::tools::TOOL_SELECTION_NAME {
+                names.decode_selection(&mut arguments);
+            }
             yield ModelEvent::ToolCall {
                 call_id,
                 name: ToolName::new(name),

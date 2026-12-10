@@ -63,6 +63,30 @@ impl ToolNames {
         names
     }
 
+    /// Give replayed tool calls distinct names without making them callable.
+    pub fn with_history(mut self, items: &[ContextItem]) -> Self {
+        let mut used: HashSet<String> = self.to_original.keys().cloned().collect();
+        for item in items {
+            let ContextItem::ToolCall { name, .. } = item else {
+                continue;
+            };
+            let original = name.as_str();
+            if self.to_wire.contains_key(original) {
+                continue;
+            }
+            let mut base = sanitize(original);
+            base.truncate(60);
+            let mut wire = base.clone();
+            let mut suffix = 2;
+            while !used.insert(wire.clone()) {
+                wire = format!("{base}_{suffix}");
+                suffix += 1;
+            }
+            self.to_wire.insert(original.to_owned(), wire);
+        }
+        self
+    }
+
     pub fn wire(&self, original: &str) -> String {
         self.to_wire.get(original).cloned().unwrap_or_else(|| {
             let mut wire = sanitize(original);
@@ -92,9 +116,7 @@ pub(crate) fn tools(definitions: &[ToolDefinition], names: &ToolNames) -> Result
                 Some(kind) if kind == "object" => {}
                 Some(_) => return Err(E::ToolSchema),
             }
-            let size = serde_json::to_vec(&schema)
-                .map_err(|_| E::ToolSchema)?
-                .len();
+            let size = rah_api::model::json_bytes(&schema).map_err(|_| E::ToolSchema)?;
             if size > MAX_BYTES {
                 return Err(E::ToolSchema);
             }
@@ -168,7 +190,7 @@ fn push(messages: &mut Vec<Value>, role: &str, block: Value) {
 pub(crate) fn conversation(
     items: &[ContextItem],
     names: &ToolNames,
-) -> Result<(Option<String>, Vec<Value>), E> {
+) -> (Option<String>, Vec<Value>) {
     let split = items
         .iter()
         .position(|item| !matches!(item, ContextItem::System { .. }))
@@ -236,14 +258,7 @@ pub(crate) fn conversation(
         }
     }
     let system = (!system.is_empty()).then(|| system.join("\n\n"));
-    let size = serde_json::to_vec(&messages)
-        .map_err(|_| E::Protocol)?
-        .len()
-        + system.as_ref().map_or(0, String::len);
-    if size > MAX_REQUEST_BYTES {
-        return Err(E::Protocol);
-    }
-    Ok((system, messages))
+    (system, messages)
 }
 
 pub(crate) fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str, E> {
@@ -574,7 +589,7 @@ mod tests {
                 text: String::new(),
             },
         ];
-        let (system, messages) = conversation(&items, &names).unwrap();
+        let (system, messages) = conversation(&items, &names);
         assert_eq!(system.as_deref(), Some("s1\n\ns2"));
         assert_eq!(
             Value::Array(messages),
@@ -616,7 +631,7 @@ mod tests {
                 },
             },
         ];
-        let (_, messages) = conversation(&items, &names).unwrap();
+        let (_, messages) = conversation(&items, &names);
         assert_eq!(
             messages[2]["content"][0]["content"],
             json!([

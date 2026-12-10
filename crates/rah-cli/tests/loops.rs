@@ -34,9 +34,9 @@ async fn loop_plan_plans_then_executes_with_tools() {
     let handle = kernel.handle();
     let session = new_session(&handle).await;
     let events = turn(&handle, &session, "hello").await;
-    // The plan request offers no tools, so the mock answers in text.
+    // The plan request carries the system prompt and the planning instruction.
     assert!(
-        reply(&events).starts_with("[model-mock] you said: hello (3 earlier items)"),
+        reply(&events).starts_with("[model-mock] you said: hello (2 earlier items)"),
         "{}",
         reply(&events)
     );
@@ -206,6 +206,123 @@ async fn loop_plan_ends_a_step_without_tools_once_its_rounds_are_used_up() {
             "turn-completed"
         ]
     );
+}
+
+#[tokio::test]
+async fn a_large_catalog_sends_only_selected_tool_schemas() {
+    use std::sync::{Arc, Mutex};
+
+    use rah_api::{
+        CancellationToken, MountOptions, Plugin, PluginError, PluginManifest, Scope, async_trait,
+        model::{MODEL, ModelError, ModelProvider, ModelStream},
+    };
+    use rah_protocol::{ModelEvent, ModelRequest, ToolName};
+
+    struct SelectingModel {
+        manifest: PluginManifest,
+        offered: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    #[async_trait]
+    impl Plugin for SelectingModel {
+        fn manifest(&self) -> &PluginManifest {
+            &self.manifest
+        }
+
+        async fn apply(&self, scope: &mut Scope) -> Result<(), PluginError> {
+            scope.provide(
+                MODEL,
+                Arc::new(Self {
+                    manifest: self.manifest.clone(),
+                    offered: self.offered.clone(),
+                }),
+            )?;
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for SelectingModel {
+        async fn stream(
+            &self,
+            request: ModelRequest,
+            _cancel: CancellationToken,
+        ) -> Result<ModelStream, ModelError> {
+            let mut offered = self.offered.lock().unwrap();
+            let call = match offered.len() {
+                0 => {
+                    let selector = request
+                        .tools
+                        .iter()
+                        .find(|tool| tool.name.as_str() == "tools.select")
+                        .unwrap();
+                    let index = selector.input_schema["properties"]["names"]["items"]["enum"]
+                        .as_array()
+                        .unwrap();
+                    assert!(index.contains(&json!("echo")) && index.contains(&json!("repo.list")));
+                    ModelEvent::ToolCall {
+                        call_id: "select".into(),
+                        name: ToolName::new("tools.select"),
+                        arguments: json!({"names": ["echo"]}),
+                    }
+                }
+                1 => ModelEvent::ToolCall {
+                    call_id: "echo".into(),
+                    name: ToolName::new("echo"),
+                    arguments: json!({"text": "selected"}),
+                },
+                _ => ModelEvent::TextDelta {
+                    text: "done".into(),
+                },
+            };
+            offered.push(
+                request
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.to_string())
+                    .collect(),
+            );
+            Ok(Box::pin(futures::stream::iter([
+                Ok(call),
+                Ok(ModelEvent::Completed),
+            ])))
+        }
+    }
+
+    let dir = TempDir::new("large-tool-catalog");
+    let mut distribution = headless(&dir);
+    let context = distribution
+        .plugin
+        .iter_mut()
+        .find(|spec| spec.kind == "context-default")
+        .unwrap();
+    context.config["tool_catalog_bytes"] = json!(1);
+    let kernel = kernel(&distribution).await;
+    kernel.unmount(&PluginId::new("model-mock")).await.unwrap();
+    let offered = Arc::new(Mutex::new(Vec::new()));
+    kernel
+        .mount(
+            Arc::new(SelectingModel {
+                manifest: PluginManifest::new("selecting-model", "1").provides(["model"]),
+                offered: offered.clone(),
+            }),
+            MountOptions::default(),
+        )
+        .await
+        .unwrap();
+    let handle = kernel.handle();
+    let session = new_session(&handle).await;
+    let events = turn(&handle, &session, "Repeat a word").await;
+    assert_eq!(answer(&events), "done");
+    assert_eq!(
+        *offered.lock().unwrap(),
+        [
+            vec!["tools.select", "skills.load"],
+            vec!["tools.select", "echo", "skills.load"],
+            vec!["tools.select", "echo", "skills.load"]
+        ]
+    );
+    assert!(events.iter().any(|event| matches!(event, AgentEvent::ToolFinished { output, .. } if output.content == vec![rah_protocol::ToolContent::Text("selected".into())])));
 }
 
 /// Provides `gate`, a tool that returns only once it is opened.

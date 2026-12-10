@@ -24,6 +24,9 @@ use crate::hooks::{
 /// Service name tool providers declare in their manifest's `provides`.
 pub const TOOLS_SERVICE: &str = "tools";
 
+/// The preset tool that selects definitions for a subsequent model request.
+pub const TOOL_SELECTION_NAME: &str = "tools.select";
+
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn definition(&self) -> ToolDefinition;

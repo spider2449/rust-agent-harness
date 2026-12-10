@@ -237,6 +237,9 @@ free port, and says so.
   a running turn ends or is cancelled, retry the deletion. The last
   answer can be regenerated and an earlier message edited, both in a new
   branch.
+- **Input history** uses the current session's recorded user messages. Press
+  `Up` on the first line of the composer to recall an older message. Press
+  `Down` while browsing to move toward newer messages and restore your draft.
 - **Side questions** open with `Ctrl+;` (`Cmd+;` on macOS) or `/btw`. Use
   `/btw <question>` to ask immediately. The side question can run while the
   main turn is working and uses the session records available at the time
@@ -526,6 +529,19 @@ date and how `shell.exec` runs programs
 ([ADR 0065](adr/0065-built-in-agent-prompt-and-environment.md));
 `system = ""` sends none and `environment = false` leaves the facts out.
 
+Presets use `tool_catalog_bytes = 24000` in `context-default`. When the
+serialized catalog exceeds that threshold, the request offers a name index
+in `tools.select`, any explicitly named tools and `skills.load` when mounted.
+After a successful selection, the next request includes the selected schemas.
+Each selection replaces the previous one in that turn. Tool selection and
+execution use the normal tool policy. Set `tool_catalog_bytes = 0` to send the
+complete catalog on tool-capable requests.
+
+For structured paginated tool results, `context-default` keeps up to 3 KiB
+of item data per page and 8 KiB per request, prioritizing newer pages.
+Shortened pages report the omission in `rah_page_preview` and retain the
+original paging offsets. The complete pages remain in the session log.
+
 In the standard user configuration, turn off Compact in **Settings → Features
 & display** or set `compact = false` in `rah.toml`. A distribution that lists
 its own plugins can enable the feature through `features = ["compact"]`.
@@ -537,13 +553,16 @@ log is never changed. When a provider says a request does not fit,
 history and shorten tool results, including results from the current turn.
 This also applies when Chat Completions reports a truncated generation whose
 usage points to context exhaustion.
-The loop can make up to three progressively smaller resends without
-re-running tools (ADR 0052). A successful resend continues the same turn.
+HTTP providers check the complete serialized JSON body against a 32 MiB
+limit. The loop can make up to three smaller resends without re-running tools
+(ADR 0052) and verifies progress using the provider's encoded body size when
+available. Input token counts still come from the provider.
 A busy or rate-limited model is retried by the loop (`retries`,
 `retry_delay_ms`).
-These settings also govern retries when a `model-llamacpp` response stream
-times out or disconnects. The loop resends the current model request with
-its tool results and discards the interrupted attempt's partial response.
+These settings also govern interrupted llama.cpp and Chat Completions
+responses. The loop retains the completed tool results and discards the
+interrupted attempt's partial response. Chat Completions can retry an invalid
+tool-call response once with an instruction to use the declared function names.
 
 The `instructions` feature (`context-instructions`, ADR 0061) gives the model
 the workspace root's `AGENTS.md` on every request. `names` changes the file
@@ -646,6 +665,13 @@ model = "openai-compatible/qwen3:8b"
 [model_options]
 base_url = "http://127.0.0.1:11434/v1"
 ```
+
+Set `effort` with **Settings → Model → Effort**, the **Effort** status item,
+or `/effort <level>`. In Web and Desktop, `/effort` opens the picker.
+**Model default** or `/effort default` clears the override. Chat Completions
+sends an explicitly selected level as `reasoning_effort`, which takes
+precedence over `enable_thinking`. Supported choices depend on the server and
+model. The DeepSeek preset lists `none`, `low`, `high`, and `max`.
 
 `base_url` (and `model-llamacpp`'s `endpoint`) may be HTTPS or plain HTTP,
 including the local network, but a key is sent only over HTTPS or to

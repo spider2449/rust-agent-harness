@@ -218,14 +218,20 @@ fn text(events: &[ModelEvent]) -> String {
 #[tokio::test]
 async fn openai_streams_text_and_sends_a_bounded_request() {
     let server = Server::new(vec![Reply::Sse(frames(&text_events("hello there")))]).await;
-    let events = collect(&openai(&server), request(user("hi")))
-        .await
-        .unwrap();
+    let model = openai(&server);
+    let request = request(user("繁體\n\"路徑\""));
+    let body_bytes = model.request_body_bytes(&request).await.unwrap();
+    let events = collect(&model, request).await.unwrap();
     assert_eq!(text(&events), "hello there");
     assert_eq!(events.last(), Some(&ModelEvent::Completed));
 
     let (head, body) = &server.requests()[0];
     assert!(head.starts_with("POST /v1/responses HTTP/1.1"));
+    assert!(
+        head.to_ascii_lowercase()
+            .lines()
+            .any(|line| line == format!("content-length: {body_bytes}"))
+    );
     assert!(head.to_ascii_lowercase().contains(&format!(
         "authorization: bearer {}",
         KEY.to_ascii_lowercase()
@@ -233,8 +239,23 @@ async fn openai_streams_text_and_sends_a_bounded_request() {
     assert_eq!(body["model"], "gpt-test");
     assert_eq!(body["store"], false);
     assert_eq!(body["stream"], true);
-    assert_eq!(body["input"], json!([{"role":"user","content":"hi"}]));
+    assert_eq!(
+        body["input"],
+        json!([{"role":"user","content":"繁體\n\"路徑\""}])
+    );
     assert_eq!(body["tools"][0]["name"], "fs_read");
+}
+
+#[tokio::test]
+async fn a_tool_free_request_omits_the_tools_field() {
+    let server = Server::new(vec![Reply::Sse(frames(&text_events("hi")))]).await;
+    let mut request = request(user("hi"));
+    request.tools.clear();
+    let events = collect(&openai(&server), request).await.unwrap();
+    assert_eq!(text(&events), "hi");
+    let (_, body) = &server.requests()[0];
+    assert!(body.get("tools").is_none(), "{body}");
+    assert_eq!(body["store"], false);
 }
 
 #[tokio::test]

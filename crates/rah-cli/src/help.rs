@@ -52,6 +52,10 @@ pub fn fallback(kind: &str) -> Help {
             ),
             ("max_items", "Newest history items sent to the model (200)."),
             (
+                "tool_catalog_bytes",
+                "Offer tool schemas on demand above this JSON size. Presets use 24000; zero disables selection.",
+            ),
+            (
                 "max_chars",
                 "Newest history characters sent to the model (200000).",
             ),

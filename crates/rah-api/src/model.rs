@@ -1,5 +1,7 @@
 //! The `model` service: one streamed request per call, no agent loop.
 
+use std::io::{self, Write};
+
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use rah_kernel::{HookError, KernelHandle, ServiceKey};
@@ -28,6 +30,12 @@ pub trait ModelProvider: Send + Sync {
     /// Configured reasoning effort for display. Providers with an effort
     /// setting return `default` when the provider chooses the level.
     fn reasoning_effort(&self) -> Option<&str> {
+        None
+    }
+
+    /// Exact UTF-8 JSON body size for overflow recovery, when available.
+    /// Providers may resolve model metadata, but must not send a completion.
+    async fn request_body_bytes(&self, _request: &ModelRequest) -> Option<usize> {
         None
     }
 
@@ -84,6 +92,11 @@ pub enum ModelError {
     /// A caller that can discard this attempt's output may send the request again.
     #[error("model stream interrupted: {0}")]
     StreamInterrupted(String),
+    /// A generated tool call was rejected by the provider or its adapter.
+    #[error(
+        "the model returned an unusable tool call; use a declared function name and a structured tool call"
+    )]
+    ToolCallRejected,
     /// The provider cannot take the request now and did nothing with it:
     /// rate limited, overloaded or temporarily failing (HTTP 429, 500, 502,
     /// 503, 504 or 529). Opening the request again is safe (ADR 0051).
@@ -97,10 +110,43 @@ pub enum ModelError {
     /// context window (ADR 0052). The text carries nothing the provider sent.
     #[error("the model's context window was insufficient: {0}")]
     ContextOverflow(String),
+    /// The serialized request exceeded the HTTP body limit before sending.
+    #[error("the JSON request body is {bytes} bytes and exceeds the {limit}-byte limit")]
+    RequestBodyTooLarge { bytes: usize, limit: usize },
     #[error("the model rejected the request: {0}")]
     Rejected(String),
     #[error("model protocol violation: {0}")]
     Protocol(String),
+}
+
+/// Checks the exact JSON body length, excluding HTTP headers. Oversized bodies
+/// use the same recovery path as a provider context overflow.
+pub fn check_request_body_size(bytes: usize, limit: usize) -> Result<(), ModelError> {
+    if bytes > limit {
+        return Err(ModelError::RequestBodyTooLarge { bytes, limit });
+    }
+    Ok(())
+}
+
+/// Counts the compact UTF-8 JSON serialization without retaining the bytes.
+pub fn json_bytes(value: &(impl serde::Serialize + ?Sized)) -> serde_json::Result<usize> {
+    #[derive(Default)]
+    struct ByteCount(usize);
+
+    impl Write for ByteCount {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut count = ByteCount::default();
+    serde_json::to_writer(&mut count, value)?;
+    Ok(count.0)
 }
 
 #[derive(Debug, thiserror::Error)]

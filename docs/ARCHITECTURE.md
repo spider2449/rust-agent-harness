@@ -171,16 +171,21 @@ Implemented:
   `--data-dir` or `RAH_HOME` says otherwise);
   `context-default` (system prompt, a built-in agent prompt when none is
   set, and the operating system, workspace, date and `shell.exec` usage
-  appended to it, ADR 0065; sliding history window and file-backed
-  memory notes through `model.before_request`, plus `memory.remember`; with
+  appended to it, ADR 0065; sliding history window, duplicate JSON removal and
+  a paginated item budget in model-facing tool results, and on-demand tool
+  schemas above the preset's catalog size threshold. `tools.select` takes
+  exact names from the index and applies to the current turn. The selection
+  call and any later tool call go through the normal tool policy. The preset
+  also enables file-backed memory notes through `model.before_request`, plus
+  `memory.remember`; with
   `memory_dir` one file per workspace, chosen from the sandbox root on every
   request);
   `context-instructions` (opt-in, ADR 0061: the workspace root's
   `AGENTS.md` and configured instruction files, read on every request
   through `model.before_request`; `context-default` can also read its system
   prompt from `system_file`);
-  `skills-fs` (feature `skills`: skills listed through `model.before_request`, loaded with
-  `skills.load`; problems with a skill are told to the user once as a
+  `skills-fs` (feature `skills`: `model.before_request` lists skills when the
+  request offers `skills.load`; problems with a skill are told to the user once as a
   `HostNotice`); `sandbox-process` (supervised processes, not an OS
   sandbox); `sandbox-os` (opt-in: the same supervision plus, on Linux,
   landlock file confinement and a seccomp network filter, ADR 0042, and on

@@ -269,7 +269,7 @@ pub const PRESETS: [Preset; 6] = [
 const POLICY_TEMPLATE: &str = r#"
 [[plugin]]
 use = "policy-authority"
-config = { {LEVEL_RULES}, tools = { echo = "none", "fs.*" = "read", "repo.*" = "read", "repo.create-file" = "write", "repo.edit-files" = "write", "repo.patch" = "write", "repo.delete-file" = "write", "repo.move-file" = "write", "repo.commit" = "execute", "memory.*" = "write", "shell.exec" = "execute" } }
+config = { {LEVEL_RULES}, tools = { echo = "none", "fs.*" = "read", "repo.*" = "read", "repo.create-file" = "write", "repo.edit-files" = "write", "repo.patch" = "write", "repo.delete-file" = "write", "repo.move-file" = "write", "repo.commit" = "execute", "memory.*" = "write", "shell.exec" = "execute", "tools.select" = "read" } }
 "#;
 
 /// Program execution, mounted only by the guarded presets: the policy asks
@@ -303,7 +303,7 @@ config = { root = "." }
 
 [[plugin]]
 use = "context-default"
-config = { memory_dir = "memory" }
+config = { memory_dir = "memory", tool_catalog_bytes = 24000 }
 
 [[plugin]]
 use = "tool-input-repair"

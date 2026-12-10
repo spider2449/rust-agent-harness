@@ -490,6 +490,7 @@ function editTitle(host, info) {
 
 function closeSession() {
   $("side-question-dialog").close();
+  resetComposerHistory();
   state.current = null;
   renderTurnControls();
   renderUsage();
@@ -579,6 +580,7 @@ function awaitTitle() {
 async function openSession(id) {
   if (state.current !== id) {
     $("side-question-dialog").close();
+    resetComposerHistory();
     state.liveModelStart = null;
     $("live").replaceChildren();
     $("live").hidden = true;
@@ -860,6 +862,9 @@ async function loadTranscript() {
   const session = state.current;
   const records = await api(`/sessions/${session}`);
   if (state.current !== session) return;
+  composerHistory = records.flatMap(({ entry }) =>
+    entry.kind === "turn_started" || entry.kind === "user_message" ? [entry.input] : [],
+  );
   const list = $("transcript");
   list.replaceChildren(...records.map(entryNode).filter(Boolean));
   seedActivity(records);
@@ -875,6 +880,55 @@ async function loadTranscript() {
 }
 
 // ---- Turns ----------------------------------------------------------------
+
+let composerHistory = [];
+let historyNavigation = null;
+
+function restoreComposerDraft() {
+  const input = $("input");
+  input.value = historyNavigation.draft;
+  input.setSelectionRange(historyNavigation.caret, historyNavigation.caret);
+  historyNavigation = null;
+}
+
+function resetComposerHistory() {
+  if (historyNavigation) restoreComposerDraft();
+  composerHistory = [];
+}
+
+function composerHistoryKey(event) {
+  if (!state.current || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (event.key === "Escape" && historyNavigation) {
+    event.preventDefault();
+    restoreComposerDraft();
+    renderTurnControls();
+    return;
+  }
+  if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+
+  const input = $("input");
+  const caret = input.selectionStart;
+  if (input.selectionEnd !== caret) return;
+  const older = event.key === "ArrowUp";
+  if (!historyNavigation) {
+    if (!older || !composerHistory.length || input.value.slice(0, caret).includes("\n")) return;
+    historyNavigation = { messages: composerHistory, index: composerHistory.length, draft: input.value, caret };
+  } else if (caret !== 0 && caret !== input.value.length) {
+    return;
+  }
+
+  event.preventDefault();
+  const { messages, index } = historyNavigation;
+  const next = Math.max(0, index + (older ? -1 : 1));
+  if (next === messages.length) {
+    restoreComposerDraft();
+  } else {
+    historyNavigation.index = next;
+    input.value = messages[next];
+    input.setSelectionRange(input.value.length, input.value.length);
+  }
+  renderTurnControls();
+}
 
 function renderTurnControls() {
   const here = state.running && state.runningSession === state.current;
@@ -1360,6 +1414,7 @@ async function runSlash(input) {
 async function submit(event) {
   event.preventDefault();
   if (state.branching) return;
+  historyNavigation = null;
   const draft = $("input").value;
   const input = draft.trim();
   const local = await runSlash(input);
@@ -3993,7 +4048,7 @@ function agentText(status) {
   if (!status.guarded) parts.push(stopped ? "NO POLICY: tools denied" : "UNGUARDED");
   const title = [
     loopTitle,
-    `${status.tools} tools offered to the model`,
+    `${status.tools} registered tools`,
     status.guarded
       ? "Guarded: a policy plugin decides every tool call"
       : stopped
@@ -4281,8 +4336,12 @@ async function start() {
     if (event.isComposing || event.keyCode === 229) return;
     if (slashKey(event)) return;
     if (event.key === "Enter" && !event.shiftKey) submit(event);
+    else composerHistoryKey(event);
   });
-  $("input").addEventListener("input", updateSlashMenu);
+  $("input").addEventListener("input", () => {
+    historyNavigation = null;
+    updateSlashMenu();
+  });
   $("input").addEventListener("blur", hideSlashMenu);
   $("cancel").addEventListener("click", () => send({ type: "cancel" }));
   $("new-session").addEventListener("click", () => newSession().catch((error) => showNotice(error.message)));
