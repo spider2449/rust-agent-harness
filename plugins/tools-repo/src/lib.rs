@@ -18,8 +18,10 @@
 //!
 //! Configuration (all optional): `{ "cwd": "<dir relative to the sandbox
 //! root>", "git": "git", "timeout_ms": 15000, "max_output_bytes": 1048576,
-//! "max_results": 500 }`.
+//! "max_results": 500 }`. `skip_dirs` and `skip_extensions` can replace
+//! the default discovery exclusions.
 
+mod discovery;
 mod git;
 
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
@@ -33,7 +35,10 @@ use rah_protocol::{PermissionLevel, ToolContent, ToolDefinition, ToolName, ToolO
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::git::Git;
+use crate::{
+    discovery::{Discovery, extensions_schema, include_excluded_schema},
+    git::Git,
+};
 
 /// Longest accepted repository-relative path or search query, in bytes.
 pub const MAX_PATH_BYTES: usize = 1024;
@@ -63,6 +68,8 @@ pub struct RepoConfig {
     pub timeout_ms: Option<u64>,
     pub max_output_bytes: Option<usize>,
     pub max_results: Option<usize>,
+    pub skip_dirs: Option<Vec<String>>,
+    pub skip_extensions: Option<Vec<String>>,
 }
 
 #[async_trait]
@@ -72,7 +79,11 @@ impl Plugin for RepoToolsPlugin {
     }
 
     fn check_config(&self, config: &serde_json::Value) -> Result<(), PluginError> {
-        rah_api::config::parse::<RepoConfig>(config)?;
+        let config: RepoConfig = rah_api::config::parse(config)?;
+        Discovery::new(
+            config.skip_dirs.as_deref(),
+            config.skip_extensions.as_deref(),
+        )?;
         Ok(())
     }
 
@@ -95,6 +106,10 @@ pub fn repo_tools(
     if timeout_ms == 0 || max_output_bytes == 0 || max_results == 0 {
         return Err("timeout_ms, max_output_bytes and max_results must be positive".into());
     }
+    let discovery = Arc::new(Discovery::new(
+        config.skip_dirs.as_deref(),
+        config.skip_extensions.as_deref(),
+    )?);
     let git = Arc::new(Git {
         sandbox,
         program: config.git.unwrap_or_else(|| "git".to_owned()),
@@ -105,8 +120,8 @@ pub fn repo_tools(
     Ok(vec![
         Arc::new(RepoStatus(git.clone())),
         Arc::new(RepoDiff(git.clone())),
-        Arc::new(RepoList(git.clone(), max_results)),
-        Arc::new(RepoSearch(git, max_results)),
+        Arc::new(RepoList(git.clone(), max_results, discovery.clone())),
+        Arc::new(RepoSearch(git, max_results, discovery)),
     ])
 }
 
@@ -169,22 +184,36 @@ fn split_nul(bytes: &[u8]) -> impl Iterator<Item = String> + '_ {
         .map(|record| String::from_utf8_lossy(record).into_owned())
 }
 
-/// Tracked file paths, optionally under `prefix`.
+/// Tracked file paths matching the discovery pathspecs.
 async fn tracked_files(
     git: &Git,
-    prefix: Option<&str>,
+    pathspecs: &[String],
+    has_directory_scope: bool,
     cx: &ToolContext,
 ) -> Result<(Vec<String>, bool), ToolError> {
-    let mut args = vec!["ls-files", "-z", "--full-name"];
-    if let Some(prefix) = prefix {
-        args.extend(["--", prefix]);
+    let mut args = vec!["ls-files", "-z", "--full-name", "--"];
+    args.extend(pathspecs.iter().map(String::as_str));
+    if has_directory_scope
+        && pathspecs
+            .iter()
+            .any(|spec| spec.starts_with(":(top,exclude,"))
+    {
+        // A scoped positive pathspec can make ls-files prune the index before
+        // evaluating exclusions. A positive glob with no fixed prefix prevents
+        // that optimization, and Git paths cannot have "." as a filename.
+        args.push(":(top,glob)**/[.]");
     }
-    let output = git.run(&args, &[0], cx.cancel.clone()).await?;
-    let mut files: Vec<String> = split_nul(&output.stdout).collect();
-    if output.truncated {
-        // The last record may be cut off.
-        files.pop();
-    }
+    let output = git.run_discovery(&args, &[0], cx.cancel.clone()).await?;
+    let end = if output.truncated {
+        output
+            .stdout
+            .iter()
+            .rposition(|&b| b == 0)
+            .map_or(0, |i| i + 1)
+    } else {
+        output.stdout.len()
+    };
+    let files = split_nul(&output.stdout[..end]).collect();
     Ok((files, output.truncated))
 }
 
@@ -299,7 +328,7 @@ impl Tool for RepoDiff {
 /// The deepest `repo.list` listing.
 const MAX_LIST_DEPTH: usize = 16;
 
-pub struct RepoList(Arc<Git>, usize);
+pub struct RepoList(Arc<Git>, usize, Arc<Discovery>);
 
 #[async_trait]
 impl Tool for RepoList {
@@ -310,7 +339,9 @@ impl Tool for RepoList {
              subdirectory such as {\"path\": \"crates\"}. Pass {} for the root. `depth` \
              lists that many levels at once (default 1, at most 16), so one call with \
              {\"depth\": 4} shows the project structure; entry names are paths relative \
-             to `path`. Prefer one deeper call over listing directories one by one.",
+             to `path`. Use for codebase review. Common dependencies, generated files \
+             and build artifacts are skipped across languages. Prefer one deeper call over \
+             listing directories one by one.",
             json!({
                 "type": "object",
                 "properties": {
@@ -320,7 +351,9 @@ impl Tool for RepoList {
                         "minimum": 1,
                         "maximum": MAX_LIST_DEPTH,
                         "description": "Levels to list; 1 lists direct children only."
-                    }
+                    },
+                    "extensions": extensions_schema(),
+                    "include_excluded": include_excluded_schema()
                 },
                 "additionalProperties": false
             }),
@@ -333,6 +366,10 @@ impl Tool for RepoList {
         struct Input {
             path: Option<String>,
             depth: Option<usize>,
+            #[serde(default)]
+            extensions: Vec<String>,
+            #[serde(default)]
+            include_excluded: bool,
         }
         let input: Input = parse(input)?;
         if let Some(path) = &input.path {
@@ -344,8 +381,17 @@ impl Tool for RepoList {
                 "`depth` must be from 1 to {MAX_LIST_DEPTH}"
             )));
         }
+        let pathspecs = self
+            .2
+            .pathspecs(
+                input.path.as_deref(),
+                &input.extensions,
+                input.include_excluded,
+            )
+            .map_err(ToolError::InvalidInput)?;
         self.0.ensure_top_level(cx.cancel.clone()).await?;
-        let (files, mut truncated) = tracked_files(&self.0, input.path.as_deref(), &cx).await?;
+        let (files, mut truncated) =
+            tracked_files(&self.0, &pathspecs, input.path.is_some(), &cx).await?;
         let prefix = input
             .path
             .as_ref()
@@ -367,11 +413,30 @@ impl Tool for RepoList {
                 children.entry(rest).or_insert("file");
             }
         }
-        if children.is_empty() && input.path.is_some() {
-            return Err(ToolError::InvalidInput(format!(
-                "`{}` is not a directory with tracked files",
-                input.path.unwrap_or_default()
-            )));
+        if children.is_empty()
+            && !truncated
+            && let Some(path) = &input.path
+        {
+            // Distinguish a missing directory from one whose contents were filtered.
+            let output = self
+                .0
+                .run_discovery(
+                    &[
+                        "ls-files",
+                        "-z",
+                        "--full-name",
+                        "--",
+                        &format!(":(top,literal){prefix}"),
+                    ],
+                    &[0],
+                    cx.cancel.clone(),
+                )
+                .await?;
+            if output.stdout.is_empty() {
+                return Err(ToolError::InvalidInput(format!(
+                    "`{path}` is not a directory with tracked files"
+                )));
+            }
         }
         truncated |= children.len() > self.1;
         let entries: Vec<Value> = children
@@ -387,7 +452,7 @@ impl Tool for RepoList {
     }
 }
 
-pub struct RepoSearch(Arc<Git>, usize);
+pub struct RepoSearch(Arc<Git>, usize, Arc<Discovery>);
 
 #[async_trait]
 impl Tool for RepoSearch {
@@ -397,13 +462,16 @@ impl Tool for RepoSearch {
             "Searches tracked files. mode \"path\" finds file paths containing `query` \
              (case-insensitive); mode \"text\" finds lines containing `query` literally \
              (case-sensitive, binary files skipped). Optional `path_prefix` limits the search \
-             to a subdirectory.",
+             to a subdirectory. Use for codebase review. Common dependencies, generated \
+             files and build artifacts are skipped across languages.",
             json!({
                 "type": "object",
                 "properties": {
                     "mode": { "type": "string", "enum": ["path", "text"] },
                     "query": { "type": "string", "minLength": 1, "maxLength": MAX_PATH_BYTES },
-                    "path_prefix": path_schema("Optional subdirectory relative to the repository, using `/`.")
+                    "path_prefix": path_schema("Optional subdirectory relative to the repository, using `/`."),
+                    "extensions": extensions_schema(),
+                    "include_excluded": include_excluded_schema()
                 },
                 "required": ["mode", "query"],
                 "additionalProperties": false
@@ -424,6 +492,10 @@ impl Tool for RepoSearch {
             mode: Mode,
             query: String,
             path_prefix: Option<String>,
+            #[serde(default)]
+            extensions: Vec<String>,
+            #[serde(default)]
+            include_excluded: bool,
         }
         let input: Input = parse(input)?;
         if input.query.is_empty()
@@ -437,12 +509,20 @@ impl Tool for RepoSearch {
         if let Some(prefix) = &input.path_prefix {
             validate_repo_path(prefix)?;
         }
+        let pathspecs = self
+            .2
+            .pathspecs(
+                input.path_prefix.as_deref(),
+                &input.extensions,
+                input.include_excluded,
+            )
+            .map_err(ToolError::InvalidInput)?;
         self.0.ensure_top_level(cx.cancel.clone()).await?;
         let limit = self.1;
         match input.mode {
             Mode::Path => {
                 let (files, truncated) =
-                    tracked_files(&self.0, input.path_prefix.as_deref(), &cx).await?;
+                    tracked_files(&self.0, &pathspecs, input.path_prefix.is_some(), &cx).await?;
                 let needle = input.query.to_lowercase();
                 let matches: Vec<&String> = files
                     .iter()
@@ -466,11 +546,10 @@ impl Tool for RepoSearch {
                     "-e",
                 ];
                 args.push(&input.query);
-                if let Some(prefix) = &input.path_prefix {
-                    args.extend(["--", prefix.as_str()]);
-                }
+                args.push("--");
+                args.extend(pathspecs.iter().map(String::as_str));
                 // Exit code 1 means no match.
-                let output = self.0.run(&args, &[0, 1], cx.cancel).await?;
+                let output = self.0.run_discovery(&args, &[0, 1], cx.cancel).await?;
                 let text = String::from_utf8_lossy(&output.stdout);
                 let mut lines: Vec<&str> = text.lines().collect();
                 if output.truncated {

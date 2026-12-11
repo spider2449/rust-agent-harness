@@ -639,8 +639,10 @@ plugin tools) changed, and it does not touch Git history.
 
 - with a hardened environment: no system or global configuration,
   `core.fsmonitor` and `core.untrackedCache` off, no optional locks, no
-  terminal prompts, and literal pathspecs (`GIT_LITERAL_PATHSPECS=1`), so a
-  model-supplied path is never a glob or magic pathspec;
+  terminal prompts, and literal model-supplied paths. Discovery commands
+  use explicit literal pathspecs or escape directory names when combining
+  them with globs generated from validated filters. Git attribute pathspecs
+  use fixed attribute names to exclude generated and vendored content;
 - only when the configured directory is the top level of a work tree, so Git
   never reads a repository above it;
 - with model-supplied paths limited to safe repository-relative paths (no

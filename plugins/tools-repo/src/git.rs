@@ -57,11 +57,42 @@ impl Git {
         ok_codes: &[i32],
         cancel: CancellationToken,
     ) -> Result<GitOutput, ToolError> {
+        self.run_with_pathspecs(args, ok_codes, cancel, false).await
+    }
+
+    /// Discovery supplies explicit literal pathspecs for caller paths and
+    /// builds its own glob pathspecs from validated filter settings.
+    pub async fn run_discovery(
+        &self,
+        args: &[&str],
+        ok_codes: &[i32],
+        cancel: CancellationToken,
+    ) -> Result<GitOutput, ToolError> {
+        self.run_with_pathspecs(args, ok_codes, cancel, true).await
+    }
+
+    async fn run_with_pathspecs(
+        &self,
+        args: &[&str],
+        ok_codes: &[i32],
+        cancel: CancellationToken,
+        explicit_magic: bool,
+    ) -> Result<GitOutput, ToolError> {
         let mut argv = vec!["--no-pager".to_owned()];
         argv.extend(args.iter().map(|arg| (*arg).to_owned()));
         let mut spec = ProgramSpec::new(self.program.clone(), argv, self.timeout);
         spec.cwd = self.cwd.clone();
         spec.env = hardened_env();
+        if explicit_magic {
+            for name in [
+                "GIT_LITERAL_PATHSPECS",
+                "GIT_GLOB_PATHSPECS",
+                "GIT_NOGLOB_PATHSPECS",
+                "GIT_ICASE_PATHSPECS",
+            ] {
+                spec.env.insert(name.into(), "0".into());
+            }
+        }
         spec.limits = OutputLimits {
             stdout_bytes: self.max_output_bytes,
             stderr_bytes: STDERR_BYTES,

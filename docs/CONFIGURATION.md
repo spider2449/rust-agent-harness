@@ -817,6 +817,41 @@ use = "loop-react"
 use = "frontend-cli"
 ```
 
+## Repository discovery
+
+`repo.list` and both modes of `repo.search` operate on Git-tracked files.
+The default scan includes source, manifests, documentation and extensionless
+files across languages. It skips common dependency, cache and build paths.
+Examples include Python virtual environments, JavaScript dependencies and
+framework caches, Rust `target`, Gradle and CMake build paths, .NET output
+directories under `bin/Debug/net*` and `obj/Release/net*`, and SwiftPM
+`.build`. It also skips compiled artifacts and source maps such as `.dll`,
+`.exe`, `.so`, `.class`, `.beam` and `.js.map`. These path rules match
+case-insensitively at any depth.
+
+- Supply `extensions` to focus a call on any language or combination of
+  formats. For example, `repo.list {"depth":4,"extensions":["c","h","cpp","hpp"]}`
+  or `repo.search {"mode":"text","query":"import","extensions":["ts","tsx","js","jsx"]}`.
+- Use `.gitattributes` to mark custom generated output or vendored dependencies
+  with `linguist-generated` or `linguist-vendored` (set or `=true`). For
+  example, `third_party/** linguist-vendored`. Generic directories such as
+  `build`, `bin`, `dist` and `vendor` may contain project source and are
+  scanned unless a more specific rule applies.
+- Set `"include_excluded":true` to bypass the exclusions for a call. An
+  explicit `extensions` allowlist still applies.
+
+To customize defaults, set `skip_dirs` and/or `skip_extensions` in a
+`tools-repo` plugin entry. Each supplied array replaces its corresponding
+default rules of that kind. Use directory names without path separators and
+extensions without a leading dot. An empty array disables the corresponding
+path rules. Git attribute exclusions still apply.
+
+```toml
+[[plugin]]
+use = "tools-repo"
+config = { skip_dirs = ["node_modules", "target", "generated"], skip_extensions = ["dll", "exe", "class", "rlib"] }
+```
+
 ## Scripts
 
 Windows PowerShell 5.1 or later; if scripts are blocked, run them as

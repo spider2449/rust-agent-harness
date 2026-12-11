@@ -330,6 +330,332 @@ async fn search_finds_paths_and_literal_text() {
 }
 
 #[tokio::test]
+async fn discovery_filters_tracked_artifacts_before_output_limits() {
+    let repo = Repo::new("discovery");
+    for path in [
+        "AAA.DLL",
+        "aaa.exe",
+        ".venv/fake.py",
+        "src/VENV/site-packages/fake.py",
+        "src/node_modules/fake.js",
+        "src/target/generated.rs",
+        "src/scripts[1]/app.PY",
+        "src/scripts[1]/nested/types.pyi",
+        "src/scripts[1]/notes.txt",
+        "src/scripts1/other.py",
+    ] {
+        std::fs::create_dir_all(repo.0.join(path).parent().unwrap()).unwrap();
+        let content = if path.starts_with('a') || path.starts_with('A') {
+            "review marker\n".repeat(140)
+        } else {
+            "review marker\n".into()
+        };
+        repo.write(path, &content);
+    }
+    repo.git(&["add", "."]);
+    let (_, tools) = repo.tools(json!({ "max_output_bytes": 512 }));
+    let listed = call(&tools, "repo.list", json!({ "depth": 5 }))
+        .await
+        .unwrap();
+    let entries = listed["entries"].as_array().unwrap();
+    for name in [
+        ".venv",
+        "AAA.DLL",
+        "aaa.exe",
+        "src/VENV",
+        "src/node_modules",
+        "src/target",
+    ] {
+        assert!(
+            !entries.iter().any(|entry| entry["name"] == name),
+            "{listed}"
+        );
+    }
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["name"] == "src/scripts[1]/app.PY")
+    );
+    assert_eq!(listed["truncated"], false);
+
+    for mode in ["path", "text"] {
+        let query = if mode == "path" {
+            "src"
+        } else {
+            "review marker"
+        };
+        let result = call(
+            &tools,
+            "repo.search",
+            json!({ "mode": mode, "query": query, "path_prefix": "src/scripts[1]", "extensions": ["py", "pyi"] }),
+        )
+        .await
+        .unwrap();
+        let paths = if mode == "path" {
+            result["paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>()
+        } else {
+            result["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| &m["path"])
+                .collect()
+        };
+        assert_eq!(
+            paths,
+            [
+                &json!("src/scripts[1]/app.PY"),
+                &json!("src/scripts[1]/nested/types.pyi")
+            ]
+        );
+        assert_eq!(result["truncated"], false);
+    }
+    let result = call(
+        &tools,
+        "repo.search",
+        json!({ "mode": "text", "query": "review marker" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["matches"].as_array().unwrap().len(), 4, "{result}");
+    assert_eq!(result["truncated"], false);
+
+    let binaries = call(
+        &tools,
+        "repo.search",
+        json!({ "mode": "path", "query": "aaa" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(binaries["paths"], json!([]));
+    let binaries = call(
+        &tools,
+        "repo.search",
+        json!({ "mode": "path", "query": "aaa", "include_excluded": true, "extensions": ["exe"] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(binaries["paths"], json!(["aaa.exe"]));
+
+    let hidden = call(&tools, "repo.list", json!({ "path": "src/VENV" }))
+        .await
+        .unwrap();
+    assert_eq!(hidden["entries"], json!([]));
+    let included = call(
+        &tools,
+        "repo.list",
+        json!({ "path": "src/VENV", "depth": 2, "include_excluded": true, "extensions": ["py"] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        included["entries"],
+        json!([
+            { "name": "site-packages", "kind": "dir" },
+            { "name": "site-packages/fake.py", "kind": "file" }
+        ])
+    );
+    let listed = call(
+        &tools,
+        "repo.list",
+        json!({ "path": "docs", "extensions": ["rs"] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed["entries"], json!([]));
+}
+
+#[tokio::test]
+async fn discovery_combines_a_long_directory_scope_with_extension_filters() {
+    let repo = Repo::new("scoped-discovery");
+    let scope = "plugins/tools-repo";
+    for file in ["src/mod.rs", "node_modules/generated.rs"] {
+        let path = format!("{scope}/{file}");
+        std::fs::create_dir_all(repo.0.join(&path).parent().unwrap()).unwrap();
+        repo.write(&path, "fixture");
+    }
+    repo.git(&["add", "plugins"]);
+    let (_, tools) = repo.tools(json!({}));
+
+    let listed = call(
+        &tools,
+        "repo.list",
+        json!({ "path": scope, "depth": 2, "extensions": ["rs"] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        listed["entries"],
+        json!([{ "name": "src", "kind": "dir" }, { "name": "src/mod.rs", "kind": "file" }])
+    );
+    let searched = call(
+        &tools,
+        "repo.search",
+        json!({ "mode": "path", "path_prefix": scope, "query": ".rs", "extensions": ["rs"] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(searched["paths"], json!(["plugins/tools-repo/src/mod.rs"]));
+}
+
+#[tokio::test]
+async fn discovery_filters_multiple_ecosystems_and_honors_repository_attributes() {
+    let repo = Repo::new("polyglot-discovery");
+    let source = [
+        "polyglot/Makefile",
+        "polyglot/bin/setup",
+        "polyglot/build/rules.ninja",
+        "polyglot/dist/template.html",
+        "polyglot/vendor/owned.c",
+        "polyglot/go.mod",
+        "polyglot/app.go",
+        "polyglot/app.rb",
+        "polyglot/App.cs",
+        "polyglot/App.kt",
+        "polyglot/app.ts",
+        "polyglot/main.swift",
+        "polyglot/main.ml",
+        "polyglot/Main.hs",
+        "polyglot/lib.ex",
+        "polyglot/src/owned.generated.go",
+    ];
+    let excluded = [
+        "polyglot/.next/server/app.js",
+        "polyglot/.yarn/cache/tracked.txt",
+        "polyglot/cmake-build-release/model.c",
+        "polyglot/CMakeCache.txt",
+        "polyglot/obj/Debug/net8.0/App.AssemblyInfo.cs",
+        "polyglot/bin/Release/net8.0/App.dll",
+        "polyglot/.build/debug/code.swift",
+        "polyglot/vendor/composer/autoload.php",
+        "polyglot/vendor/bundle/ruby/dependency.rb",
+        "polyglot/dist/app.JS.MAP",
+        "polyglot/out/libwidget.so.2",
+        "polyglot/out/App.class",
+        "polyglot/out/app.beam",
+        "polyglot/out/Main.hi",
+        "polyglot/out/main.cmx",
+        "polyglot/out/libfoo.rlib",
+        "polyglot/custom-output/protocol.generated.go",
+        "polyglot/copied/external.c",
+        "polyglot/codegen/output.ts",
+        "polyglot/copied/also-external.go",
+    ];
+    for path in source.into_iter().chain(excluded) {
+        std::fs::create_dir_all(repo.0.join(path).parent().unwrap()).unwrap();
+        repo.write(path, "polyglot-smoke\n");
+    }
+    repo.write(
+        ".gitattributes",
+        "polyglot/custom-output/** linguist-generated\n\
+         polyglot/copied/** linguist-vendored=true\n\
+         polyglot/codegen/** linguist-generated=true\n\
+         polyglot/copied/external.c linguist-vendored\n\
+         polyglot/src/owned.generated.go linguist-generated=false\n",
+    );
+    repo.git(&["add", ".gitattributes", "polyglot"]);
+    let (_, tools) = repo.tools(json!({ "max_output_bytes": 1024 }));
+    let listed = call(
+        &tools,
+        "repo.list",
+        json!({ "path": "polyglot", "depth": 8 }),
+    )
+    .await
+    .unwrap();
+    let files = listed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["kind"] == "file")
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    let expected = source
+        .iter()
+        .map(|path| path.strip_prefix("polyglot/").unwrap())
+        .collect();
+    assert_eq!(files, expected, "{listed}");
+    assert_eq!(listed["truncated"], false);
+
+    let text = call(
+        &tools,
+        "repo.search",
+        json!({ "mode": "text", "query": "polyglot-smoke", "path_prefix": "polyglot" }),
+    )
+    .await
+    .unwrap();
+    let hits = text["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(hits, source.into_iter().collect(), "{text}");
+    assert_eq!(text["truncated"], false);
+
+    let go = call(
+        &tools,
+        "repo.search",
+        json!({ "mode": "path", "query": "polyglot", "extensions": ["go"], "include_excluded": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        go["paths"],
+        json!([
+            "polyglot/app.go",
+            "polyglot/copied/also-external.go",
+            "polyglot/custom-output/protocol.generated.go",
+            "polyglot/src/owned.generated.go"
+        ])
+    );
+}
+
+#[tokio::test]
+async fn configured_discovery_exclusions_can_be_replaced() {
+    let repo = Repo::new("custom-discovery");
+    std::fs::create_dir_all(repo.0.join("cache[old]")).unwrap();
+    repo.write("cache[old]/index.rs", "fixture");
+    repo.write("example.exe", "fixture");
+    repo.write("generated.DATA", "fixture");
+    repo.git(&["add", "."]);
+    let (_, tools) =
+        repo.tools(json!({ "skip_dirs": ["cache[old]"], "skip_extensions": ["data"] }));
+    let result = call(
+        &tools,
+        "repo.search",
+        json!({ "mode": "path", "query": "." }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result["paths"],
+        json!([
+            "README.md",
+            "docs/new.md",
+            "example.exe",
+            "notes.txt",
+            "src/lib.rs"
+        ])
+    );
+
+    let plugin = RepoToolsPlugin::new("tools-repo");
+    assert!(
+        plugin
+            .check_config(&json!({ "skip_extensions": ["src/rs"] }))
+            .is_err()
+    );
+    assert!(
+        plugin
+            .check_config(&json!({ "skip_dirs": ["nested/cache"] }))
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn unsafe_input_is_rejected_before_git_runs() {
     let repo = Repo::new("unsafe");
     let (env, tools) = repo.tools(json!({}));
@@ -368,6 +694,7 @@ async fn unsafe_input_is_rejected_before_git_runs() {
         json!({ "mode": "text", "query": "a\nb" }),
         json!({ "mode": "regex", "query": "a" }),
         json!({ "mode": "text", "query": "a", "extra": 1 }),
+        json!({ "mode": "text", "query": "a", "extensions": ["*.rs"] }),
     ] {
         assert!(call(&tools, "repo.search", input).await.is_err());
     }
