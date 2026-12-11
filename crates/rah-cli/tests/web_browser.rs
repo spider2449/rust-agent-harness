@@ -1491,6 +1491,19 @@ async fn the_web_ui_works_in_a_real_browser() {
             .await,
         "Session total 3M in · 91.5K out"
     );
+    for event in ["model_request_started", "model_retrying"] {
+        let status = page.eval(&format!(
+            "onEvent(state.current, {{type:'model_usage',usage:{{input_tokens:500}}}}); \
+             onEvent(state.current, {{type:'{event}',attempt:1,retries:3,delay_ms:0,reason:'fixture'}}); \
+             byId('context-usage').textContent"
+        )).await;
+        assert_eq!(status, "Context limit — · input pending");
+    }
+    assert_eq!(
+        page.eval("onEvent(state.current, {type:'cancelled'}); byId('context-usage').textContent")
+            .await,
+        "Context limit —"
+    );
 
     // Enter sends; the textarea does not keep a newline.
     page.eval(

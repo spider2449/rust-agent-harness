@@ -287,6 +287,10 @@ earlier turn timeouts did not recur, and their cause is unconfirmed.
   for `the_context_limit_is_visible_before_the_first_turn` on Windows on
   2026-12-10. Both context-limit tests passed on a rerun with
   `--test-threads=1`.
+- **Graphify footer browser test** reported a 404 for
+  `/api/ui/graph-status/status` during the full Edge suite on Windows on
+  2026-12-11, after the fixture unmounted the plugin. The focused rerun
+  passed. The timing of the request relative to the unmount is unconfirmed.
 - **A running `rah` locks `target\debug\rah.exe`,** so `cargo test` fails to
   relink it ("Access is denied"). Stop `rah`, or build the tests elsewhere:
   `$env:CARGO_TARGET_DIR = "target/agent"`.

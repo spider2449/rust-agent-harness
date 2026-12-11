@@ -29,8 +29,8 @@ use futures::channel::mpsc;
 use rah_api::{
     CancellationToken, KernelHandle, Plugin, PluginError, PluginId, PluginManifest, Scope,
     agent_loop::{
-        AgentLoop, LOOP, RunningTurn, RunningTurns, SteeringInbox, TurnEvent, TurnRequest,
-        TurnSteering, TurnStream,
+        AgentLoop, LOOP, RunningTurn, RunningTurns, SteeringInbox, ToolLoopStop, ToolProgress,
+        TurnEvent, TurnRequest, TurnSteering, TurnStream,
     },
     async_trait,
     hooks::ModelBeforeRequest,
@@ -390,8 +390,10 @@ impl Turn {
 
         items.push(user);
         let invoker = ToolInvoker::new(self.kernel.clone());
+        let mut progress = ToolProgress::default();
         let mut answer = String::new();
         'steps: for (index, step) in steps.iter().enumerate() {
+            progress.reset_streak();
             let instruction = ContextItem::System {
                 text: format!(
                     "Plan:\n{plan}\n\nYou are on step {} of {}: {step}\nUse tools as needed. \
@@ -402,14 +404,18 @@ impl Turn {
             };
             let mut rounds = 0;
             let mut steered = false;
+            let mut stop: Option<ToolLoopStop> = None;
             loop {
                 if self.cancelled() {
                     return Ok(Ended::Cancelled);
                 }
-                steered |= self.record_steering(&mut items, false).await?;
+                if self.record_steering(&mut items, false).await? {
+                    steered = true;
+                    progress.reset_streak();
+                }
                 // With the tool rounds used up, one more request without
                 // tools asks for the step's result from what it has.
-                let last = rounds >= self.max_rounds;
+                let last = stop.is_some() || rounds >= self.max_rounds;
                 rounds = rounds.saturating_add(1);
                 // Put the instruction just before the latest user input.
                 let mut context = items.clone();
@@ -437,12 +443,19 @@ impl Turn {
                     },
                 );
                 let tools = if last {
+                    let reason = stop.map_or_else(
+                        || {
+                            format!(
+                                "This step has used all {} model rounds that may call tools.",
+                                self.max_rounds
+                            )
+                        },
+                        |stop| stop.message().to_owned(),
+                    );
                     context.push(ContextItem::System {
                         text: format!(
-                            "This step has used all {} model rounds that may call tools. Do \
-                             not request tools. Reply now with the step's result from what you \
-                             have gathered, and say briefly what remains unfinished.",
-                            self.max_rounds
+                            "{reason} Do not request tools. Reply now with the result from what \
+                             you have gathered, and say briefly what remains unfinished."
                         ),
                     });
                     Vec::new()
@@ -453,14 +466,17 @@ impl Turn {
                     return Ok(Ended::Cancelled);
                 };
                 if last && text.is_empty() {
-                    return Err(failure(
-                        AgentErrorCode::Model,
-                        format!(
-                            "step {} exceeded {} model rounds and the model gave no result",
-                            index + 1,
-                            self.max_rounds
-                        ),
-                    ));
+                    let message = stop.map_or_else(
+                        || {
+                            format!(
+                                "step {} exceeded {} model rounds and the model gave no result",
+                                index + 1,
+                                self.max_rounds
+                            )
+                        },
+                        |stop| format!("{} The model gave no final answer.", stop.message()),
+                    );
+                    return Err(failure(AgentErrorCode::Model, message));
                 }
                 self.assistant(&text).await?;
                 if !text.is_empty() {
@@ -468,7 +484,7 @@ impl Turn {
                 }
                 // Tool calls a provider sends in the last round anyway are not run.
                 if calls.is_empty() || last {
-                    let completing = steered || index + 1 == steps.len();
+                    let completing = stop.is_some() || steered || index + 1 == steps.len();
                     if completing && self.record_steering(&mut items, true).await? {
                         steered = true;
                         continue;
@@ -479,6 +495,7 @@ impl Turn {
                     }
                     break;
                 }
+                progress.start_round();
                 for (call_id, name, arguments) in calls {
                     if self.cancelled() {
                         return Ok(Ended::Cancelled);
@@ -486,8 +503,17 @@ impl Turn {
                     if self.steering.has_pending() {
                         break;
                     }
-                    self.tool_round(&invoker, &mut items, call_id, name, arguments)
+                    if progress.uncertain(&name, &arguments) {
+                        stop = Some(ToolLoopStop::UncertainEffect);
+                        break;
+                    }
+                    let effect = self
+                        .tool_round(&invoker, &mut items, call_id, name, arguments)
                         .await?;
+                    progress.record(&items, effect);
+                }
+                if stop.is_none() && !self.steering.has_pending() && progress.finish_round() {
+                    stop = Some(ToolLoopStop::RepeatedResults);
                 }
             }
         }
@@ -545,7 +571,7 @@ impl Turn {
         call_id: String,
         name: ToolName,
         arguments: serde_json::Value,
-    ) -> Result<(), Failure> {
+    ) -> Result<rah_protocol::ToolEffect, Failure> {
         let tool_call = ToolCall {
             id: ToolCallId::new(),
             name: name.clone(),
@@ -599,7 +625,7 @@ impl Turn {
             tool_call_id: tool_call.id,
             output: outcome.output,
         });
-        Ok(())
+        Ok(outcome.effect)
     }
 }
 

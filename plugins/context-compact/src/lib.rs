@@ -55,7 +55,8 @@ use rah_protocol::{ContextItem, ModelEvent, ModelRequest, ToolContent};
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_TRIGGER_CHARS: usize = 60_000;
-const ESTIMATED_BYTES_PER_TOKEN: u128 = 4;
+const ESTIMATED_BYTES_PER_TOKEN: u128 = 2;
+const ITEM_FRAMING_BYTES: usize = 24;
 const CAPACITY_REFRESH: Duration = Duration::from_secs(60);
 const DEFAULT_KEEP_CHARS: usize = 20_000;
 const DEFAULT_CHUNK_CHARS: usize = 40_000;
@@ -73,6 +74,8 @@ const CACHED_SUMMARIES: usize = 128;
 const RETRY_AFTER: Duration = Duration::from_secs(300);
 /// Runs before `context-default`, which uses priority 0.
 pub const PRIORITY: i32 = 10;
+// Check the assembled request after context, instructions and tools are shaped.
+const FINAL_BUDGET_PRIORITY: i32 = -100;
 
 pub const DEFAULT_INSTRUCTIONS: &str = "You compress conversations between a user and \
 an AI assistant that uses tools. Write a concise summary that keeps everything needed to \
@@ -167,6 +170,7 @@ impl Plugin for CompactPlugin {
             stop: scope.spawner().cancellation(),
         });
         let shrinker = compactor.clone();
+        let budget_checker = compactor.clone();
         scope.hook_waterfall::<ModelBeforeRequest, _, _>(PRIORITY, move |request| {
             let compactor = compactor.clone();
             async move { compactor.compact(request).await }
@@ -175,6 +179,15 @@ impl Plugin for CompactPlugin {
             let compactor = shrinker.clone();
             async move { compactor.shrink(request).await }
         });
+        if config.trigger_percent.is_some() {
+            scope.hook_waterfall::<ModelBeforeRequest, _, _>(
+                FINAL_BUDGET_PRIORITY,
+                move |request| {
+                    let compactor = budget_checker.clone();
+                    async move { compactor.fit_assembled_request(request).await }
+                },
+            );
+        }
         Ok(())
     }
 }
@@ -304,12 +317,7 @@ struct DetectedCapacity {
 impl Compactor {
     async fn compact(&self, request: ModelRequest) -> ModelRequest {
         let mut limits = self.limits;
-        if let Some(percent) = self.trigger_percent
-            && let Some(capacity) = self.context_capacity(&request).await
-        {
-            let budget =
-                u128::from(capacity) * u128::from(percent) * ESTIMATED_BYTES_PER_TOKEN / 100;
-            let budget = usize::try_from(budget).unwrap_or(usize::MAX);
+        if let Some(budget) = self.percent_budget(&request).await {
             let system_bytes: usize = request.items[..leading_system(&request.items)]
                 .iter()
                 .map(size)
@@ -319,6 +327,33 @@ impl Compactor {
             limits.keep_chars = limits.keep_chars.min(limits.trigger_chars / 2);
         }
         self.compact_under(request, limits).await
+    }
+
+    async fn percent_budget(&self, request: &ModelRequest) -> Option<usize> {
+        let percent = self.trigger_percent?;
+        let capacity = self.context_capacity(request).await?;
+        let bytes = u128::from(capacity) * u128::from(percent) * ESTIMATED_BYTES_PER_TOKEN / 100;
+        Some(usize::try_from(bytes).unwrap_or(usize::MAX))
+    }
+
+    async fn fit_assembled_request(&self, request: ModelRequest) -> ModelRequest {
+        let Some(budget) = self.percent_budget(&request).await else {
+            return request;
+        };
+        let before = assembled_size(&request);
+        if before <= budget {
+            return request;
+        }
+        // The existing recovery hooks retain the current user input and tool
+        // call/result pairs while reducing history and oversized tool results.
+        match self
+            .kernel
+            .waterfall::<ModelOverflow>(request.clone())
+            .await
+        {
+            Ok(smaller) if assembled_size(&smaller) < before => smaller,
+            _ => request,
+        }
     }
 
     async fn context_capacity(&self, request: &ModelRequest) -> Option<u64> {
@@ -539,6 +574,28 @@ pub fn size(item: &ContextItem) -> usize {
             })
             .sum(),
     }
+}
+
+fn assembled_size(request: &ModelRequest) -> usize {
+    let item_bytes = request.items.iter().map(|item| {
+        let metadata = match item {
+            ContextItem::ToolCall { call_id, name, .. } => call_id.len() + name.as_str().len(),
+            ContextItem::ToolResult { call_id, .. } => call_id.len(),
+            _ => 0,
+        };
+        // Tool output can contain token-dense source, logs or structured data.
+        let content = match item {
+            ContextItem::ToolResult { .. } => size(item).saturating_mul(2),
+            _ => size(item),
+        };
+        content
+            .saturating_add(metadata)
+            .saturating_add(ITEM_FRAMING_BYTES)
+    });
+    item_bytes.fold(
+        json_bytes(&request.tools).unwrap_or_default(),
+        usize::saturating_add,
+    )
 }
 
 /// `hashes[n]` identifies `history[..n]`: FNV-1a over each item's JSON, so it

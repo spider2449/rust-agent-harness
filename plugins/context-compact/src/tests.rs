@@ -197,16 +197,16 @@ async fn a_history_within_the_trigger_passes_unchanged() {
 
 #[tokio::test]
 async fn percent_trigger_counts_system_text_and_prefers_configured_capacity() {
-    let model = FakeModel::with_capacity(Mode::Reply, Some(60), Some(1_000));
+    let model = FakeModel::with_capacity(Mode::Reply, Some(300), Some(1_000));
     let kernel = setup(&model, small(json!({ "trigger_percent": 50 }))).await;
-    let prompt = system(&"s".repeat(28));
-    // 50% of 60 tokens is estimated at 120 bytes. The prompt and empty
-    // tool list take 30 bytes, leaving precisely 90 bytes for history.
+    let prompt = system(&"s".repeat(60));
+    // 50% of 300 tokens is estimated at 300 bytes. The prompt and empty
+    // tool list take 62 bytes, leaving 238 bytes for the history trigger.
     let items = vec![prompt.clone(), u("1"), a("1"), u("2")];
     assert_eq!(shaped(&kernel, items.clone()).await, items);
     assert_eq!(model.calls(), 0);
 
-    let current = user(&"a".repeat(31));
+    let current = user(&"a".repeat(179));
     let items = vec![prompt.clone(), u("1"), a("1"), current.clone()];
     assert_eq!(
         shaped(&kernel, items).await,
@@ -218,7 +218,7 @@ async fn percent_trigger_counts_system_text_and_prefers_configured_capacity() {
 #[tokio::test]
 async fn percent_trigger_reuses_detected_capacity_and_falls_back_to_characters() {
     let items = vec![u("1"), a("1"), u("2")];
-    for (detected, calls) in [(Some(40), 1), (None, 0)] {
+    for (detected, calls) in [(Some(80), 1), (None, 0)] {
         let model = FakeModel::with_capacity(Mode::Reply, None, detected);
         let kernel = setup(&model, small(json!({ "trigger_percent": 50 }))).await;
         let first = shaped(&kernel, items.clone()).await;

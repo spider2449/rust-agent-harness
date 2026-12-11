@@ -1,17 +1,106 @@
 //! The `loop` service: drives one turn of model and tool rounds.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, PoisonError},
 };
 
 use futures::stream::BoxStream;
 use rah_kernel::{KernelHandle, ServiceKey};
-use rah_protocol::{AgentEvent, ContextItem, RequestId, SessionEntry, SessionId, SessionRecord};
+use rah_protocol::{
+    AgentEvent, ContextItem, RequestId, SessionEntry, SessionId, SessionRecord, ToolEffect,
+    ToolName,
+};
+use serde_json::Value;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub const LOOP: ServiceKey<dyn AgentLoop> = ServiceKey::new("loop");
+
+/// Tracks results from tool calls executed in this turn by a built-in loop.
+/// Indices refer to the loop's append-only context, so large results stay in
+/// one place and identical inputs and outputs can be compared exactly.
+#[derive(Default)]
+pub struct ToolProgress {
+    observations: HashMap<ToolName, HashMap<Value, ToolObservation>>,
+    stagnant_rounds: u8,
+    progressed: bool,
+}
+
+struct ToolObservation {
+    result_index: usize,
+    effect: ToolEffect,
+}
+
+/// Why a loop is asking the model to finish without any more tool calls.
+#[derive(Clone, Copy)]
+pub enum ToolLoopStop {
+    RepeatedResults,
+    UncertainEffect,
+}
+
+impl ToolLoopStop {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::RepeatedResults => "Tool calls returned the same results for three rounds.",
+            Self::UncertainEffect => {
+                "A repeated tool call was skipped because the earlier attempt may have taken effect."
+            }
+        }
+    }
+}
+
+impl ToolProgress {
+    pub fn reset_streak(&mut self) {
+        self.stagnant_rounds = 0;
+    }
+
+    pub fn start_round(&mut self) {
+        self.progressed = false;
+    }
+
+    pub fn uncertain(&self, name: &ToolName, arguments: &Value) -> bool {
+        self.observations
+            .get(name)
+            .and_then(|calls| calls.get(arguments))
+            .is_some_and(|seen| seen.effect == ToolEffect::Uncertain)
+    }
+
+    /// Records the call and result just appended by an invocation.
+    pub fn record(&mut self, items: &[ContextItem], effect: ToolEffect) {
+        let [
+            ..,
+            ContextItem::ToolCall {
+                name, arguments, ..
+            },
+            ContextItem::ToolResult { output, .. },
+        ] = items
+        else {
+            return;
+        };
+        let previous = self.observations.entry(name.clone()).or_default().insert(
+            arguments.clone(),
+            ToolObservation {
+                result_index: items.len() - 1,
+                effect,
+            },
+        );
+        let repeated = previous.is_some_and(|seen| {
+            seen.effect == effect
+                && matches!(items.get(seen.result_index), Some(ContextItem::ToolResult { output: previous, .. }) if output == previous)
+        });
+        self.progressed |= !repeated;
+    }
+
+    pub fn finish_round(&mut self) -> bool {
+        if self.progressed {
+            self.reset_streak();
+        } else {
+            self.stagnant_rounds = self.stagnant_rounds.saturating_add(1);
+        }
+        self.stagnant_rounds >= 3
+    }
+}
 
 /// The distribution holds the write guard while moving workspace plugins. The
 /// value is true while their roots are consistent. Loops keep a read guard

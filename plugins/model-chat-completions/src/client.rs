@@ -414,17 +414,24 @@ impl ModelProvider for ChatCompletionsModel {
         match response.status().as_u16() {
             200 => {}
             401 | 403 => return Err(E::Authentication.into()),
-            status if rah_api::model::is_unavailable_status(status) => {
-                return Err(E::unavailable(status, response.headers()).into());
-            }
-            status @ (400 | 413 | 422) => {
-                let body = rah_api::model::error_body(response.bytes_stream(), 8192).await;
+            status @ (400 | 413 | 422 | 500) => {
+                let unavailable = E::unavailable(status, response.headers());
+                let body = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(ModelError::Cancelled),
+                    body = rah_api::model::error_body(response.bytes_stream(), 8192) => body,
+                };
                 return Err(if rah_api::model::is_context_overflow(&body) {
                     E::ContextOverflow
+                } else if status == 500 {
+                    unavailable
                 } else {
                     E::HttpStatus(status)
                 }
                 .into());
+            }
+            status if rah_api::model::is_unavailable_status(status) => {
+                return Err(E::unavailable(status, response.headers()).into());
             }
             status => return Err(E::HttpStatus(status).into()),
         }

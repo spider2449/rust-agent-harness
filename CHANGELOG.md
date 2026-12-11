@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## v0.45.53 (2026-12-11)
+
+- Stop ReAct and Plan turns after repeated tool rounds produce the same
+  results. Skip repeated calls whose earlier effects are uncertain.
+- Check the estimated context budget after assembling the model request and
+  shorten large tool results before sending when needed. Recover from explicit
+  Chat Completions context errors in streamed and HTTP 500 responses.
+- Refresh the status bar for each model request and retry. Show the current
+  input count when the provider reports it.
+- Make Help easier to read and navigate with a searchable topic tree.
+- Retry a failed Graphify refresh even when workspace content returns to its
+  last published state.
+
 ## v0.45.52 (2026-12-11)
 
 - Set a context-window percentage for automatic compaction in Web and Desktop

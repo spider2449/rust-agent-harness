@@ -30,6 +30,7 @@ const state = {
   info: null,
   // Tokens the model reported per session since this page was opened.
   usage: new Map(),
+  pendingInputUsage: new Set(),
   contextModelKey: undefined,
   contextStatus: null,
   contextRetry: null,
@@ -951,6 +952,7 @@ function renderTurnControls() {
 
 function setRunning(running) {
   const was = state.running;
+  const session = state.runningSession;
   state.runningSession = running ? (state.runningSession ?? state.current) : null;
   if (was !== state.running) {
     for (const marker of $("sessions").querySelectorAll(".session-running")) {
@@ -960,6 +962,7 @@ function setRunning(running) {
   renderTurnControls();
   if (running && !was) startBusy();
   if (!running) {
+    if (state.pendingInputUsage.delete(session) && session === state.current) renderUsage();
     stopBusy();
     state.liveModelStart = null;
     $("live").replaceChildren();
@@ -1464,6 +1467,7 @@ function renderUsage() {
   const capacity = configured ?? (offline ? null : detected ?? (state.contextRetry ? null : requestCapacity));
   const hasInput = Number.isSafeInteger(input) && input >= 0;
   const hasCapacity = Number.isSafeInteger(capacity) && capacity > 0;
+  const pending = state.pendingInputUsage.has(state.current);
   context.textContent = offline ? "Context limit unavailable" : "Context limit —";
   context.title = offline
     ? `Context limit unavailable: ${health.reason || "the provider is unreachable"}. Set it in Settings → Model.`
@@ -1485,6 +1489,10 @@ function renderUsage() {
   } else if (reachable) {
     context.textContent = "Context limit not reported";
   }
+  if (pending && !hasInput) {
+    context.textContent += " · input pending";
+    context.title += " Waiting for the provider to report this request's input tokens.";
+  }
   if (!total) return;
   item.textContent = `Session total ${formatTokens(total.input)} in · ${formatTokens(total.output)} out`;
   item.title = (hasInput && hasCapacity ? `Latest request input: ${input} of ${capacity} context tokens.\n` : "")
@@ -1495,9 +1503,18 @@ function renderUsage() {
 
 function onEvent(session, event) {
   if (event.type === "model_usage") {
+    state.pendingInputUsage.delete(session);
     addUsage(session, event.usage);
     if (session === state.current) renderUsage();
     return;
+  }
+  if (["model_request_started", "model_retrying"].includes(event.type)) {
+    const total = state.usage.get(session);
+    if (total) delete total.lastUsage;
+    state.pendingInputUsage.add(session);
+    if (session === state.current) renderUsage();
+  } else if (["completed", "failed", "cancelled"].includes(event.type)) {
+    if (state.pendingInputUsage.delete(session) && session === state.current) renderUsage();
   }
   if (session === state.runningSession) busyEvent(event);
   if (session !== state.current) {

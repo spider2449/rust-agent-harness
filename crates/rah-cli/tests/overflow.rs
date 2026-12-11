@@ -60,6 +60,10 @@ fn chars(request: &ModelRequest) -> usize {
 
 #[async_trait]
 impl ModelProvider for SmallWindow {
+    fn configured_context_window_tokens(&self) -> Option<std::num::NonZeroU32> {
+        std::num::NonZeroU32::new(self.window.min(128_000) as u32)
+    }
+
     async fn stream(
         &self,
         request: ModelRequest,
@@ -128,6 +132,7 @@ async fn setup(
     name: &str,
     with_compact: bool,
     overflow_during_generation: bool,
+    window: usize,
 ) -> (rah_api::Kernel, TempDir, Arc<SmallWindow>) {
     let dir = TempDir::new(name);
     let mut distribution = headless(&dir);
@@ -142,7 +147,7 @@ async fn setup(
     let kernel = kernel(&distribution).await;
     kernel.unmount(&"model-mock".into()).await.unwrap();
     let model = Arc::new(SmallWindow {
-        window: 4000,
+        window,
         overflow_during_generation,
         sizes: Mutex::new(Vec::new()),
         side_history_counts: Mutex::new(Vec::new()),
@@ -163,7 +168,7 @@ async fn setup(
 
 #[tokio::test]
 async fn an_overflow_compacts_the_history_and_the_turn_goes_on() {
-    let (kernel, _dir, model) = setup("overflow-compact", true, false).await;
+    let (kernel, _dir, model) = setup("overflow-compact", true, false, 4_000).await;
     let handle = kernel.handle();
     let session = new_session(&handle).await;
     let long = "a".repeat(1500);
@@ -208,7 +213,7 @@ async fn an_overflow_compacts_the_history_and_the_turn_goes_on() {
 
 #[tokio::test]
 async fn an_oversized_user_message_ends_the_turn_with_a_clear_error() {
-    let (kernel, _dir, model) = setup("overflow-plain", false, false).await;
+    let (kernel, _dir, model) = setup("overflow-plain", false, false, 4_000).await;
     let handle = kernel.handle();
     let session = new_session(&handle).await;
     let huge = "b".repeat(5000);
@@ -222,7 +227,10 @@ async fn an_oversized_user_message_ends_the_turn_with_a_clear_error() {
     assert_eq!(model.overflows.load(Ordering::SeqCst), 1);
 }
 
-struct DiagnosticTool(Arc<AtomicU32>);
+struct DiagnosticTool {
+    executions: Arc<AtomicU32>,
+    bytes: usize,
+}
 
 #[async_trait]
 impl Tool for DiagnosticTool {
@@ -236,15 +244,15 @@ impl Tool for DiagnosticTool {
     }
 
     async fn call(&self, _: serde_json::Value, _: ToolContext) -> Result<ToolOutput, ToolError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.executions.fetch_add(1, Ordering::SeqCst);
         Ok(ToolOutput {
-            content: vec![ToolContent::Text("x".repeat(DIAGNOSTIC_BYTES))],
+            content: vec![ToolContent::Text("x".repeat(self.bytes))],
             is_error: false,
         })
     }
 }
 
-struct DiagnosticPlugin(PluginManifest, Arc<AtomicU32>);
+struct DiagnosticPlugin(PluginManifest, Arc<DiagnosticTool>);
 
 #[async_trait]
 impl Plugin for DiagnosticPlugin {
@@ -253,7 +261,7 @@ impl Plugin for DiagnosticPlugin {
     }
 
     async fn apply(&self, scope: &mut Scope) -> Result<(), PluginError> {
-        provide_tools(scope, vec![Arc::new(DiagnosticTool(self.1.clone()))])?;
+        provide_tools(scope, vec![self.1.clone()])?;
         Ok(())
     }
 }
@@ -269,26 +277,14 @@ async fn overflow_during_generation_discards_partial_output_and_recovers_the_tur
 }
 
 async fn check_tool_result_overflow(name: &str, overflow_during_generation: bool) {
-    let (kernel, _dir, model) =
-        setup(name, overflow_during_generation, overflow_during_generation).await;
-    kernel
-        .update_config(
-            &"policy-authority".into(),
-            json!({ "decisions": { "test.diagnostic": "allow" } }),
-        )
-        .await
-        .unwrap();
-    let executions = Arc::new(AtomicU32::new(0));
-    kernel
-        .mount(
-            Arc::new(DiagnosticPlugin(
-                PluginManifest::new("test-diagnostic", "1").provides(["tools"]),
-                executions.clone(),
-            )),
-            MountOptions::default(),
-        )
-        .await
-        .unwrap();
+    let (kernel, _dir, model) = setup(
+        name,
+        overflow_during_generation,
+        overflow_during_generation,
+        4_000,
+    )
+    .await;
+    let executions = mount_diagnostic(&kernel, DIAGNOSTIC_BYTES).await;
     let handle = kernel.handle();
     let session = new_session(&handle).await;
 
@@ -327,14 +323,79 @@ async fn check_tool_result_overflow(name: &str, overflow_during_generation: bool
             .iter()
             .all(|retry| retry.2 == overflow_during_generation)
     );
-    let records = handle.get(SESSION).unwrap().read(&session).await.unwrap();
+    assert_logged_result(&kernel, &session, DIAGNOSTIC_BYTES).await;
+}
+
+async fn mount_diagnostic(kernel: &rah_api::Kernel, bytes: usize) -> Arc<AtomicU32> {
+    kernel
+        .update_config(
+            &"policy-authority".into(),
+            json!({ "decisions": { "test.diagnostic": "allow" } }),
+        )
+        .await
+        .unwrap();
+    let executions = Arc::new(AtomicU32::new(0));
+    kernel
+        .mount(
+            Arc::new(DiagnosticPlugin(
+                PluginManifest::new("test-diagnostic", "1").provides(["tools"]),
+                Arc::new(DiagnosticTool {
+                    executions: executions.clone(),
+                    bytes,
+                }),
+            )),
+            MountOptions::default(),
+        )
+        .await
+        .unwrap();
+    executions
+}
+
+async fn assert_logged_result(
+    kernel: &rah_api::Kernel,
+    session: &rah_protocol::SessionId,
+    bytes: usize,
+) {
+    let records = kernel
+        .handle()
+        .get(SESSION)
+        .unwrap()
+        .read(session)
+        .await
+        .unwrap();
     let context = rebuild_context(&records);
     assert!(context.iter().any(|item| matches!(
         item,
         ContextItem::ToolResult { output, .. }
-            if matches!(output.content.as_slice(), [ToolContent::Text(text)] if text.len() == DIAGNOSTIC_BYTES)
+            if matches!(output.content.as_slice(), [ToolContent::Text(text)] if text.len() == bytes)
     )));
     assert!(matches!(context.last(), Some(ContextItem::Assistant { text }) if text == "ok"));
+}
+
+#[tokio::test]
+async fn percent_budget_reduces_a_large_current_tool_result_before_the_first_send() {
+    let (kernel, _dir, model) = setup("percent-budget-tool-result", true, false, 131_072).await;
+    kernel
+        .update_config(&"context-compact".into(), json!({ "trigger_percent": 80 }))
+        .await
+        .unwrap();
+    let bytes = 236_079;
+    let executions = mount_diagnostic(&kernel, bytes).await;
+    let handle = kernel.handle();
+    let session = new_session(&handle).await;
+
+    let events = turn(&handle, &session, DIAGNOSTIC_TASK).await;
+    assert!(
+        matches!(events.last(), Some(AgentEvent::Completed { .. })),
+        "{events:?}"
+    );
+    assert_eq!(reply(&events), "ok");
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    assert_eq!(model.overflows.load(Ordering::SeqCst), 0);
+    let sizes = model.sizes.lock().unwrap().clone();
+    assert_eq!(sizes.len(), 2);
+    assert!(sizes[1] <= 102_400, "{sizes:?}");
+    assert_logged_result(&kernel, &session, bytes).await;
 }
 
 struct AddTool(PluginManifest);
@@ -363,7 +424,7 @@ impl Plugin for AddTool {
 
 #[tokio::test]
 async fn side_questions_use_the_history_window_and_recover_from_model_overflow_without_tools() {
-    let (kernel, _dir, model) = setup("side-question-overflow", true, false).await;
+    let (kernel, _dir, model) = setup("side-question-overflow", true, false, 4_000).await;
     kernel
         .update_config(
             &"context-default".into(),

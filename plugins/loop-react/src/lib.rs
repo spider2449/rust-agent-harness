@@ -30,8 +30,8 @@ use futures::channel::mpsc;
 use rah_api::{
     CancellationToken, KernelHandle, Plugin, PluginError, PluginId, PluginManifest, Scope,
     agent_loop::{
-        AgentLoop, LOOP, RunningTurn, RunningTurns, SteeringInbox, TurnEvent, TurnRequest,
-        TurnSteering, TurnStream,
+        AgentLoop, LOOP, RunningTurn, RunningTurns, SteeringInbox, ToolLoopStop, ToolProgress,
+        TurnEvent, TurnRequest, TurnSteering, TurnStream,
     },
     async_trait,
     hooks::ModelBeforeRequest,
@@ -345,12 +345,15 @@ impl Turn {
         items.push(ContextItem::User { text: input });
 
         let invoker = ToolInvoker::new(self.kernel.clone());
+        let mut progress = ToolProgress::default();
         let mut answer = String::new();
         for _ in 0..self.max_rounds {
             if self.cancelled() {
                 return Ok(Ended::Cancelled);
             }
-            self.record_steering(&mut items, false).await?;
+            if self.record_steering(&mut items, false).await? {
+                progress.reset_streak();
+            }
             let (text, calls) = match self.model_round(&items, invoker.definitions()).await? {
                 Some(round) => round,
                 None => return Ok(Ended::Cancelled),
@@ -366,10 +369,12 @@ impl Turn {
             }
             if calls.is_empty() {
                 if self.record_steering(&mut items, true).await? {
+                    progress.reset_streak();
                     continue;
                 }
                 return Ok(Ended::Completed(answer));
             }
+            progress.start_round();
             for (call_id, name, arguments) in calls {
                 if self.cancelled() {
                     return Ok(Ended::Cancelled);
@@ -377,30 +382,50 @@ impl Turn {
                 if self.steering.has_pending() {
                     break;
                 }
-                self.tool_round(&invoker, &mut items, call_id, name, arguments)
+                if progress.uncertain(&name, &arguments) {
+                    return self
+                        .final_round(items, answer, Some(ToolLoopStop::UncertainEffect))
+                        .await;
+                }
+                let effect = self
+                    .tool_round(&invoker, &mut items, call_id, name, arguments)
                     .await?;
+                progress.record(&items, effect);
+            }
+            if !self.steering.has_pending() && progress.finish_round() {
+                return self
+                    .final_round(items, answer, Some(ToolLoopStop::RepeatedResults))
+                    .await;
             }
         }
-        self.final_round(items, answer).await
+        self.final_round(items, answer, None).await
     }
 
-    /// The tool rounds are used up: one more request, without tools, for an
+    /// Tool use has ended: one more request, without tools, for an
     /// answer from what the turn has gathered. The note is not recorded, so a
     /// resumed session does not see it.
     async fn final_round(
         &self,
         mut items: Vec<ContextItem>,
         mut answer: String,
+        stop: Option<ToolLoopStop>,
     ) -> Result<Ended, Failure> {
         if self.cancelled() {
             return Ok(Ended::Cancelled);
         }
+        let reason = stop.map_or_else(
+            || {
+                format!(
+                    "This message has used all {} model rounds that may call tools.",
+                    self.max_rounds
+                )
+            },
+            |stop| stop.message().to_owned(),
+        );
         items.push(ContextItem::System {
             text: format!(
-                "This message has used all {} model rounds that may call tools. Do not \
-                 request tools. Answer now from what you have gathered, and say briefly \
-                 what remains unfinished.",
-                self.max_rounds
+                "{reason} Do not request tools. Answer now from what you have gathered, \
+                 and say briefly what remains unfinished."
             ),
         });
         loop {
@@ -424,9 +449,14 @@ impl Turn {
             return if text.is_empty() {
                 Err(failure(
                     AgentErrorCode::Model,
-                    format!(
-                        "the turn exceeded {} model rounds and the model gave no answer",
-                        self.max_rounds
+                    stop.map_or_else(
+                        || {
+                            format!(
+                                "the turn exceeded {} model rounds and the model gave no answer",
+                                self.max_rounds
+                            )
+                        },
+                        |stop| format!("{} The model gave no final answer.", stop.message()),
                     ),
                 ))
             } else {
@@ -487,7 +517,7 @@ impl Turn {
         call_id: String,
         name: ToolName,
         arguments: serde_json::Value,
-    ) -> Result<(), Failure> {
+    ) -> Result<rah_protocol::ToolEffect, Failure> {
         let tool_call = ToolCall {
             id: ToolCallId::new(),
             name: name.clone(),
@@ -541,7 +571,7 @@ impl Turn {
             tool_call_id: tool_call.id,
             output: outcome.output,
         });
-        Ok(())
+        Ok(outcome.effect)
     }
 }
 

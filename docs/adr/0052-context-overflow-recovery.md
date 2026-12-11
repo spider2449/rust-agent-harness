@@ -25,9 +25,10 @@ command surface the frontends do not share.
    the request or its generation ran out of space in the context window. The HTTP
    providers read at most 8 KiB of the body of a 400, 413 or 422 response and
    map it when it contains one of the phrases OpenAI, Anthropic, llama.cpp
-   and their imitators use (`rah_api::model::is_context_overflow`). The body
-   is only matched, never repeated: the error text is fixed, so nothing the
-   provider sent reaches the user or the log. Chat Completions also checks a
+   and their imitators use (`rah_api::model::is_context_overflow`). Chat
+   Completions also recognizes explicit context errors in HTTP 500 responses
+   and streamed error frames. The provider adapter matches the body and
+   returns a fixed error message. Chat Completions also checks a
    streamed `length` finish against usage for that same attempt. A configured
    `max_tokens` reached by the output takes precedence. With a known context
    capacity, the combined token count must be within one token of capacity or
@@ -51,7 +52,9 @@ command surface the frontends do not share.
    machinery and cache as the normal path but with limits taken from the
    request: it keeps about a quarter of the history (at most `keep_chars`)
    and asks for the rest to be about half, whatever `trigger_chars` says. If
-   the summary fails, this hook leaves the request unchanged.
+   the summary fails, this hook leaves the request unchanged. When percentage
+   compaction is enabled and the assembled request exceeds its estimated
+   budget, the plugin also runs the recovery hooks once before sending.
 4. **Not adopted:** an `auto` switch (mounting the plugin is the switch), a
    token `buffer` (there is no token count; usage reported by providers
    arrives after the request), and `manual` compaction (a frontend command,

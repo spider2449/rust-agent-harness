@@ -209,6 +209,190 @@ async fn loop_plan_ends_a_step_without_tools_once_its_rounds_are_used_up() {
 }
 
 #[tokio::test]
+async fn both_loops_stop_repeated_tool_results_and_allow_progress() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use rah_api::{
+        CancellationToken, MountOptions, Plugin, PluginError, PluginManifest, Scope, async_trait,
+        model::{MODEL, ModelError, ModelProvider, ModelStream},
+        tools::{Tool, ToolContext, ToolError, provide_tools},
+    };
+    use rah_protocol::{
+        ContextItem, ModelEvent, ModelRequest, PermissionLevel, ToolContent, ToolDefinition,
+        ToolName, ToolOutput,
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum Pattern {
+        Error,
+        Stable,
+        Alternating,
+        ChangedArguments,
+        ChangedOutput,
+        Uncertain,
+    }
+
+    struct Probe {
+        pattern: Pattern,
+        executions: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Tool for Probe {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: ToolName::new("test.loop_probe"),
+                description: "A deterministic loop test tool".into(),
+                input_schema: json!({"type":"object"}),
+                permission: if matches!(self.pattern, Pattern::Uncertain) {
+                    PermissionLevel::Write
+                } else {
+                    PermissionLevel::None
+                },
+            }
+        }
+
+        async fn call(&self, args: Value, _: ToolContext) -> Result<ToolOutput, ToolError> {
+            let runs = self.executions.fetch_add(1, Ordering::SeqCst) + 1;
+            let output = match self.pattern {
+                Pattern::Uncertain => return Err(ToolError::Execution("unknown effect".into())),
+                Pattern::Error | Pattern::Alternating => {
+                    return Err(ToolError::InvalidInput("same failure".into()));
+                }
+                Pattern::ChangedArguments if args["variant"] == 0 => {
+                    return Err(ToolError::InvalidInput("try a different argument".into()));
+                }
+                Pattern::ChangedOutput => runs.to_string(),
+                _ => "same output".into(),
+            };
+            Ok(ToolOutput {
+                content: vec![ToolContent::Text(output)],
+                is_error: false,
+            })
+        }
+    }
+
+    struct LoopFixture(PluginManifest, Arc<Probe>);
+
+    #[async_trait]
+    impl Plugin for LoopFixture {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+
+        async fn apply(&self, scope: &mut Scope) -> Result<(), PluginError> {
+            scope.provide(MODEL, self.1.clone() as Arc<dyn ModelProvider>)?;
+            provide_tools(scope, vec![self.1.clone()])?;
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for Probe {
+        async fn stream(
+            &self,
+            request: ModelRequest,
+            _: CancellationToken,
+        ) -> Result<ModelStream, ModelError> {
+            let has_note = |needle: &str| {
+                request.items.iter().any(
+                    |item| matches!(item, ContextItem::System { text } if text.contains(needle)),
+                )
+            };
+            let runs = self.executions.load(Ordering::SeqCst);
+            let event = if request.tools.is_empty() {
+                let text = if has_note("Before acting, write a short numbered plan") {
+                    "1. Run the probe\n2. Report the result"
+                } else if has_note("may have taken effect") {
+                    "stopped after uncertain effect"
+                } else {
+                    assert!(has_note("returned the same results for three rounds"));
+                    "stopped after repeated results"
+                };
+                ModelEvent::TextDelta { text: text.into() }
+            } else if matches!(self.pattern, Pattern::ChangedOutput) && runs == 6
+                || matches!(self.pattern, Pattern::ChangedArguments) && runs == 4
+            {
+                ModelEvent::TextDelta {
+                    text: "finished with progress".into(),
+                }
+            } else {
+                let variant = match self.pattern {
+                    Pattern::Alternating => runs % 2,
+                    Pattern::ChangedArguments => usize::from(runs >= 3),
+                    _ => 0,
+                };
+                ModelEvent::ToolCall {
+                    call_id: format!("probe-{runs}"),
+                    name: ToolName::new("test.loop_probe"),
+                    arguments: json!({"variant": variant}),
+                }
+            };
+            Ok(Box::pin(futures::stream::iter([
+                Ok(event),
+                Ok(ModelEvent::Completed),
+            ])))
+        }
+    }
+
+    for loop_kind in ["loop-react", "loop-plan"] {
+        for (pattern, expected_calls, expected_answer) in [
+            (Pattern::Error, 4, "stopped after repeated results"),
+            (Pattern::Stable, 4, "stopped after repeated results"),
+            (Pattern::Alternating, 5, "stopped after repeated results"),
+            (Pattern::ChangedArguments, 4, "finished with progress"),
+            (Pattern::ChangedOutput, 6, "finished with progress"),
+            (Pattern::Uncertain, 1, "stopped after uncertain effect"),
+        ] {
+            let dir = TempDir::new(&format!("tool-progress-{loop_kind}-{pattern:?}"));
+            let mut distribution = headless(&dir);
+            for spec in &mut distribution.plugin {
+                if spec.kind == "loop-react" {
+                    spec.kind = loop_kind.into();
+                }
+            }
+            distribution.set_config(
+                "policy-authority",
+                "decisions",
+                json!({"test.loop_probe": "allow"}),
+            );
+            let kernel = kernel(&distribution).await;
+            kernel.unmount(&"model-mock".into()).await.unwrap();
+            let probe = Arc::new(Probe {
+                pattern,
+                executions: AtomicUsize::new(0),
+            });
+            kernel
+                .mount(
+                    Arc::new(LoopFixture(
+                        PluginManifest::new("loop-fixture", "1").provides(["model", "tools"]),
+                        probe.clone(),
+                    )),
+                    MountOptions::default(),
+                )
+                .await
+                .unwrap();
+            let handle = kernel.handle();
+            let session = new_session(&handle).await;
+            let events = turn(&handle, &session, "Run the tool and report.").await;
+            assert_eq!(answer(&events), expected_answer, "{loop_kind} {pattern:?}");
+            assert_eq!(probe.executions.load(Ordering::SeqCst), expected_calls);
+            let history = entries(&handle, &session).await;
+            for kind in ["tool-call", "tool-result"] {
+                assert_eq!(
+                    history.iter().filter(|&&entry| entry == kind).count(),
+                    expected_calls,
+                    "{loop_kind} {pattern:?}: {history:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_large_catalog_sends_only_selected_tool_schemas() {
     use std::sync::{Arc, Mutex};
 

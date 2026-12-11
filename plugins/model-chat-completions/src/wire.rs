@@ -325,8 +325,12 @@ impl Response {
         if !chunk.is_object() {
             return Err(E::Protocol);
         }
-        if chunk.get("error").is_some_and(|error| !error.is_null()) {
-            return Err(E::Api);
+        if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
+            return Err(if rah_api::model::is_context_overflow(&error.to_string()) {
+                E::ContextOverflow
+            } else {
+                E::Api
+            });
         }
         self.rejected_tool_calls |= chunk["strata_rejected_tool_calls"]
             .as_array()

@@ -123,6 +123,8 @@ without a runtime capacity, RAH also checks the model's llama.cpp `/props`
 without requesting a model load. If neither source reports a capacity, the
 status bar shows that the automatic limit is unknown. When input usage and
 capacity are available, the bar also shows the latest request's percentage.
+When a request starts or retries, the display waits for its own usage. If the
+provider rejects the request without returning usage, only the limit is shown.
 The setting does not change the server's context window.
 Chat Completions also uses the capacity and the affected request's token counts
 to distinguish context exhaustion during generation from a reply that reached
@@ -583,13 +585,15 @@ conversation with the model once it passes `trigger_chars`, keeping the
 newest `keep_chars`. To trigger at a percentage of the model's context window,
 enter a whole number from 1 to 100 in **Settings → Features & display →
 Compact at context usage (%)**, or set `trigger_percent` in the
-`context-compact` plugin configuration. RAH estimates usage at four UTF-8 bytes
-per token and counts the history, system messages, and tool definitions
-present when compaction runs. It prefers the manually configured model window
-and can also use the provider's detected window. The percentage can reduce
-the amount of recent history kept. An empty field or unknown window uses
-`trigger_chars`. Summaries are cached in `storage` and reused; the session
-log is never changed. When a provider says a request does not fit,
+`context-compact` plugin configuration. RAH estimates usage at two UTF-8 bytes
+per token. A final check includes system messages, message framing, and the
+tool definitions selected for the request. It budgets tool output at one byte
+per token and can shorten large results before sending. Provider templates
+and tokenizers determine the actual count. Compaction prefers the manually
+configured model window and can also use the provider's detected window.
+The percentage can reduce the amount of recent history kept. An empty field
+or unknown window uses `trigger_chars`. RAH caches summaries in `storage`
+for reuse and keeps the complete session log. When a provider says a request does not fit,
 `context-compact` can summarize more and `context-default` can narrow the
 history and shorten tool results, including results from the current turn.
 This also applies when Chat Completions reports a truncated generation whose
@@ -604,6 +608,12 @@ These settings also govern interrupted llama.cpp and Chat Completions
 responses. The loop retains the completed tool results and discards the
 interrupted attempt's partial response. Chat Completions can retry an invalid
 tool-call response once with an instruction to use the declared function names.
+
+Both built-in loops stop offering tools after three consecutive rounds that
+only repeat previously seen calls with the same results. They ask the model
+to answer from the work already done. Changed arguments or results count as
+progress. If a call may have changed external state, a repeat of that
+uncertain call within the turn is skipped and the loop asks for a final answer.
 
 The `instructions` feature (`context-instructions`, ADR 0061) gives the model
 the workspace root's `AGENTS.md` on every request. `names` changes the file

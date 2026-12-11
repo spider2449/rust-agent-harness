@@ -1143,6 +1143,8 @@ async fn busy_statuses_are_unavailable_and_carry_retry_after() {
 
 #[tokio::test]
 async fn a_request_that_does_not_fit_is_a_context_overflow() {
+    let message = "request exceeds the context window: prompt (236079 tokens) leaves no room to answer in the context (131072); requests are never truncated";
+    let overflow = json!({"error": {"message": message}});
     let server = Server::new(vec![
         Reply::Body(
             400,
@@ -1152,19 +1154,30 @@ async fn a_request_that_does_not_fit_is_a_context_overflow() {
             400,
             r#"{"error":{"type":"exceed_context_size_error","message":"the request exceeds the available context size"}}"#,
         ),
+        Reply::Json(400, overflow.clone()),
+        Reply::Json(500, overflow.clone()),
+        Reply::Sse(frames(&[overflow])),
+        Reply::Limited(500),
         Reply::Body(422, r#"{"error":{"message":"unknown field"}}"#),
     ])
     .await;
     let model = model(settings(&server, Some("m")));
     let mut errors = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..7 {
         errors.push(
             collect(&model, request(user("x"), vec![]))
                 .await
                 .unwrap_err(),
         );
     }
-    assert!(matches!(&errors[0], ModelError::ContextOverflow(m) if !m.contains("65536")));
-    assert!(matches!(&errors[1], ModelError::ContextOverflow(_)));
-    assert!(matches!(&errors[2], ModelError::Rejected(m) if m.contains("422")));
+    for error in &errors[..5] {
+        assert!(
+            matches!(error, ModelError::ContextOverflow(m) if !m.contains("65536") && !m.contains("236079")),
+            "{error:?}"
+        );
+    }
+    assert!(
+        matches!(&errors[5], ModelError::Unavailable { retry_after: Some(delay), .. } if delay.as_secs() == 7)
+    );
+    assert!(matches!(&errors[6], ModelError::Rejected(m) if m.contains("422")));
 }
