@@ -3407,20 +3407,51 @@ function report(error) {
   pluginMessage(error.message, true);
 }
 
-// Help: the documentation built into the server (`/api/docs`) and, last in
-// the list, the slash commands. Documents are loaded when first shown.
+// Help loads built-in documents on demand. Slash commands share the composer's list.
 const HELP_COMMANDS = "commands";
-const help = { docs: null, current: null, loaded: new Map() };
+const HELP_GROUPS = [
+  ["Using RAH", ["overview", HELP_COMMANDS, "configuration", "known-issues"]],
+  ["Integrations", ["mcp-servers", "process-plugins", "wasm-plugins", "harness2"]],
+  ["Reference", ["security", "architecture"]],
+];
+const helpCompact = window.matchMedia("(max-width: 58rem)");
+const help = { docs: null, current: null, loaded: new Map(), request: 0, headings: new Map() };
 
-// The anchor a heading gets on the usual Markdown hosts.
 function headingAnchor(text) {
   return text.trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, "").replace(/\s/g, "-");
 }
 
 function helpScroll(anchor) {
-  const heading = [...$("help-body").querySelectorAll("h1, h2, h3, h4, h5, h6")]
-    .find((candidate) => headingAnchor(candidate.textContent) === anchor);
-  if (heading) heading.scrollIntoView({ block: "start" });
+  const heading = help.headings.get(anchor);
+  if (!heading) return false;
+  heading.scrollIntoView({ block: "start", inline: "nearest" });
+  heading.focus({ preventScroll: true });
+  return true;
+}
+
+function renderHelpOutline() {
+  const sections = $("help-sections");
+  const links = [];
+  help.headings.clear();
+  for (const heading of $("help-article").querySelectorAll("h1, h2, h3, h4, h5, h6")) {
+    const base = headingAnchor(heading.textContent);
+    let anchor = base;
+    for (let suffix = 1; help.headings.has(anchor); suffix += 1) anchor = `${base}-${suffix}`;
+    help.headings.set(anchor, heading);
+    heading.tabIndex = -1;
+    if (heading.tagName !== "H2" && heading.tagName !== "H3") continue;
+    const button = el("button", "", heading.textContent);
+    button.type = "button";
+    button.classList.toggle("help-subsection", heading.tagName === "H3");
+    button.addEventListener("click", () => {
+      if (helpCompact.matches) $("help-outline").open = false;
+      helpScroll(anchor);
+    });
+    links.push(button);
+  }
+  sections.replaceChildren(...links);
+  sections.scrollTop = 0;
+  $("help-outline").hidden = links.length === 0;
 }
 
 function decoded(text) {
@@ -3446,75 +3477,146 @@ function helpLink(url) {
   if (target.host !== "docs.invalid") return null;
   const path = decoded(target.pathname.slice(1));
   const doc = help.docs.find((candidate) => candidate.path === path);
-  return doc ? () => showHelp(doc.id, decoded(target.hash.slice(1))) : null;
+  return doc ? () => showHelp(doc.id, decoded(target.hash.slice(1)), true) : null;
 }
 
 function helpCommands() {
-  const list = el("dl");
+  const list = el("dl", "help-commands");
   for (const command of SLASH_COMMANDS) {
+    const row = el("div");
     const usage = el("dt");
     usage.append(el("code", "", command.usage));
-    list.append(usage, el("dd", "", command.help));
+    row.append(usage, el("dd", "", command.help));
+    list.append(row);
   }
+  const intro = el("p", "", "Type ");
+  intro.append(el("kbd", "", "/"), " in the message box to list commands. Press ",
+    el("kbd", "", "Tab"), " or ", el("kbd", "", "Enter"), " to complete the selected command.");
   const page = document.createDocumentFragment();
   page.append(
-    el("h1", "", "Commands"),
-    el("p", "", "Type these in the message box. Typing / lists them; Tab or Enter completes one."),
+    el("h1", "", "Slash commands"),
+    intro,
     list,
   );
   return page;
 }
 
-async function showHelp(id, anchor) {
+function helpStatus(message = "") {
+  const status = $("help-status");
+  status.textContent = message;
+  status.hidden = !message;
+}
+
+function filterHelpTopics() {
+  const terms = $("help-search").value.trim().toLowerCase().split(/\s+/);
+  let found = false;
+  for (const group of $("help-nav").children) {
+    const buttons = [...group.querySelectorAll("button")];
+    for (const button of buttons) {
+      const text = button.textContent.toLowerCase();
+      button.hidden = !terms.every((term) => text.includes(term));
+    }
+    group.hidden = buttons.every((button) => button.hidden);
+    found ||= !group.hidden;
+  }
+  $("help-no-topics").hidden = found;
+}
+
+function renderHelpTopics() {
+  const docs = new Map(help.docs.map((doc) => [doc.id, doc]));
+  docs.set(HELP_COMMANDS, { id: HELP_COMMANDS, title: "Slash commands" });
+  const groups = [];
+  const addGroup = (label, entries) => {
+    if (!entries.length) return;
+    const group = el("div", "help-topic-group");
+    group.append(el("p", "help-group-title", label));
+    for (const doc of entries) {
+      const button = el("button", "", doc.title);
+      button.type = "button";
+      button.dataset.doc = doc.id;
+      button.addEventListener("click", () => {
+        if (helpCompact.matches) $("help-topics").open = false;
+        showHelp(doc.id, "", helpCompact.matches);
+      });
+      group.append(button);
+    }
+    groups.push(group);
+  };
+  for (const [label, ids] of HELP_GROUPS) {
+    addGroup(label, ids.map((id) => docs.get(id)).filter(Boolean));
+    for (const id of ids) docs.delete(id);
+  }
+  addGroup("More topics", [...docs.values()]);
+  $("help-nav").replaceChildren(...groups);
+  filterHelpTopics();
+}
+
+async function showHelp(id, anchor, focusArticle = false) {
+  const request = ++help.request;
   help.current = id;
-  for (const button of $("help-nav").children) {
+  for (const button of $("help-nav").querySelectorAll("button")) {
     const current = button.dataset.doc === id;
-    button.classList.toggle("current", current);
     if (current) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   }
   const body = $("help-body");
+  const article = $("help-article");
+  article.replaceChildren();
+  renderHelpOutline();
+  body.scrollTop = 0;
+  helpStatus();
+  if (focusArticle) body.focus({ preventScroll: true });
   if (id === HELP_COMMANDS) {
-    body.replaceChildren(helpCommands());
+    article.append(helpCommands());
   } else {
     let doc = help.loaded.get(id);
     if (!doc) {
+      helpStatus("Loading article…");
       try {
         doc = await api(`/docs/${encodeURIComponent(id)}`);
       } catch (error) {
-        if (help.current === id) body.replaceChildren(el("p", "", error.message));
+        if (help.request === request) helpStatus(error.message);
         return;
       }
       help.loaded.set(id, doc);
     }
-    // Another document was chosen meanwhile.
-    if (help.current !== id) return;
-    body.replaceChildren(Markdown.render(doc.markdown, { breaks: false, link: helpLink }));
+    if (help.request !== request) return;
+    // The README uses raw HTML for its GitHub logo. Help already has an app header.
+    const markdown = id === "overview"
+      ? doc.markdown.replace(/^<img src="plugins\/frontend-web\/assets\/logo\.svg"[^\n]*\n/m, "")
+      : doc.markdown;
+    article.append(Markdown.render(markdown, { breaks: false, link: helpLink }));
   }
-  if (anchor) helpScroll(anchor);
-  else body.scrollTop = 0;
+  helpStatus();
+  renderHelpOutline();
+  if (anchor && $("help-dialog").open) helpScroll(anchor);
 }
 
 // Opens Help on `id`, else on the document shown last, else on the first.
 async function openHelp(id) {
-  $("help-dialog").showModal();
+  const dialog = $("help-dialog");
+  if (!dialog.open) {
+    $("help-search").value = "";
+    $("help-topics").open = !helpCompact.matches;
+    $("help-outline").open = !helpCompact.matches;
+    if (help.docs) filterHelpTopics();
+    dialog.showModal();
+  }
   if (!help.docs) {
+    const request = ++help.request;
+    helpStatus("Loading topics…");
     let docs;
     try {
       docs = await api("/docs");
     } catch (error) {
-      $("help-body").replaceChildren(el("p", "", error.message));
+      if (help.request !== request) return;
+      if (id === HELP_COMMANDS) return showHelp(id);
+      helpStatus(error.message);
       return;
     }
+    if (help.request !== request) return;
     help.docs = docs;
-    const entries = [...docs, { id: HELP_COMMANDS, title: "Commands" }];
-    $("help-nav").replaceChildren(...entries.map((doc) => {
-      const button = el("button", "", doc.title);
-      button.type = "button";
-      button.dataset.doc = doc.id;
-      button.addEventListener("click", () => showHelp(doc.id));
-      return button;
-    }));
+    renderHelpTopics();
   }
   await showHelp(id || help.current || help.docs[0]?.id || HELP_COMMANDS);
 }
@@ -3522,6 +3624,11 @@ async function openHelp(id) {
 function setupHelp() {
   $("open-help").addEventListener("click", () => openHelp());
   $("help-close").addEventListener("click", () => $("help-dialog").close());
+  $("help-search").addEventListener("input", filterHelpTopics);
+  helpCompact.addEventListener("change", () => {
+    $("help-topics").open = !helpCompact.matches;
+    $("help-outline").open = !helpCompact.matches;
+  });
 }
 
 async function manage(path, method, body) {

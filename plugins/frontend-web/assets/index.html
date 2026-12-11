@@ -283,13 +283,27 @@
     <div id="side-question-answer" class="md" tabindex="0" hidden></div>
   </dialog>
   <dialog id="help-dialog" class="dialog help" aria-labelledby="help-title">
-    <div class="dialog-head">
+    <div class="dialog-head help-head">
       <h2 id="help-title">Help</h2>
-      <button id="help-close" type="button" class="ghost" data-icon="close" title="Close help" aria-label="Close help">Close</button>
+      <button id="help-close" type="button" class="ghost" data-icon="close" title="Close help" aria-label="Close help" autofocus>Close</button>
     </div>
     <div class="help-layout">
-      <nav id="help-nav" class="help-nav" aria-label="Documents"></nav>
-      <div id="help-body" class="help-body md" tabindex="0"></div>
+      <details id="help-topics" class="help-topics" open>
+        <summary>Topics</summary>
+        <div class="help-topic-list">
+          <input id="help-search" type="search" placeholder="Filter topics…" aria-label="Filter help topics" aria-controls="help-nav" />
+          <nav id="help-nav" class="help-nav" aria-label="Help topics"></nav>
+          <p id="help-no-topics" class="help-status" role="status" hidden>No matching topics.</p>
+        </div>
+      </details>
+      <details id="help-outline" class="help-outline" hidden>
+        <summary>On this page</summary>
+        <nav id="help-sections" aria-label="On this page"></nav>
+      </details>
+      <div id="help-body" class="help-body" role="region" aria-label="Help article" tabindex="0">
+        <p id="help-status" class="help-status" role="status" hidden></p>
+        <article id="help-article" class="help-article md"></article>
+      </div>
     </div>
   </dialog>
   <script src="/highlight.js"></script>

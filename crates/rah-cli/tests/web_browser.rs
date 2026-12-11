@@ -468,6 +468,91 @@ async fn start(name: &str) -> Web {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn help_filters_topics_and_navigates_sections_at_both_widths() {
+    let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
+        eprintln!("skipped: set RAH_TEST_BROWSER to run this test");
+        return;
+    };
+    let _one = ONE_BROWSER.lock().await;
+    let web = start("web-help").await;
+    let browser = Browser::launch(PathBuf::from(program), "web-help");
+    let mut page = browser.page().await;
+    page.call("Page.navigate", json!({ "url": web.url })).await;
+    page.wait("the page to connect", "connected()").await;
+    page.eval("byId('new-session').click(); true").await;
+    page.wait("the composer to become available", "!byId('send').disabled")
+        .await;
+    page.eval("byId('open-help').click(); true").await;
+    page.wait(
+        "the overview article and outline",
+        "byId('help-article').querySelector('h1')?.textContent.includes('Rust Agent Harness') && byId('help-sections').childElementCount > 0",
+    )
+    .await;
+    assert_eq!(
+        page.eval("!byId('help-article').textContent.includes('<img src=')")
+            .await,
+        true
+    );
+    assert_eq!(
+        page.eval("byId('help-sections').querySelector('button').click(); document.activeElement.textContent").await,
+        "Quick start"
+    );
+    page.eval("[...byId('help-article').querySelectorAll('a')].find(a => a.textContent === 'CMD and PowerShell permissions').click(); true").await;
+    page.wait(
+        "the linked configuration section",
+        "document.activeElement.matches('#help-article h3') && document.activeElement.textContent === 'CMD and PowerShell permissions'",
+    )
+    .await;
+    assert_eq!(page.eval("byId('help-body').scrollTop > 0").await, true);
+    page.screenshot("help-desktop").await;
+
+    assert_eq!(
+        page.eval("const filter = byId('help-search'); filter.value = 'mcp'; filter.dispatchEvent(new Event('input')); [...byId('help-nav').querySelectorAll('button:not([hidden])')].map(b => b.textContent)").await,
+        json!(["MCP servers"])
+    );
+    assert_eq!(
+        page.eval("filter.value = 'no such topic'; filter.dispatchEvent(new Event('input')); !byId('help-no-topics').hidden").await,
+        true
+    );
+
+    page.call(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 390, "height": 740, "deviceScaleFactor": 1, "mobile": false }),
+    )
+    .await;
+    page.wait(
+        "collapsed navigation on a narrow window",
+        "!byId('help-topics').open && !byId('help-outline').open",
+    )
+    .await;
+    page.eval("byId('help-close').click(); byId('open-help').click(); true")
+        .await;
+    assert_eq!(
+        page.eval("filter.value === '' && !byId('help-topics').open")
+            .await,
+        true
+    );
+    assert_eq!(
+        page.eval("byId('help-topics').querySelector('summary').click(); byId('help-nav').querySelector('[data-doc=commands]').click(); !byId('help-topics').open && document.activeElement.id === 'help-body'").await,
+        true
+    );
+    assert_eq!(
+        page.eval("byId('help-article').querySelectorAll('dt').length === SLASH_COMMANDS.length && byId('help-outline').hidden && byId('help-body').scrollWidth === byId('help-body').clientWidth").await,
+        true
+    );
+    page.screenshot("help-narrow").await;
+    page.eval("byId('help-close').click(); true").await;
+    page.send_message("/help").await;
+    page.wait(
+        "slash Help opens the command reference",
+        "byId('help-dialog').open && byId('help-article').querySelector('h1')?.textContent === 'Slash commands'",
+    )
+    .await;
+    let errors = page.errors();
+    assert!(errors.is_empty(), "page errors: {errors:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn lsp_status_coexists_with_graphify_and_opens_live_details() {
     let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
         eprintln!("skipped: set RAH_TEST_BROWSER to run this test");
