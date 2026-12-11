@@ -269,7 +269,7 @@ pub const PRESETS: [Preset; 6] = [
 const POLICY_TEMPLATE: &str = r#"
 [[plugin]]
 use = "policy-authority"
-config = { {LEVEL_RULES}, tools = { echo = "none", "fs.*" = "read", "repo.*" = "read", "repo.create-file" = "write", "repo.edit-files" = "write", "repo.patch" = "write", "repo.delete-file" = "write", "repo.move-file" = "write", "repo.commit" = "execute", "memory.*" = "write", "shell.exec" = "execute", "tools.select" = "read" } }
+config = { {LEVEL_RULES}, tools = { echo = "none", "fs.*" = "read", "repo.*" = "read", "repo.create-file" = "write", "repo.edit-files" = "write", "repo.patch" = "write", "repo.delete-file" = "write", "repo.move-file" = "write", "repo.commit" = "execute", "memory.*" = "write", "memory.list" = "read", "shell.exec" = "execute", "tools.select" = "read" } }
 "#;
 
 /// Program execution, mounted only by the guarded presets: the policy asks

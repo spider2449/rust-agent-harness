@@ -25,19 +25,18 @@
 //!   paired, and the complete results stay in the session log.
 //! - `tool_catalog_bytes`: Above this catalog size, the model selects full
 //!   tool schemas with `tools.select`. Zero disables selection.
-//! - Memory notes, injected after the system prompt (at most
-//!   `max_memory_bytes`, read on every request). With memory the plugin also
-//!   provides `memory.remember {note}` (`write` permission), which appends one
-//!   line. Either `memory_dir`: one file per workspace in that directory,
-//!   chosen on every request from the `sandbox` service's root (so a project
-//!   keeps its own notes, and switching the workspace switches them), or
-//!   `memory_file`: one file for everything.
+//! - Global and project memory, injected after the system prompt within
+//!   `max_memory_bytes`. A new conversation starts with the project's notes;
+//!   later turns receive project notes matching the current user input.
+//!   `memory.remember` and `memory.forget` edit one scope, and `memory.list`
+//!   searches stored notes. `memory_dir` enables project memory and defaults
+//!   the global file to `global.md` in that directory. `memory_file` can set
+//!   a different global path or enable global memory on its own.
 //!
 //! Configuration (all optional): `{ "system": "...", "environment": true,
 //! "max_items": 200,
 //! "max_chars": 200000, "memory_dir": ".rah/memory",
-//! "max_memory_bytes": 16384 }`, or `"memory_file": ".rah/memory.md"`
-//! instead of `memory_dir`.
+//! "max_memory_bytes": 16384 }`.
 
 use std::{
     path::{Path, PathBuf},
@@ -46,20 +45,20 @@ use std::{
 };
 
 use rah_api::{
-    KernelHandle, Plugin, PluginError, PluginId, PluginManifest, Scope, async_trait,
+    Plugin, PluginError, PluginId, PluginManifest, Scope, async_trait,
     hooks::{ModelBeforeRequest, ModelOverflow},
     model::json_bytes,
     sandbox::SANDBOX,
-    tools::{TOOLS_SERVICE, Tool, ToolContext, ToolError, describe_image, provide_tools},
+    tools::{TOOLS_SERVICE, describe_image, provide_tools},
 };
-use rah_protocol::{
-    ContextItem, ModelRequest, PermissionLevel, ToolContent, ToolDefinition, ToolName, ToolOutput,
-};
+use rah_protocol::{ContextItem, ModelRequest, ToolContent, ToolOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::{io::AsyncWriteExt, sync::Mutex};
 
+mod memory;
 mod tool_selection;
+
+pub use memory::workspace_file_name;
 
 const DEFAULT_MAX_ITEMS: usize = 200;
 const DEFAULT_MAX_CHARS: usize = 200_000;
@@ -74,7 +73,8 @@ const TRUNCATED_RESULT: &str =
 /// charged for an image, not the size of its data.
 pub const IMAGE_CHARS: usize = 4_000;
 const DEFAULT_MAX_MEMORY_BYTES: u64 = 16 * 1024;
-const MAX_NOTE_CHARS: usize = 1000;
+// Select project notes while the request still has the original turn history.
+const MEMORY_PRIORITY: i32 = 20;
 
 /// The system prompt when neither `system` nor `system_file` is set: how an
 /// agent works, written for small local models as much as for large ones.
@@ -115,7 +115,6 @@ pub struct ContextConfig {
     pub tool_catalog_bytes: Option<usize>,
 }
 
-const BOTH_MEMORY_LOCATIONS: &str = "set either `memory_file` or `memory_dir`, not both";
 const BOTH_SYSTEM_PROMPTS: &str = "set either `system` or `system_file`, not both";
 
 #[async_trait]
@@ -126,9 +125,6 @@ impl Plugin for ContextPlugin {
 
     fn check_config(&self, config: &serde_json::Value) -> Result<(), PluginError> {
         let config: ContextConfig = rah_api::config::parse(config)?;
-        if config.memory_file.is_some() && config.memory_dir.is_some() {
-            return Err(BOTH_MEMORY_LOCATIONS.into());
-        }
         if config.system.is_some() && config.system_file.is_some() {
             return Err(BOTH_SYSTEM_PROMPTS.into());
         }
@@ -141,24 +137,12 @@ impl Plugin for ContextPlugin {
             max_items: config.max_items.unwrap_or(DEFAULT_MAX_ITEMS).max(1),
             max_chars: config.max_chars.unwrap_or(DEFAULT_MAX_CHARS).max(1),
         };
-        let location = match (config.memory_file.clone(), config.memory_dir.clone()) {
-            (Some(_), Some(_)) => {
-                return Err(BOTH_MEMORY_LOCATIONS.into());
-            }
-            (Some(path), None) => Some(Location::File(path)),
-            (None, Some(dir)) => Some(Location::PerWorkspace {
-                dir,
-                kernel: scope.kernel(),
-            }),
-            (None, None) => None,
-        };
-        let memory = location.map(|location| {
-            Arc::new(Memory {
-                location,
-                max_bytes: config.max_memory_bytes.unwrap_or(DEFAULT_MAX_MEMORY_BYTES),
-                write: Mutex::new(()),
-            })
-        });
+        let memory = memory::Memory::new(
+            config.memory_file,
+            config.memory_dir,
+            scope.kernel(),
+            config.max_memory_bytes.unwrap_or(DEFAULT_MAX_MEMORY_BYTES),
+        );
         let system = match (&config.system, &config.system_file) {
             (Some(_), Some(_)) => return Err(BOTH_SYSTEM_PROMPTS.into()),
             (Some(system), None) => Some(system.clone()),
@@ -179,9 +163,21 @@ impl Plugin for ContextPlugin {
                 request
             });
         }
-        let reader = memory.clone();
+        if let Some(reader) = memory.clone() {
+            scope.hook_waterfall::<ModelBeforeRequest, _, _>(
+                MEMORY_PRIORITY,
+                move |mut request| {
+                    let reader = reader.clone();
+                    async move {
+                        if let Some(notes) = reader.prompt(&request.items).await {
+                            request.items.insert(0, memory::system_item(&notes));
+                        }
+                        request
+                    }
+                },
+            );
+        }
         scope.hook_waterfall::<ModelBeforeRequest, _, _>(0, move |request| {
-            let reader = reader.clone();
             let system = if environment {
                 let workspace = kernel.get(SANDBOX).and_then(|sandbox| sandbox.root());
                 let shell = request
@@ -198,21 +194,12 @@ impl Plugin for ContextPlugin {
             } else {
                 system.clone()
             };
-            async move {
-                let notes = match &reader {
-                    Some(memory) => memory.read().await,
-                    None => None,
-                };
-                shape(request, system.as_deref(), notes.as_deref(), window)
-            }
+            async move { shape(request, system.as_deref(), None, window) }
         });
         scope.hook_waterfall::<ModelOverflow, _, _>(0, move |request| async move {
             shrink_for_overflow(request, window)
         });
-        let mut tools: Vec<Arc<dyn Tool>> = match memory {
-            Some(memory) => vec![Arc::new(Remember(memory))],
-            None => Vec::new(),
-        };
+        let mut tools = memory.map_or_else(Vec::new, memory::Memory::tools);
         if tool_catalog_bytes > 0 {
             tools.push(Arc::new(tool_selection::SelectTools(scope.kernel())));
         }
@@ -472,9 +459,7 @@ pub fn shape(
     }
     items.append(&mut leading);
     if let Some(notes) = notes.filter(|text| !text.trim().is_empty()) {
-        items.push(ContextItem::System {
-            text: format!("Notes saved with memory.remember:\n{}", notes.trim_end()),
-        });
+        items.push(memory::system_item(notes));
     }
     if start > 0 {
         items.push(ContextItem::System {
@@ -487,6 +472,7 @@ pub fn shape(
 }
 
 fn shrink_for_overflow(mut request: ModelRequest, window: Window) -> ModelRequest {
+    request.items.retain(|item| !memory::is_system_item(item));
     let history_bytes: usize = request
         .items
         .iter()
@@ -553,156 +539,6 @@ fn shorten_tool_result(output: &mut ToolOutput, mut remaining: usize) -> usize {
     }
     output.content = retained;
     budget - remaining
-}
-
-/// Where memory notes live.
-enum Location {
-    File(PathBuf),
-    /// One file per workspace in `dir`, named after the sandbox root.
-    PerWorkspace {
-        dir: PathBuf,
-        kernel: KernelHandle,
-    },
-}
-
-struct Memory {
-    location: Location,
-    max_bytes: u64,
-    /// Serializes appends.
-    write: Mutex<()>,
-}
-
-/// The memory file name for a workspace: its folder name (made safe) and a
-/// hash of its path, so two folders with one name stay apart. Windows paths
-/// ignore case.
-pub fn workspace_file_name(root: &Path) -> String {
-    let path = root.display().to_string();
-    let key = if cfg!(windows) {
-        path.to_lowercase()
-    } else {
-        path.clone()
-    };
-    // FNV-1a: stable across runs and platforms, unlike the std hasher.
-    let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    });
-    let name: String = root
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(40)
-        .collect();
-    let name = if name.is_empty() { "workspace" } else { &name };
-    format!("{name}-{:08x}.md", hash >> 32)
-}
-
-impl Memory {
-    /// The file for the current workspace.
-    fn path(&self) -> PathBuf {
-        match &self.location {
-            Location::File(path) => path.clone(),
-            Location::PerWorkspace { dir, kernel } => {
-                match kernel.get(SANDBOX).and_then(|sandbox| sandbox.root()) {
-                    Some(root) => dir.join(workspace_file_name(&root)),
-                    None => dir.join("default.md"),
-                }
-            }
-        }
-    }
-
-    /// The newest `max_bytes` of the file, if it exists.
-    async fn read(&self) -> Option<String> {
-        let bytes = tokio::fs::read(self.path()).await.ok()?;
-        let keep = (self.max_bytes as usize).min(bytes.len());
-        let tail = &bytes[bytes.len() - keep..];
-        // Start at a line boundary when the head was cut.
-        let tail = if keep < bytes.len() {
-            tail.iter()
-                .position(|b| *b == b'\n')
-                .map_or(tail, |at| &tail[at + 1..])
-        } else {
-            tail
-        };
-        Some(String::from_utf8_lossy(tail).into_owned())
-    }
-}
-
-/// `memory.remember {note}`: appends one line to the memory file.
-struct Remember(Arc<Memory>);
-
-#[async_trait]
-impl Tool for Remember {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: ToolName::new("memory.remember"),
-            description: match self.0.location {
-                Location::File(_) => {
-                    "Saves a short note that will be shown at the start of later requests, \
-                     also in new sessions. Keep it to one or two sentences (at most 1000 \
-                     characters); longer notes are rejected, so save one fact per note."
-                }
-                Location::PerWorkspace { .. } => {
-                    "Saves a short note about this project that will be shown at the start of \
-                     later requests in this workspace, also in new sessions. Keep it to one or \
-                     two sentences (at most 1000 characters); longer notes are rejected, so \
-                     save one fact per note."
-                }
-            }
-            .into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": { "note": { "type": "string", "minLength": 1, "maxLength": MAX_NOTE_CHARS } },
-                "required": ["note"],
-                "additionalProperties": false
-            }),
-            permission: PermissionLevel::Write,
-        }
-    }
-
-    async fn call(&self, input: Value, _cx: ToolContext) -> Result<ToolOutput, ToolError> {
-        let note = input
-            .get("note")
-            .and_then(Value::as_str)
-            .map(|note| note.split_whitespace().collect::<Vec<_>>().join(" "))
-            .filter(|note| !note.is_empty())
-            .ok_or_else(|| ToolError::InvalidInput("expected a non-empty string `note`".into()))?;
-        if note.chars().count() > MAX_NOTE_CHARS {
-            return Err(ToolError::InvalidInput(format!(
-                "a note has at most {MAX_NOTE_CHARS} characters"
-            )));
-        }
-        let _guard = self.0.write.lock().await;
-        let path = self.0.path();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|error| ToolError::NotStarted(format!("memory directory: {error}")))?;
-        }
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .await
-            .map_err(|error| ToolError::NotStarted(format!("memory file: {error}")))?;
-        file.write_all(format!("- {note}\n").as_bytes())
-            .await
-            .map_err(|error| ToolError::Execution(format!("memory file: {error}")))?;
-        file.flush()
-            .await
-            .map_err(|error| ToolError::Execution(format!("memory file: {error}")))?;
-        Ok(ToolOutput {
-            content: vec![ToolContent::Text("saved".into())],
-            is_error: false,
-        })
-    }
 }
 
 impl ContextPlugin {

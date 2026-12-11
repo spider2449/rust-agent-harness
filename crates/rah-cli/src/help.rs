@@ -61,15 +61,15 @@ pub fn fallback(kind: &str) -> Help {
             ),
             (
                 "memory_dir",
-                "Directory of memory notes, one file per workspace (relative to the data directory).",
+                "Project memory directory, one file per workspace. The default global file is global.md in this directory.",
             ),
             (
                 "memory_file",
-                "One memory file for everything, instead of `memory_dir`.",
+                "Global memory file. Set this alone for global-only memory or with memory_dir for both scopes.",
             ),
             (
                 "max_memory_bytes",
-                "Largest memory read into a request (16384).",
+                "Maximum bytes of global and project notes included in a request (16384). Zero disables automatic inclusion.",
             ),
         ],
         "context-instructions" => &[

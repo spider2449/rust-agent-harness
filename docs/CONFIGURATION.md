@@ -521,13 +521,46 @@ and the policy assignments to add to `rah.toml` by hand.
 
 ## Context and prompts
 
-`context-default` keeps a window of the newest history and memory notes per
-workspace (`~/.rah/memory/<folder>-<hash>.md`, extended with
-`memory.remember` after you approve). Without `system` or `system_file` it
+`context-default` keeps a window of the newest history. Without `system` or `system_file` it
 sends a built-in agent prompt and appends the operating system, workspace,
 date and how `shell.exec` runs programs
 ([ADR 0065](adr/0065-built-in-agent-prompt-and-environment.md));
 `system = ""` sends none and `environment = false` leaves the facts out.
+
+### Memory
+
+Ask the agent to remember, list, or forget a note. Specify whether it belongs
+to the current project or should apply to every workspace.
+
+- `memory.remember` takes `note` and an optional `scope` (`project` or `global`).
+  Save one durable fact or preference per note. Repeating the same note in
+  one scope has no effect.
+- `memory.list` takes an optional `scope`, `query`, `offset`, and `limit`.
+  It searches the stored notes, including those outside the prompt budget.
+- `memory.forget` takes the exact `note` text and an optional `scope`. It
+  removes matching copies in that scope. Existing session transcripts can
+  still contain text from earlier turns.
+
+The default scope is `project` when `memory_dir` is set, or `global` in a
+global-only configuration. Preset policy treats listing as a read and both
+edits as writes.
+
+The presets keep project notes in `~/.rah/memory/<folder>-<hash>.md`
+for the active workspace and share `~/.rah/memory/global.md` across
+workspaces. Set `memory_file` to customize the global path. Setting only
+`memory_file` enables global memory on its own.
+
+The first turn of a new session includes the active project's unique notes
+within the prompt budget. Later turns include project notes with terms
+from the current user input or guidance. Global notes are included on
+every turn, and a note saved in both places appears once. The combined
+`max_memory_bytes` budget defaults to 16,384 bytes, with global notes
+receiving space first and newer complete notes preferred within each scope.
+Set it to zero to manage notes without including them automatically.
+If the model reports a context overflow, the retry leaves out the automatic
+memory block to make room for the active turn.
+
+### Request size
 
 Presets use `tool_catalog_bytes = 24000` in `context-default`. When the
 serialized catalog exceeds that threshold, the request offers a name index

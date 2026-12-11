@@ -7,6 +7,7 @@ mod common;
 use common::{TempDir, headless, kernel, new_session, turn};
 use rah_api::{
     hooks::ModelBeforeRequest,
+    sandbox::SANDBOX,
     session::{SESSION, rebuild_context},
     storage::STORAGE,
 };
@@ -23,12 +24,20 @@ async fn long_sessions_are_summarized_before_the_window_applies() {
         id: None,
         config: json!({
             "trigger_chars": 600,
-            "keep_chars": 200,
+            "keep_chars": 30,
         }),
         bind: Default::default(),
     });
     let kernel = kernel(&distribution).await;
     let handle = kernel.handle();
+    let root = handle.get(SANDBOX).unwrap().root().unwrap();
+    let memory = dir.0.join("memory");
+    std::fs::create_dir_all(&memory).unwrap();
+    std::fs::write(
+        memory.join(rah_plugin_context_default::workspace_file_name(&root)),
+        "- rustfmt uses stable Rust\n- frontend snapshots live under fixtures\n",
+    )
+    .unwrap();
     let session = new_session(&handle).await;
     for index in 0..4 {
         turn(
@@ -42,7 +51,7 @@ async fn long_sessions_are_summarized_before_the_window_applies() {
     let mut items = rebuild_context(&records);
     let logged = items.len();
     items.push(ContextItem::User {
-        text: "next".into(),
+        text: "check rustfmt".into(),
     });
     let shaped = handle
         .waterfall::<ModelBeforeRequest>(ModelRequest {
@@ -65,6 +74,24 @@ async fn long_sessions_are_summarized_before_the_window_applies() {
     assert_eq!(summaries.len(), 1, "{shaped:#?}");
     // The summary came from the mounted model (model-mock).
     assert!(summaries[0].contains("[model-mock]"), "{}", summaries[0]);
+    // Only the current user item survives compaction. Memory selection still
+    // uses the original history to recognize this as a later turn.
+    assert_eq!(
+        shaped
+            .iter()
+            .filter(|item| matches!(item, ContextItem::User { .. }))
+            .count(),
+        1
+    );
+    let memory = shaped
+        .iter()
+        .find_map(|item| match item {
+            ContextItem::System { text } if text.starts_with("Saved memory ") => Some(text),
+            _ => None,
+        })
+        .unwrap();
+    assert!(memory.contains("rustfmt"));
+    assert!(!memory.contains("frontend snapshots"));
     // context-default saw the compacted history: nothing left to omit.
     assert!(
         !shaped.iter().any(|item| matches!(
@@ -77,7 +104,7 @@ async fn long_sessions_are_summarized_before_the_window_applies() {
     assert_eq!(
         shaped.last(),
         Some(&ContextItem::User {
-            text: "next".into()
+            text: "check rustfmt".into()
         })
     );
     // The log itself is unchanged.

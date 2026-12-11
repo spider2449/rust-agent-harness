@@ -24,7 +24,7 @@ async fn the_window_limits_the_model_context_but_not_the_log() {
 }
 
 #[tokio::test]
-async fn memory_notes_are_part_of_every_request() {
+async fn memory_notes_and_tools_follow_the_preset_policy() {
     let dir = TempDir::new("context-memory");
     // The presets keep one memory file per workspace, named after the
     // sandbox root (the workspace directory).
@@ -42,6 +42,17 @@ async fn memory_notes_are_part_of_every_request() {
     // Without an approver, saving a note (`write`, Ask under the preset
     // policy) is denied.
     let text = reply(&turn(&handle, &session, r#"/call memory.remember {"note":"x"}"#).await);
+    assert!(text.contains("no approver"), "{text}");
+    let text = reply(&turn(&handle, &session, r#"/call memory.list {}"#).await);
+    assert!(text.contains("the user likes tea"), "{text}");
+    let text = reply(
+        &turn(
+            &handle,
+            &session,
+            r#"/call memory.forget {"note":"the user likes tea"}"#,
+        )
+        .await,
+    );
     assert!(text.contains("no approver"), "{text}");
 }
 

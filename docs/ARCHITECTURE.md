@@ -176,10 +176,10 @@ Implemented:
   schemas above the preset's catalog size threshold. `tools.select` takes
   exact names from the index and applies to the current turn. The selection
   call and any later tool call go through the normal tool policy. The preset
-  also enables file-backed memory notes through `model.before_request`, plus
-  `memory.remember`; with
-  `memory_dir` one file per workspace, chosen from the sandbox root on every
-  request);
+  enables file-backed global and project notes through `model.before_request`
+  and the `memory.remember`, `memory.list` and `memory.forget` tools.
+  Project memory follows the sandbox root and uses the current user input
+  to select relevant notes after the first turn);
   `context-instructions` (opt-in, ADR 0061: the workspace root's
   `AGENTS.md` and configured instruction files, read on every request
   through `model.before_request`; `context-default` can also read its system

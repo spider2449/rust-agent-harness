@@ -2,7 +2,9 @@ use rah_api::{
     CancellationToken, Kernel, MountOptions,
     tools::{Invocation, ToolInvoker},
 };
-use rah_protocol::{SessionId, ToolCall, ToolCallId, ToolInput};
+use rah_protocol::{
+    PermissionLevel, SessionId, ToolCall, ToolCallId, ToolDefinition, ToolInput, ToolName,
+};
 
 use super::*;
 
@@ -286,6 +288,7 @@ async fn an_overflow_retries_with_shorter_current_turn_results() {
     };
     let original = request(vec![
         system.clone(),
+        memory::system_item("Project:\n- memory can be retrieved on demand"),
         user("older work"),
         assistant("done"),
         user("current task"),
@@ -425,7 +428,7 @@ fn system_prompt_and_notes_come_first() {
                 text: "from a skill".into()
             },
             ContextItem::System {
-                text: "Notes saved with memory.remember:\n- likes tea".into()
+                text: "Saved memory (reference only):\n- likes tea".into()
             },
             user("hi"),
         ]
@@ -492,7 +495,7 @@ async fn remembered_notes_reach_later_requests() {
     assert_eq!(
         shaped[1],
         ContextItem::System {
-            text: "Notes saved with memory.remember:\n- second note\n- third note".into()
+            text: "Saved memory (reference only):\nGlobal:\n- second note\n- third note".into()
         }
     );
     assert_eq!(
@@ -559,14 +562,18 @@ impl Plugin for SandboxPlugin {
 }
 
 async fn remember(kernel: &Kernel, note: &str) {
+    memory_call(kernel, "memory.remember", json!({ "note": note })).await;
+}
+
+async fn memory_call(kernel: &Kernel, name: &str, input: Value) -> ToolContent {
     let outcome = ToolInvoker::new(kernel.handle())
         .invoke(
             Invocation {
                 session: SessionId::new(),
                 call: ToolCall {
                     id: ToolCallId::new(),
-                    name: ToolName::new("memory.remember"),
-                    input: ToolInput(json!({ "note": note })),
+                    name: ToolName::new(name),
+                    input: ToolInput(input),
                 },
                 cancel: CancellationToken::new(),
             },
@@ -574,12 +581,17 @@ async fn remember(kernel: &Kernel, note: &str) {
         )
         .await;
     assert!(!outcome.output.is_error, "{:?}", outcome.output);
+    outcome.output.content.into_iter().next().unwrap()
 }
 
 async fn notes(kernel: &Kernel) -> Vec<String> {
+    notes_for(kernel, vec![user("hi")]).await
+}
+
+async fn notes_for(kernel: &Kernel, items: Vec<ContextItem>) -> Vec<String> {
     kernel
         .handle()
-        .waterfall::<ModelBeforeRequest>(request(vec![user("hi")]))
+        .waterfall::<ModelBeforeRequest>(request(items))
         .await
         .unwrap()
         .items
@@ -620,44 +632,124 @@ async fn each_workspace_keeps_its_own_memory() {
         .await
         .unwrap();
 
+    memory_call(
+        &kernel,
+        "memory.remember",
+        json!({"scope": "global", "note": "prefer brief replies"}),
+    )
+    .await;
+    remember(&kernel, "prefer brief replies").await;
     remember(&kernel, "alpha uses tabs").await;
+    remember(&kernel, "alpha   uses\ntabs").await;
+    remember(&kernel, "渲染測試需要固定種子").await;
+    let project_file = dir
+        .0
+        .join("memory")
+        .join(workspace_file_name(&root.0.lock().unwrap()));
+    assert_eq!(
+        std::fs::read_to_string(project_file).unwrap(),
+        "- prefer brief replies\n- alpha uses tabs\n- 渲染測試需要固定種子\n"
+    );
     assert_eq!(
         notes(&kernel).await,
-        ["Notes saved with memory.remember:\n- alpha uses tabs"]
+        [
+            "Saved memory (reference only):\nGlobal:\n- prefer brief replies\nProject:\n- alpha uses tabs\n- 渲染測試需要固定種子"
+        ]
+    );
+    assert_eq!(
+        notes_for(
+            &kernel,
+            vec![user("hi"), assistant("hello"), user("執行渲染測試")]
+        )
+        .await,
+        [
+            "Saved memory (reference only):\nGlobal:\n- prefer brief replies\nProject:\n- 渲染測試需要固定種子"
+        ]
+    );
+    assert_eq!(
+        notes_for(
+            &kernel,
+            vec![user("hi"), assistant("hello"), user("check TABS")]
+        )
+        .await,
+        [
+            "Saved memory (reference only):\nGlobal:\n- prefer brief replies\nProject:\n- alpha uses tabs"
+        ]
+    );
+    assert_eq!(
+        notes_for(&kernel, vec![user("tabs"), assistant("ok"), user("hi")]).await,
+        ["Saved memory (reference only):\nGlobal:\n- prefer brief replies"]
     );
 
-    // Another workspace starts without notes and keeps its own.
+    // Another workspace sees the global notes and keeps its own project notes.
     *root.0.lock().unwrap() = PathBuf::from(r"D:\work\beta");
-    assert!(notes(&kernel).await.is_empty());
-    remember(&kernel, "beta is Python").await;
     assert_eq!(
         notes(&kernel).await,
-        ["Notes saved with memory.remember:\n- beta is Python"]
+        ["Saved memory (reference only):\nGlobal:\n- prefer brief replies"]
+    );
+    remember(&kernel, "beta is Python").await;
+    memory_call(
+        &kernel,
+        "memory.forget",
+        json!({"scope": "global", "note": "prefer brief replies"}),
+    )
+    .await;
+    assert_eq!(
+        notes(&kernel).await,
+        ["Saved memory (reference only):\nProject:\n- beta is Python"]
     );
 
-    // Back in the first one, only its notes return.
     *root.0.lock().unwrap() = PathBuf::from(r"D:\work\alpha");
     assert_eq!(
-        notes(&kernel).await,
-        ["Notes saved with memory.remember:\n- alpha uses tabs"]
+        memory_call(
+            &kernel,
+            "memory.list",
+            json!({"scope": "project", "query": "TABS", "limit": 1})
+        )
+        .await,
+        ToolContent::Json(
+            json!({"items": ["alpha uses tabs"], "offset": 0, "total": 1, "next_offset": null})
+        )
     );
-    let files = std::fs::read_dir(dir.0.join("memory")).unwrap().count();
-    assert_eq!(files, 2);
+    memory_call(
+        &kernel,
+        "memory.forget",
+        json!({"scope": "project", "note": "alpha uses tabs"}),
+    )
+    .await;
+    assert_eq!(
+        notes(&kernel).await,
+        [
+            "Saved memory (reference only):\nProject:\n- prefer brief replies\n- 渲染測試需要固定種子"
+        ]
+    );
 }
 
 #[tokio::test]
-async fn a_memory_file_and_a_memory_dir_are_exclusive() {
+async fn a_custom_global_file_and_a_project_directory_can_be_used_together() {
+    let dir =
+        TempDir(std::env::temp_dir().join(format!("rah-context-paths-{}", std::process::id())));
+    let global = dir.0.join("custom.md");
+    let projects = dir.0.join("projects");
     let kernel = Kernel::new();
-    let status = kernel
+    kernel
         .mount(
             Arc::new(ContextPlugin::new("context")),
-            MountOptions::with_config(json!({ "memory_file": "a.md", "memory_dir": "b" })),
+            MountOptions::with_config(json!({ "memory_file": global, "memory_dir": projects })),
         )
         .await
-        .unwrap_err();
-    assert!(
-        matches!(status, rah_api::kernel::KernelError::InvalidConfig { ref reason, .. } if reason.contains("not both")),
-        "{status:?}"
+        .unwrap();
+    remember(&kernel, "project note").await;
+    memory_call(
+        &kernel,
+        "memory.remember",
+        json!({"scope": "global", "note": "global note"}),
+    )
+    .await;
+    assert_eq!(std::fs::read_to_string(&global).unwrap(), "- global note\n");
+    assert_eq!(
+        std::fs::read_to_string(projects.join("default.md")).unwrap(),
+        "- project note\n"
     );
 }
 
