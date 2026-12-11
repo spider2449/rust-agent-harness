@@ -64,3 +64,22 @@ no user application was started or stopped. Current desktop-window inspection
 remains unavailable as recorded in KNOWN_ISSUES.md. Existing unrelated work was
 preserved and no commit was made. Full workspace tests were not run. Suggested
 next check: open RAH normally and observe indexing for the selected workspace.
+
+### Installed Desktop verification (2026-12-11)
+
+Opened the installed RAH 0.45.52 Desktop executable with its bundled Graphify
+runtime and an isolated profile. The footer showed indexing progress and ready
+states, and clicking it opened the Graphify page. Adding an invalid Cargo
+manifest to the fixture showed the error icon and preserved the previous graph.
+
+Removing the manifest restored the last successful source fingerprint but left
+the original launcher reporting an error. The launcher now requires a successful
+refresh after failure, even when the fingerprint matches the last published
+graph. It keeps the previous artifact available while recovery runs. The new
+regression test reproduces the error and verifies that the next successful
+refresh clears it.
+
+Reran the same error and recovery sequence in the installed Desktop executable
+using the updated integration installed offline into the isolated profile. The
+footer and detail page returned to ready automatically. The normal profile still
+uses its previous launcher and needs an integration refresh to receive the fix.

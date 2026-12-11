@@ -1809,13 +1809,14 @@ async fn the_web_ui_works_in_a_real_browser() {
     page.eval(
         "window.confirm = () => true; byId('editor-kind').value = 'context-compact'; \
          byId('editor-kind').dispatchEvent(new Event('change')); \
-         byId('editor-example').click(); byId('editor-save').click(); true",
+         byId('editor-id').value = 'example-compaction'; \
+         byId('editor-example').click(); pluginMessage(''); byId('editor-save').click(); true",
     )
     .await;
     page.wait(
         "the refused example value",
         "shown(byId('plugin-message')) && byId('plugin-message').textContent.includes('<provider model id>') \
-         && shown(byId('editor')) && !rowOf('context-compact')",
+         && shown(byId('editor')) && !rowOf('example-compaction')",
     )
     .await;
     page.eval(
@@ -1880,8 +1881,10 @@ async fn the_web_ui_works_in_a_real_browser() {
     page.wait("the command menu", "shown(byId('slash-menu'))")
         .await;
     assert_eq!(
-        page.eval(&format!("{menu}.includes('/effort [level]')"))
-            .await,
+        page.eval(&format!(
+            "['/effort [level]', '/btw [question]'].every((command) => {menu}.includes(command))"
+        ))
+        .await,
         true
     );
     page.screenshot("slash-menu").await;

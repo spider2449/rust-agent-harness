@@ -12,5 +12,8 @@ No kernel, service contract, protocol, or dependency changes are required.
 
 Validate deferred recovery, deactivation cancellation and restore/retry with
 deterministic unit tests, run Desktop and pointer bridge tests, and build Desktop.
-Actual Chinese IME placement after title-bar activation still requires Windows
-manual validation.
+
+On 2026-12-11, Microsoft Bopomofo composed and committed `你好` in the native
+WebView2 composer while the window was active and after Alt+Tab, a native
+title-bar click, a native title-bar drag, and minimize/restore. A temporary
+Desktop test build observed composition events without changing focus handling.

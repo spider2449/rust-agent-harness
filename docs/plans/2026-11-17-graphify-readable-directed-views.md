@@ -245,3 +245,23 @@ Commit authorization: the user reported testing OK and authorized committing
 the complete directed-view and dragging change. This does not identify the
 tested runtime, so the separate native Desktop inspection note remains open.
 No push or installation was requested.
+
+### Native Desktop acceptance (2026-12-11)
+
+Installed managed Graphify offline into an isolated RAH profile and opened the
+Graphify page from the Desktop footer in native WebView2. Graphify indexed two
+Python fixture workspaces with the pinned extractor.
+
+- Mouse-wheel zoom and mouse dragging changed the graph viewport. Native Enter
+  and Space opened edge and node details, and Escape closed the expanded view.
+- The level form rendered both file and symbol graphs. Dragging a source location
+  and pressing Ctrl+C copied the selection to the Windows clipboard. The probe
+  restored the previous clipboard contents.
+- Opening the second workspace refreshed the page and replaced the first
+  workspace's graph with nodes from the second. The expanded and refreshed views
+  were inspected in screenshots.
+
+A temporary Desktop build observed the page state without changing the graph
+renderer or focus handling. Dense graphs remain bounded. Module-only views
+require a verified module hierarchy, and file summaries disclose how many
+endpoints they omit for lack of a source file.

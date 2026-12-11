@@ -101,6 +101,33 @@ test('failed updates preserve the last good graph and remain dirty for retry', a
   assert.equal(await f.label(), 'new-source');
 });
 
+test('restoring the last good source fingerprint clears an indexing error', async t => {
+  let invalid = false;
+  const f = await fixture(t, async () => { if (invalid) throw new Error('invalid manifest'); });
+  const reporter = new StatusReporter(f.root);
+  f.index.report = fields => reporter.update(fields);
+  const status = path.join(f.root, '.rah/graphify-out/status.json');
+  const manifest = path.join(f.root, 'Cargo.toml');
+  await f.index.refresh();
+  const original = await fingerprint(f.root);
+
+  invalid = true;
+  await fs.writeFile(manifest, '[package');
+  await assert.rejects(f.index.refresh(), /invalid manifest/);
+  assert.equal((await readStatus(status)).state, 'error');
+  assert.equal(await f.label(), 'original');
+
+  await fs.unlink(manifest);
+  invalid = false;
+  assert.equal(await fingerprint(f.root), original);
+  await f.index.refresh();
+  const recovered = await readStatus(status);
+  assert.equal(recovered.state, 'ready');
+  assert.equal(recovered.error, null);
+  await f.index.refresh();
+  assert.equal(f.count(), 3);
+});
+
 test('missing or externally corrupted derived graphs are regenerated', async t => {
   const f = await fixture(t);
   await f.index.refresh();

@@ -157,6 +157,7 @@ export class ManagedIndex {
     this.report = report;
     this.controller = new AbortController();
     this.signature = undefined;
+    this.refreshFailed = false;
     this.active = undefined;
     this.timer = undefined;
   }
@@ -165,7 +166,11 @@ export class ManagedIndex {
     if (this.controller.signal.aborted) return Promise.reject(new Error('Graphify index stopped'));
     if (!this.active) {
       this.active = this.update().catch(async error => {
-        if (!this.controller.signal.aborted) await this.report({ state: 'error', stage: 'Graph update failed', error: error.message });
+        if (!this.controller.signal.aborted) {
+          // Require a successful refresh even if the workspace returns to its last good fingerprint.
+          this.refreshFailed = true;
+          await this.report({ state: 'error', stage: 'Graph update failed', error: error.message });
+        }
         throw error;
       }).finally(() => { this.active = undefined; });
     }
@@ -179,7 +184,7 @@ export class ManagedIndex {
     const staging = await directory(home, 'graphify-staging');
     for (;;) {
       const before = await this.scan(this.root, signal);
-      if (before === this.signature && this.published === await stamp(path.join(output, 'graph.json'))) return;
+      if (!this.refreshFailed && before === this.signature && this.published === await stamp(path.join(output, 'graph.json'))) return;
       const stage = await fs.mkdtemp(path.join(staging, 'build-'));
       let temporary;
       try {
@@ -206,6 +211,7 @@ export class ManagedIndex {
         await this.report({ state: 'ready', stage: 'Watching for changes', node_count: graph.nodes.length,
           edge_count: (graph.edges ?? graph.links).length, last_success_at: new Date().toISOString(),
           duration_ms: Date.now() - started, error: null });
+        this.refreshFailed = false;
         this.log(`graph ready (${graph.nodes.length} nodes)`);
         return;
       } finally {

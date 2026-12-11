@@ -10,6 +10,11 @@ Also skip automatic composer focus restoration while a text selection exists.
 
 Validate editor activation, transcript pointer input, and selected-text focus
 preservation with deterministic JavaScript regression tests. Run
-Desktop tests, JavaScript checks and a Desktop build. Native selection and IME
-behavior require manual verification in the rebuilt Desktop application.
+Desktop tests, JavaScript checks and a Desktop build.
 No ADR, service contract, protocol or dependency changes are required.
+
+On 2026-12-11, native mouse dragging selected transcript text in WebView2 while
+the Desktop window was active and after Alt+Tab. In both cases, Ctrl+C put the
+exact selection on the Windows clipboard. A temporary Desktop test build
+observed the selection and copy events, and the test restored the prior clipboard
+contents after each check.

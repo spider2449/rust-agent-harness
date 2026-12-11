@@ -4,38 +4,29 @@ Open problems that are not fixed yet, with what is known about them, so work
 can continue on another machine. Remove an entry when it is fixed, and say
 in the commit which entry it closes.
 
-## Web browser smoke test expects an old slash-command count
-
-On 2026-12-08, `the_web_ui_works_in_a_real_browser` stopped at the slash-menu
-assertion. The test expects 11 commands and Chrome shows 12, including `/btw`
-added in `6ffeeacf`. The failure prevents later smoke test steps from running.
-
-## Web DCC feature test needs Python on Windows
-
-On 2026-11-21, `dcc_switch_mounts_and_remembers_the_embedded_plugin`
-returned HTTP 400 while enabling Maya because the test process could not
-find `python.exe`. When running from a checkout without a bundled runtime,
-put an existing Python installation on the test process's PATH.
-
 ## Web API group startup test intermittently times out
 
 On Windows on 2026-11-20, `tools_http_instances_are_api_groups_and_only_one_is_connected`
 timed out waiting for groups to disconnect during the full `rah-cli --test web`
 suite. An immediate isolated run passed. The test mounts its HTTP plugins
-after the frontend. The cause of the timing difference is unconfirmed.
+after the frontend. The full Web integration suite passed on Windows on
+2026-12-11. The cause of the timing difference is unconfirmed.
 
 ## Windows scheduler integration tests can miss expected state transitions
 
 On 2026-11-21, `jobs_run_in_the_background_and_can_be_cancelled` timed out
 waiting for a job state in both the workspace suite and an isolated run.
 `a_delegate_timeout_withdraws_the_childs_pending_approval` timed out during
-the workspace suite and passed in isolation. The causes are unconfirmed.
+the workspace suite and passed in isolation. Both tests passed in their
+respective integration suites on Windows on 2026-12-11. The causes are
+unconfirmed.
 
 ## Windows process-plugin storage test can time out
 
 `storage_is_kept_in_the_namespace_of_the_plugin_id` timed out on its first
 storage request during the workspace suite. The same test binary passed when
-run in isolation. The cause is unconfirmed.
+run in isolation, and the process-plugin integration suite passed on Windows
+on 2026-12-11. The cause is unconfirmed.
 
 ## Bundled Rust diagnostics: detached files without a toolchain
 
@@ -54,41 +45,6 @@ run in isolation. The cause is unconfirmed.
 - **Workaround:** use an explicit offline `cargo check` for project verification.
 - **Pending:** explicit detached-file initialization support and validation.
   See [offline packaging](LSP_PACKAGING.md).
-
-## Directed Graphify views: native Desktop inspection pending
-
-- **Seen:** 2026-11-17. The directed renderer is shared by Web and Desktop.
-  Headless Edge checks and screenshots cover arrow shapes, keyboard details,
-  filters, multiple instances and maximum-size graphs; they do not establish
-  native WebView2 inspection.
-- **Pending:** inspect the rebuilt Desktop Graphify page for zoom/pan, keyboard
-  access, source text copying, level changes and workspace switching. No installed
-  application was refreshed. Dense overview graphs remain crowded; use selection,
-  relation filters and bounded expansion. Module-only views are unavailable
-  without a verified module hierarchy; file summaries omit endpoints lacking a
-  source file and disclose their counts. See
-  [the directed-view plan](plans/2026-11-17-graphify-readable-directed-views.md).
-
-## Desktop Chinese IME after title-bar activation: manual verification pending
-
-- **Seen:** 2026-11-16. The user reports Chinese composition outside the input
-  after losing focus; clicking page content recovers it, but the title bar does not.
-- **Mitigation:** defer native WebView focus recovery until the event batch ends,
-  retaining recovery across minimize/restore and cancelling it on deactivation.
-- **Pending:** real Windows Chinese IME validation after Alt+Tab, title-bar clicks,
-  dragging the title bar, and minimize/restore. Deterministic recovery tests do
-  not validate the system IME candidate window. See
-  [the focus recovery plan](plans/2026-11-16-desktop-activation-focus.md).
-
-## Desktop transcript selection: native verification pending
-
-- **Seen:** 2026-11-17. The user cannot select and copy center-pane text.
-- **Mitigation:** limit pointer-triggered native activation to editable elements,
-  and preserve selections during automatic composer focus restoration.
-- **Pending:** verify drag selection and Ctrl+C in the rebuilt Desktop window,
-  including after Alt+Tab, together with Chinese IME recovery. Deterministic
-  tests cover focus decisions, not native WebView selection behavior. See
-  [the selection plan](plans/2026-11-17-transcript-text-selection.md).
 
 ## Graphify: incomplete Python and Qt relationships
 
@@ -173,25 +129,6 @@ run in isolation. The cause is unconfirmed.
   package metadata survives updates. The upstream incremental issue remains
   reproducible when using Graphify's incremental extraction directly. See
   [automatic indexing](plans/2026-11-12-graphify-auto-index.md).
-
-## Graphify status: current desktop visual verification unavailable
-
-- **Seen:** 2026-11-12 while adding the automatic indexing status page.
-- **Environment limit:** Windows Computer Use returned a missing native pipe
-  (OS error 2), and no connected browser surfaces were available. An isolated
-  background start/stop verification command was rejected by automatic approval
-  review (`blocked by policy`) and did not execute.
-- **Verified instead:** Node status/protocol tests and the native RAH integration
-  test pass, including the authenticated frontend page API, progress, errors,
-  notifications, workspace switching and stopped-publisher state. This is not
-  a known frontend failure, but current-window pixel verification is pending.
-- **Status-bar follow-up:** the real headless Edge test now verifies busy/ready/error
-  footer updates, visible click-through and provider removal, with an inspected
-  screenshot. Direct inspection of the user's existing desktop window remains
-  unavailable. See [the footer report](plans/2026-11-12-graphify-status-bar.md).
-- **Follow-up:** restart the existing app to load the installed status-view
-  mount, then inspect **Plugins > Plugin pages > Graphify** when UI control is
-  available. See [the status implementation report](plans/2026-11-12-graphify-status.md).
 
 ## Local repo evaluation: JSON formatting and bounded task completion
 
@@ -342,6 +279,10 @@ earlier turn timeouts did not recur, and their cause is unconfirmed.
 - **The first test run after a build** can be much slower on Windows (a
   scan of the new binaries); the browser tests allow 30 seconds per page
   condition and 90 seconds per DevTools command for that.
+- **The Web DCC feature test needs Python on Windows.** When testing from a
+  checkout without a bundled runtime, make `python.exe` available on the test
+  process's PATH. The Maya and Blender feature test passed with Python 3.11.15
+  on 2026-12-11.
 - **Chrome DevTools startup** intermittently refused the loopback connection
   for `the_context_limit_is_visible_before_the_first_turn` on Windows on
   2026-12-10. Both context-limit tests passed on a rerun with
