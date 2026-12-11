@@ -673,11 +673,40 @@ function featuresForm() {
   form.append(el("p", "hint", "Extra capabilities. A switch applies at once and is kept in rah.toml."));
   for (const feature of features) {
     form.append(featureSwitch(feature, ({ maya: "Maya", blender: "Blender" })[feature.name] ?? feature.name));
+    if (feature.name === "compact" && feature.enabled) {
+      const plugin = pluginOfKinds(["context-compact"]);
+      if (plugin) form.append(compactSettings(plugin));
+    }
     if (feature.name === "blender" && feature.enabled) {
       form.append(blenderFeatureActions());
     }
   }
   return form;
+}
+
+function compactSettings(plugin) {
+  const config = { ...plugin.config };
+  const trigger = numberInput(config.trigger_percent, "Use character limit");
+  trigger.id = "compact-trigger-percent";
+  trigger.max = "100";
+  return sections(["Context compaction", () => {
+    const form = el("div", "form");
+    form.append(
+      field("Compact at context usage (%)", trigger,
+        "Enter a whole number from 1 to 100. Leave blank to use the character limit."),
+      saveButton("Save compaction", async () => {
+        const percent = numberOrEmpty(trigger);
+        if (trigger.validity.badInput || (percent !== "" &&
+            (!Number.isInteger(percent) || percent < 1 || percent > 100))) {
+          throw new Error("Enter a whole percentage from 1 to 100.");
+        }
+        const next = { ...config };
+        put(next, "trigger_percent", percent);
+        await savePlugin("compact", plugin, plugin.kind, next, "Compaction");
+      }),
+    );
+    return form;
+  }]);
 }
 
 function blenderFeatureActions() {

@@ -421,7 +421,10 @@ fn set_plugin(
             if let Some(home) = data_home {
                 crate::resolve_data_paths(kind, &mut resolved, home);
             }
-            if resolved == *config || spec.config == *config {
+            if resolved == *config
+                || spec.config == *config
+                || (resolved.is_null() && config.as_object().is_some_and(Map::is_empty))
+            {
                 return Ok(());
             }
             // A merge cannot drop a key; when the difference alone does not
@@ -822,6 +825,29 @@ mod tests {
             } else {
                 assert!(instances().is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn clearing_the_default_compact_plugins_only_option_restores_its_defaults() {
+        let file = File::new("compact-clear", "model = \"mock\"\n");
+        let id = "context-compact";
+        let defaults = config_of(&file.composed(), id);
+        assert!(defaults.is_null());
+        for (config, expected) in [
+            (
+                json!({ "trigger_percent": 75 }),
+                json!({ "trigger_percent": 75 }),
+            ),
+            (json!({}), defaults),
+        ] {
+            file.apply(ConfigChange::Plugin {
+                id: PluginId::new(id),
+                kind: id.into(),
+                config,
+            })
+            .unwrap();
+            assert_eq!(config_of(&file.composed(), id), expected);
         }
     }
 

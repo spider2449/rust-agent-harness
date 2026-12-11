@@ -580,7 +580,15 @@ In the standard user configuration, turn off Compact in **Settings → Features
 its own plugins can enable the feature through `features = ["compact"]`.
 The `compact` feature (`context-compact`) summarizes the old part of a long
 conversation with the model once it passes `trigger_chars`, keeping the
-newest `keep_chars`. Summaries are cached in `storage` and reused; the session
+newest `keep_chars`. To trigger at a percentage of the model's context window,
+enter a whole number from 1 to 100 in **Settings → Features & display →
+Compact at context usage (%)**, or set `trigger_percent` in the
+`context-compact` plugin configuration. RAH estimates usage at four UTF-8 bytes
+per token and counts the history, system messages, and tool definitions
+present when compaction runs. It prefers the manually configured model window
+and can also use the provider's detected window. The percentage can reduce
+the amount of recent history kept. An empty field or unknown window uses
+`trigger_chars`. Summaries are cached in `storage` and reused; the session
 log is never changed. When a provider says a request does not fit,
 `context-compact` can summarize more and `context-default` can narrow the
 history and shorten tool results, including results from the current turn.

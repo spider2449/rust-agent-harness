@@ -1,11 +1,15 @@
 use futures::stream;
 use rah_api::{
     Kernel, MountOptions,
-    model::{ModelError, ModelProvider, ModelStream},
+    model::{ModelError, ModelHealth, ModelProvider, ModelStatus, ModelStream},
     storage::{KvStore, MemoryStore},
 };
 use rah_protocol::{ToolName, ToolOutput};
 use serde_json::{Value, json};
+use std::{
+    num::NonZeroU32,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use super::*;
 
@@ -49,13 +53,23 @@ enum Mode {
 struct FakeModel {
     mode: Mutex<Mode>,
     requests: Mutex<Vec<ModelRequest>>,
+    configured_capacity: Option<NonZeroU32>,
+    detected_capacity: Option<u64>,
+    probes: AtomicUsize,
 }
 
 impl FakeModel {
     fn new(mode: Mode) -> Arc<Self> {
+        Self::with_capacity(mode, None, None)
+    }
+
+    fn with_capacity(mode: Mode, configured: Option<u32>, detected: Option<u64>) -> Arc<Self> {
         Arc::new(Self {
             mode: Mutex::new(mode),
             requests: Mutex::new(Vec::new()),
+            configured_capacity: configured.and_then(NonZeroU32::new),
+            detected_capacity: detected,
+            probes: AtomicUsize::new(0),
         })
     }
 
@@ -73,6 +87,18 @@ impl FakeModel {
 
 #[async_trait]
 impl ModelProvider for FakeModel {
+    fn configured_context_window_tokens(&self) -> Option<NonZeroU32> {
+        self.configured_capacity
+    }
+
+    async fn status(&self, _cancel: CancellationToken) -> ModelStatus {
+        self.probes.fetch_add(1, Ordering::Relaxed);
+        ModelStatus {
+            health: ModelHealth::Reachable,
+            detected_context_window_tokens: self.detected_capacity,
+        }
+    }
+
     async fn stream(
         &self,
         request: ModelRequest,
@@ -167,6 +193,49 @@ async fn a_history_within_the_trigger_passes_unchanged() {
     let items = vec![u("1"), a("1"), u("2")];
     assert_eq!(shaped(&kernel, items.clone()).await, items);
     assert_eq!(model.calls(), 0);
+}
+
+#[tokio::test]
+async fn percent_trigger_counts_system_text_and_prefers_configured_capacity() {
+    let model = FakeModel::with_capacity(Mode::Reply, Some(60), Some(1_000));
+    let kernel = setup(&model, small(json!({ "trigger_percent": 50 }))).await;
+    let prompt = system(&"s".repeat(28));
+    // 50% of 60 tokens is estimated at 120 bytes. The prompt and empty
+    // tool list take 30 bytes, leaving precisely 90 bytes for history.
+    let items = vec![prompt.clone(), u("1"), a("1"), u("2")];
+    assert_eq!(shaped(&kernel, items.clone()).await, items);
+    assert_eq!(model.calls(), 0);
+
+    let current = user(&"a".repeat(31));
+    let items = vec![prompt.clone(), u("1"), a("1"), current.clone()];
+    assert_eq!(
+        shaped(&kernel, items).await,
+        vec![prompt, summary_of(2, "summary 1"), current]
+    );
+    assert_eq!(model.probes.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn percent_trigger_reuses_detected_capacity_and_falls_back_to_characters() {
+    let items = vec![u("1"), a("1"), u("2")];
+    for (detected, calls) in [(Some(40), 1), (None, 0)] {
+        let model = FakeModel::with_capacity(Mode::Reply, None, detected);
+        let kernel = setup(&model, small(json!({ "trigger_percent": 50 }))).await;
+        let first = shaped(&kernel, items.clone()).await;
+        assert_eq!(shaped(&kernel, items.clone()).await, first);
+        assert_eq!(model.calls(), calls);
+        assert_eq!(model.probes.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn percent_trigger_requires_a_whole_percentage_between_one_and_one_hundred() {
+    for percent in [json!(0), json!(101), json!(50.5)] {
+        assert!(parse_config(&json!({ "trigger_percent": percent })).is_err());
+    }
+    for percent in [1, 100] {
+        assert!(parse_config(&json!({ "trigger_percent": percent })).is_ok());
+    }
 }
 
 #[tokio::test]

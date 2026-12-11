@@ -12,6 +12,10 @@ pub fn fallback(kind: &str) -> Help {
     match kind {
         "context-compact" => &[
             (
+                "trigger_percent",
+                "Compact above this estimated percentage of the model's context window (1–100). When unset or capacity is unknown, use trigger_chars.",
+            ),
+            (
                 "trigger_chars",
                 "History size above which old items are summarized (60000).",
             ),

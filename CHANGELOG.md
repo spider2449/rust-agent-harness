@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## v0.45.52 (2026-12-11)
+
+- Set a context-window percentage for automatic compaction in Web and Desktop
+  settings. An empty field or unknown model capacity uses the character limit.
+- Manage project and global memory separately, and keep automatic memory
+  inclusion within a configurable prompt budget.
+- Filter repository file discovery across languages to omit generated and
+  dependency directories.
+
 ## v0.45.51 (2026-12-10)
 
 - Offer full tool schemas on demand for large catalogs. Keep the initial name

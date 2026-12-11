@@ -1,5 +1,5 @@
 //! Web UI settings forms: `PUT /api/settings/{slot} {id, kind, config}` for
-//! the slots `model`, `assistant`, `tools` and `loop`.
+//! the slots `model`, `assistant`, `tools`, `loop` and `compact`.
 //!
 //! A save applies the change through the `admin` service (configure when
 //! the slot's plugin keeps its kind, replace when the kind changes, mount
@@ -43,11 +43,12 @@ pub(crate) const MODEL_KINDS: &[&str] = &[
 ];
 
 /// Slots and the plugin kinds each may hold.
-const SLOTS: [(&str, &[&str]); 4] = [
+const SLOTS: [(&str, &[&str]); 5] = [
     ("tools", &["policy-authority"]),
     ("model", MODEL_KINDS),
     ("assistant", &["context-default"]),
     ("loop", &["loop-react", "loop-plan"]),
+    ("compact", &["context-compact"]),
 ];
 
 /// Keys under which an earlier version kept settings in `storage`; they

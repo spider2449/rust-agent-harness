@@ -2829,6 +2829,51 @@ async fn settings_manage_skills_in_the_browser() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn settings_save_and_clear_compact_trigger_percent() {
+    let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
+        eprintln!("skipped: set RAH_TEST_BROWSER to a Chromium-based browser to run this test");
+        return;
+    };
+    let _one = ONE_BROWSER.lock().await;
+    let web = start("web-compact-percent").await;
+    let browser = Browser::launch(PathBuf::from(program), "web-compact-percent");
+    let mut page = browser.page().await;
+    page.call("Page.navigate", json!({ "url": web.url })).await;
+    page.wait("the page to connect", "connected()").await;
+    page.eval("openSettings('features').then(() => true)").await;
+    page.wait("the compaction field", "!!byId('compact-trigger-percent')")
+        .await;
+
+    let config_path = common::config_file(&web.dir);
+    for (input, expected) in [("75", Some("trigger_percent = 75")), ("", None)] {
+        page.eval(&format!(
+            "{{ byId('compact-trigger-percent').value = '{input}'; {}; true }}",
+            save("Save compaction")
+        ))
+        .await;
+        page.wait(
+            "the saved compaction settings",
+            "byId('settings-message').textContent",
+        )
+        .await;
+        assert_eq!(
+            page.eval("byId('settings-message').textContent").await,
+            "Compaction saved."
+        );
+        assert_eq!(
+            page.eval("byId('compact-trigger-percent').value").await,
+            input
+        );
+        let file = std::fs::read_to_string(&config_path).unwrap();
+        match expected {
+            Some(setting) => assert!(file.contains(setting), "{file}"),
+            None => assert!(!file.contains("trigger_percent"), "{file}"),
+        }
+    }
+    assert!(page.errors().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn settings_change_the_model_assistant_tools_and_loop_in_the_browser() {
     let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
         eprintln!("skipped: set RAH_TEST_BROWSER to a Chromium-based browser to run this test");

@@ -3,7 +3,7 @@
 //!
 //! The plugin attaches to `model.before_request` at priority 10, before
 //! `context-default` (priority 0), so it sees the whole history. While the
-//! history is within `trigger_chars` the request passes unchanged. Above it,
+//! history is within the configured trigger the request passes unchanged. Above it,
 //! the oldest items are summarized through the `model` service (one
 //! tool-free request per chunk of at most `chunk_chars`, without
 //! `model.before_request` hooks) until the newest `keep_chars` remain, and
@@ -31,14 +31,14 @@
 //! as background, not instructions, and grants nothing: tool calls still go
 //! through the policy.
 //!
-//! Configuration (all optional): `{ "trigger_chars": 60000,
+//! Configuration (all optional): `{ "trigger_chars": 60000, "trigger_percent": 80,
 //! "keep_chars": 20000, "chunk_chars": 40000, "max_summary_chars": 6000,
 //! "timeout_secs": 120, "model": "<provider model id>",
 //! "instructions": "..." }`.
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, Weak},
     time::{Duration, Instant},
 };
 
@@ -47,7 +47,7 @@ use rah_api::{
     CancellationToken, KernelHandle, Plugin, PluginError, PluginId, PluginManifest, Scope,
     async_trait,
     hooks::{ModelBeforeRequest, ModelOverflow},
-    model::MODEL,
+    model::{MODEL, ModelProvider, json_bytes},
     storage::STORAGE,
     tools::describe_image,
 };
@@ -55,6 +55,8 @@ use rah_protocol::{ContextItem, ModelEvent, ModelRequest, ToolContent};
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_TRIGGER_CHARS: usize = 60_000;
+const ESTIMATED_BYTES_PER_TOKEN: u128 = 4;
+const CAPACITY_REFRESH: Duration = Duration::from_secs(60);
 const DEFAULT_KEEP_CHARS: usize = 20_000;
 const DEFAULT_CHUNK_CHARS: usize = 40_000;
 const DEFAULT_MAX_SUMMARY_CHARS: usize = 6_000;
@@ -96,6 +98,7 @@ impl CompactPlugin {
 #[serde(deny_unknown_fields)]
 pub struct CompactConfig {
     pub trigger_chars: Option<usize>,
+    pub trigger_percent: Option<u8>,
     pub keep_chars: Option<usize>,
     pub chunk_chars: Option<usize>,
     pub max_summary_chars: Option<usize>,
@@ -109,6 +112,12 @@ fn parse_config(config: &serde_json::Value) -> Result<CompactConfig, PluginError
     let trigger_chars = config.trigger_chars.unwrap_or(DEFAULT_TRIGGER_CHARS);
     if config.keep_chars.unwrap_or(DEFAULT_KEEP_CHARS) >= trigger_chars {
         return Err("`keep_chars` must be smaller than `trigger_chars`".into());
+    }
+    if config
+        .trigger_percent
+        .is_some_and(|percent| !(1..=100).contains(&percent))
+    {
+        return Err("`trigger_percent` must be between 1 and 100".into());
     }
     Ok(config)
 }
@@ -138,6 +147,8 @@ impl Plugin for CompactPlugin {
                     .unwrap_or(DEFAULT_MAX_SUMMARY_CHARS)
                     .max(1),
             },
+            trigger_percent: config.trigger_percent,
+            detected_capacity: tokio::sync::Mutex::new(None),
             timeout: Duration::from_secs(
                 config.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1),
             ),
@@ -270,6 +281,8 @@ impl Cache {
 struct Compactor {
     kernel: KernelHandle,
     limits: Limits,
+    trigger_percent: Option<u8>,
+    detected_capacity: tokio::sync::Mutex<Option<DetectedCapacity>>,
     timeout: Duration,
     model: Option<String>,
     instructions: String,
@@ -282,9 +295,60 @@ struct Compactor {
     stop: CancellationToken,
 }
 
+struct DetectedCapacity {
+    provider: Weak<dyn ModelProvider>,
+    tokens: Option<u64>,
+    checked: Instant,
+}
+
 impl Compactor {
     async fn compact(&self, request: ModelRequest) -> ModelRequest {
-        self.compact_under(request, self.limits).await
+        let mut limits = self.limits;
+        if let Some(percent) = self.trigger_percent
+            && let Some(capacity) = self.context_capacity(&request).await
+        {
+            let budget =
+                u128::from(capacity) * u128::from(percent) * ESTIMATED_BYTES_PER_TOKEN / 100;
+            let budget = usize::try_from(budget).unwrap_or(usize::MAX);
+            let system_bytes: usize = request.items[..leading_system(&request.items)]
+                .iter()
+                .map(size)
+                .sum();
+            let tool_bytes = json_bytes(&request.tools).unwrap_or_default();
+            limits.trigger_chars = budget.saturating_sub(system_bytes.saturating_add(tool_bytes));
+            limits.keep_chars = limits.keep_chars.min(limits.trigger_chars / 2);
+        }
+        self.compact_under(request, limits).await
+    }
+
+    async fn context_capacity(&self, request: &ModelRequest) -> Option<u64> {
+        // The provider's capacity describes its default model.
+        if request.model.is_some() {
+            return None;
+        }
+        let provider = self.kernel.get(MODEL)?;
+        if let Some(tokens) = provider.configured_context_window_tokens() {
+            return Some(u64::from(tokens.get()));
+        }
+        let mut cached = self.detected_capacity.lock().await;
+        let provider_ref = Arc::downgrade(&provider);
+        if let Some(entry) = cached.as_ref()
+            && entry.provider.ptr_eq(&provider_ref)
+            && entry.checked.elapsed() < CAPACITY_REFRESH
+        {
+            return entry.tokens;
+        }
+        let tokens = provider
+            .status(self.stop.child_token())
+            .await
+            .detected_context_window_tokens
+            .filter(|tokens| *tokens > 0);
+        *cached = Some(DetectedCapacity {
+            provider: provider_ref,
+            tokens,
+            checked: Instant::now(),
+        });
+        tokens
     }
 
     /// The provider said the request does not fit (ADR 0052): summarize
@@ -612,6 +676,7 @@ impl CompactPlugin {
     /// UI shows it in an empty configuration editor). It is never applied.
     pub const CONFIG_EXAMPLE: &str = r#"{
   "trigger_chars": 60000,
+  "trigger_percent": 80,
   "keep_chars": 20000,
   "chunk_chars": 40000,
   "max_summary_chars": 6000,
