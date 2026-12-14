@@ -23,14 +23,14 @@ fn write_input_is_checked_and_cleaned() {
     ]}))
     .unwrap();
     assert_eq!(
-        items,
+        items.todos,
         [
             item("read the code", Status::Completed),
             item("fix it", Status::InProgress),
             item("test it", Status::Pending),
         ]
     );
-    assert_eq!(parse_write(json!({ "todos": [] })).unwrap(), []);
+    assert!(parse_write(json!({ "todos": [] })).unwrap().is_empty());
 
     let too_many: Vec<Value> = (0..=MAX_ITEMS)
         .map(|n| json!({ "content": format!("step {n}"), "status": "pending" }))
@@ -44,9 +44,123 @@ fn write_input_is_checked_and_cleaned() {
         json!({ "todos": [{ "content": " \n ", "status": "pending" }] }),
         json!({ "todos": [{ "content": "x".repeat(MAX_ITEM_CHARS + 1), "status": "pending" }] }),
         json!({ "todos": too_many }),
+        json!({ "todos": [], "goal": "  " }),
+        json!({ "todos": [], "decisions": [""] }),
+        json!({ "todos": [], "decisions": vec!["x"; MAX_DECISIONS + 1] }),
+        json!({ "todos": [], "decisions": ["x".repeat(MAX_ITEM_CHARS + 1)] }),
     ] {
         assert!(parse_write(bad.clone()).is_err(), "{bad}");
     }
+}
+
+#[tokio::test]
+async fn current_decisions_replace_old_values_and_cancellations_do_not_count_as_work() {
+    let kernel = Kernel::new();
+    mount_todo(&kernel).await;
+    let id = SessionId::new();
+    for value in ["old", "new"] {
+        let state = json!({
+            "goal":"  Finish\nthe cards ",
+            "decisions":[format!("Use  {value}")],
+            "todos":[{"content":"first","status":"completed"},
+                {"content":"second","status":"cancelled"},
+                {"content":"third","status":"pending"}]
+        });
+        assert!(!invoke(&kernel, &id, WRITE_TOOL, state).await.is_error);
+    }
+    let read = invoke(&kernel, &id, READ_TOOL, json!({})).await;
+    assert_eq!(
+        output_text(&read),
+        "To-do list (1 of 2 completed, 1 cancelled):\n[goal] Finish the cards\n[decision] Use new\n[x] first\n[cancelled] second\n[ ] third"
+    );
+    assert_eq!(
+        render(&kernel, Some(&id)).await.nodes[1],
+        Node::List {
+            items: output_text(&read)
+                .lines()
+                .skip(1)
+                .map(str::to_owned)
+                .collect(),
+        }
+    );
+    invoke(&kernel, &id, WRITE_TOOL, json!({"todos":[]})).await;
+    assert_eq!(
+        output_text(&invoke(&kernel, &id, READ_TOOL, json!({})).await),
+        "To-do list: the list is empty."
+    );
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn resume_needs_a_nonempty_successful_write_and_an_offered_reader() {
+    let kernel = Kernel::new();
+    mount_todo(&kernel).await;
+    let tools = ToolInvoker::new(kernel.handle()).definitions();
+    let mut request = ModelRequest {
+        tools,
+        ..Default::default()
+    };
+    let user = |text: &str| ContextItem::User { text: text.into() };
+    let write = |arguments| ContextItem::ToolCall {
+        call_id: "a".into(),
+        name: ToolName::new(WRITE_TOOL),
+        arguments,
+    };
+    let result = |is_error| ContextItem::ToolResult {
+        call_id: "a".into(),
+        output: ToolOutput {
+            content: vec![],
+            is_error,
+        },
+    };
+    let state = json!({"goal":"private goal","todos":[]});
+    request.items = vec![
+        user("plan"),
+        write(state.clone()),
+        result(false),
+        user("繼續"),
+    ];
+    let mut shaped = request.clone();
+    remind_on_resume(&mut shaped);
+    assert_eq!(shaped.items[3], user(&format!("繼續{RESUME}")));
+    assert_eq!(&shaped.items[..3], &request.items[..3]);
+    for suffix in [
+        vec![user("continue writing")],
+        vec![write(state.clone()), result(true), user("next")],
+        vec![write(state.clone()), user("next")],
+        vec![
+            write(state.clone()),
+            user("other"),
+            result(false),
+            user("next"),
+        ],
+        vec![
+            write(state.clone()),
+            result(false),
+            user("clear"),
+            write(json!({"todos":[]})),
+            result(false),
+            user("next"),
+        ],
+        vec![
+            write(state.clone()),
+            result(false),
+            user("next"),
+            ContextItem::UserGuidance {
+                text: "stop".into(),
+            },
+        ],
+    ] {
+        let mut other = request.clone();
+        other.items = suffix;
+        let original = other.clone();
+        remind_on_resume(&mut other);
+        assert_eq!(other, original);
+    }
+    request.tools.clear();
+    remind_on_resume(&mut request);
+    assert_eq!(request.items[3], user("繼續"));
+    kernel.shutdown().await.unwrap();
 }
 
 /// A fixed log for one session; other sessions are not found.
@@ -362,10 +476,60 @@ async fn an_unknown_list_is_rebuilt_from_the_session_log() {
 }
 
 #[test]
-fn the_plugin_takes_no_configuration() {
+fn task_maintenance_configuration_is_checked() {
     let plugin = TodoPlugin::new("todo");
     let example: Value = serde_json::from_str(TodoPlugin::CONFIG_EXAMPLE).unwrap();
     assert!(plugin.check_config(&example).is_ok());
     assert!(plugin.check_config(&Value::Null).is_ok());
+    assert!(plugin.check_config(&json!({"auto_update":"true"})).is_err());
     assert!(plugin.check_config(&json!({ "x": 1 })).is_err());
+}
+
+#[tokio::test]
+async fn maintenance_requires_an_offered_writer_and_preserves_input() {
+    for enabled in [true, false] {
+        let kernel = Kernel::new();
+        let config = if enabled {
+            json!({})
+        } else {
+            json!({"auto_update": false})
+        };
+        kernel
+            .mount(
+                Arc::new(TodoPlugin::new("todo")),
+                MountOptions::with_config(config),
+            )
+            .await
+            .unwrap();
+        let handle = kernel.handle();
+        let tools = ToolInvoker::new(handle.clone()).definitions();
+        for writer in [false, true] {
+            let request = ModelRequest {
+                tools: tools
+                    .iter()
+                    .filter(|t| writer || t.name.as_str() != WRITE_TOOL)
+                    .cloned()
+                    .collect(),
+                items: vec![ContextItem::User {
+                    text: "We cancelled lunch".into(),
+                }],
+                ..Default::default()
+            };
+            let mut expected = request.clone();
+            if enabled && writer {
+                expected.items.insert(
+                    0,
+                    ContextItem::System {
+                        text: MAINTAIN.into(),
+                    },
+                );
+            }
+            let actual = handle
+                .waterfall::<ModelBeforeRequest>(request)
+                .await
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+        kernel.shutdown().await.unwrap();
+    }
 }

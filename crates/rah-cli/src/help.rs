@@ -10,6 +10,10 @@ type Help = &'static [(&'static str, &'static str)];
 /// Help for `kind`, as `(key, help)` pairs in display order.
 pub fn fallback(kind: &str) -> Help {
     match kind {
+        "todo" => &[(
+            "auto_update",
+            "Ask the model to maintain the task list on multi-step work, corrections and confirmed progress (true). Disable for manual tracking.",
+        )],
         "context-compact" => &[
             (
                 "trigger_percent",
@@ -59,8 +63,12 @@ pub fn fallback(kind: &str) -> Help {
                 "Limit on recent history items (200). The current turn is always kept.",
             ),
             (
+                "continuation_hint",
+                "Remind the model to follow the latest changes on short requests such as next or continue. Experimental, off by default. May reduce prompt cache reuse.",
+            ),
+            (
                 "window_step_items",
-                "Group older items when trimming history to keep the prompt prefix stable (20). Set to 1 to retain every complete turn that fits.",
+                "Trim older history in groups of up to 40 items by default to keep the prompt prefix stable. Set to 20 for smaller cuts or 1 to retain every complete turn that fits.",
             ),
             (
                 "tool_catalog_bytes",

@@ -2,12 +2,22 @@
 
 ## Unreleased
 
+- The optional `todo` feature now asks the model to maintain the session
+  goal, current decisions and progress, including cancelled steps. Set
+  `auto_update = false` to omit this instruction. Short continuation commands
+  remind the model to read the saved list if one exists.
+
+- Add an experimental reminder for short continuation requests such as
+  `next`. Set `continuation_hint = true` in `context-default` to enable it.
+  The session keeps the original message.
+
 - Wait for startup to finish before running scheduled jobs so they can use
   session and loop providers listed later in the configuration.
 - Restore the saved API group before serving the first Web or Desktop
   request, including HTTP plugins listed after the frontend.
-- Trim older turns in groups to reduce repeated prompt processing in long
-  sessions. Set `window_step_items = 1` in `context-default` to keep the
+- Trim older turns in groups of 40 items by default to reduce repeated
+  prompt processing. Use smaller groups when large results would displace
+  too much history. Set `window_step_items = 1` in `context-default` to keep the
   largest history window that fits on every request.
 - Clear stale transcript actions as soon as Web or Desktop switches
   sessions, including while loading a regenerated branch.

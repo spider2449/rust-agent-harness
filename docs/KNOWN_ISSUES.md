@@ -24,6 +24,82 @@ without a window shift. The request hooks took milliseconds. Most of the added t
 model request and the recorded tool call. Provider-side processing and
 other GPU work have not been measured separately.
 
+An [offline comparison](plans/2026-12-14-review-reliability.md#request-prefix-comparison)
+found that the four slow turn numbers retained the entire preceding
+message list with synthetic replies. The sustained read probe now records
+per-request prefix lengths and provider-reported cache counts. Actual
+cache reuse on those live turns remains unknown.
+
+In a [short live check](plans/2026-12-14-review-reliability.md#local-strata-observations)
+with intervening traffic, Strata reported zero cached tokens even for
+requests retaining the preceding context. A later idle-start test timed
+out at 90 seconds on its first prompt. Strata ultimately recorded 155.2
+seconds of prompt processing. Short synthetic follow-ups reused 215–216
+tokens when consecutive and zero when another request intervened. Check
+first-turn latency and provider traffic before repeating the long comparison.
+
+In a [direct GPU check](plans/2026-12-14-review-reliability.md#rtx-3060-memory-and-pcie-observations)
+Strata recorded 196.24 seconds processing 1124 uncached tokens after
+the client timed out. With 742 tokens reused, a different 1105-token
+prompt took 2.40 seconds to process. The GPU had about 200 MiB free.
+The contribution of memory pressure remains unresolved.
+
+After a [reserve comparison and reload](plans/2026-12-14-review-reliability.md#vram-reserve-comparison-after-reload)
+the original 2048 MiB profile processed that same 1124-token prompt in
+1.10 seconds. A [64-turn run](plans/2026-12-14-review-reliability.md#sustained-check-on-the-restored-profile)
+then matched 128 consecutive server requests. Nine first requests retained
+the full preceding context but reported zero reuse. Median turn time was
+9.70 seconds for these nine versus 1.50 seconds with reuse. Investigate
+the missed reuse separately from the earlier first-prompt stall.
+
+The [answer comparison](plans/2026-12-14-review-reliability.md#comparing-answers-with-the-following-request)
+found a correlation between the preceding answer's MTP draft counters
+and lost reuse. In a second run with different codes and no history cuts,
+five of 31 transitions lost reuse. The original exact condition missed
+two of them. A broader condition matched all four misses in the final
+22 transitions after it was revised. Causation remains unverified.
+
+In a [fresh-load MTP comparison](plans/2026-12-14-review-reliability.md#mtp-comparison-with-identical-synthetic-files)
+with the same 32 synthetic turns, disabling MTP avoided all four misses
+observed with MTP on. Both runs were correct. Elapsed time was 42.88 s
+with MTP off and 65.26 s with it on. Disabling MTP is a candidate
+workaround for this workload. Memory availability also changed and
+the underlying cause remains open. The original MTP setting was restored.
+
+The [64-turn RAH launcher check](plans/2026-12-14-review-reliability.md#64-turns-with-the-rah-launcher)
+with MTP off also retained reuse on all 60 transitions without a cut.
+The three turns that dropped history still took 7.68–7.82 seconds.
+The [40-item default](plans/2026-12-14-review-reliability.md#comparing-20-and-40-item-steps)
+reduced the number of cuts to two on this workload. Each still took about
+7.7 seconds. Track these separately from misses with unchanged history.
+
+## Local Qwen4 can use a superseded value when continuing with next
+
+On 2026-12-14 the opt-in [card continuation test](plans/2026-12-14-review-reliability.md#continuing-a-task-after-repeated-changes-and-a-cancellation)
+failed at both history steps on Strata. After two network renames, Qwen4
+returned Brindleford on `next` despite the retained update to Willowmere.
+Asking for the latest network name directly on a branch after the first
+card returned Willowmere at both steps. One additional reply included
+the word "entrance" after the correct name.
+
+The optional [continuation reminder](plans/2026-12-14-review-reliability.md#continuation-reminder-comparison)
+produced the latest name in some runs. In another run the model returned
+the old name first, delaying subsequent items by one turn. The final
+comparison also saw an early DONE that skipped the last card. The reminder
+also increased elapsed time in this test and is disabled by default.
+
+## Local Qwen4 sometimes adds explanations or formatting to short answers
+
+On 2026-12-14 the opt-in [history recall test](plans/2026-12-14-review-reliability.md#recall-at-the-first-history-cut)
+failed one of ten exact comparisons on Strata. At the default step of 40,
+Qwen4 correctly identified record 10 as absent but added an explanation
+before the required `UNKNOWN`. All six visible codes matched exactly.
+
+The [workshop correction test](plans/2026-12-14-review-reliability.md#corrections-during-workshop-planning)
+on the same day failed three of 12 strict comparisons. The model returned
+`**Norcott**` at both window steps and `**UNKNOWN**` for the check-in room
+at step 40. All three answers had the expected content.
+
 ## Bundled Rust diagnostics: detached files without a toolchain
 
 - **Seen:** 2026-11-17, Windows x64, bundled rust-analyzer 2026-11-16.

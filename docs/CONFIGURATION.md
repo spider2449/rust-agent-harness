@@ -338,7 +338,7 @@ writes it to `rah.toml` ([ADR 0069](adr/0069-features-through-the-admin-service.
 | `compact` | Summarizes old history with the model. On by default in the standard user configuration. |
 | `instructions` | Gives the model the workspace's `AGENTS.md` (text only; it grants nothing). |
 | `telemetry` | One JSON line per turn, request and tool call; the Web UI's Usage view. |
-| `todo` | A to-do list the model keeps per session, shown in the Web UI. |
+| `todo` | A [session goal, decisions and task list](#saved-task-state) shown in the Web UI. |
 | `plugin-builder` | The model writes personal plugins on request; saving asks, and you enable them in the My plugins panel. |
 | `titles` | Names each session from its first turn (one extra model request per session). |
 | `skills` | Skills from `~/.rah/skills`, listed to the model and loaded on demand. |
@@ -545,18 +545,80 @@ date and how `shell.exec` runs programs
 estimated bytes) of recent history. It always keeps the current turn, even
 when that turn alone exceeds a limit. The complete session stays on disk.
 
-Once history needs trimming, `window_step_items` (default 20) groups the
+Once history needs trimming, `window_step_items` (default 40) groups the
 oldest items so consecutive requests can reuse the same beginning. For
-example, with four items per turn the default window drops five complete
-turns together, then grows again for four turns. A provider that reuses
-prompt prefixes can spend less time processing those requests.
+example, with four small items per turn the default window drops ten
+complete turns together, then grows again for nine turns. This reduces
+how often a provider must process a new prefix. Set `window_step_items = 20`
+to drop five such turns at a time and keep more history after each cut.
 
 The step is capped at a quarter of `max_items`. Cuts fall on user messages.
-RAH skips the extra cut if it would remove the last preceding turn that
-fits, more than a quarter of the retained items, or more than 10% of the
-byte budget. Set `window_step_items = 1` in the plugin configuration to
+RAH keeps the last preceding turn if it fits. If grouping would discard
+more than a quarter of the items that fit or more than 10% of the byte
+budget in extra history, RAH halves the step until a group fits or uses
+the exact window. Set `window_step_items = 1` in the plugin configuration to
 keep every complete turn that fits. Zero also disables grouping. Retries
 after a provider context overflow use the exact smaller window.
+
+### Saved task state
+
+Add `"todo"` to the existing `features` array or enable **To-do** in
+Settings. The To-do view and `todo.read` show the last saved state for the
+open session.
+
+With `auto_update` enabled (the default for this optional plugin), the model
+receives instructions to save multi-step work with `todo.write`, replace
+outdated decisions and record cancellations or confirmed progress. It
+should skip unchanged plans, casual chat and unrelated questions. Each
+write is a normal model tool call subject to policy. A model may miss a
+change, so check the To-do view before relying on a saved plan.
+
+Set `auto_update = false` in the `todo` plugin configuration to omit those
+instructions. The tools, view and short continuation reminder remain
+available. This setting does not block model-initiated tool calls.
+
+For example, a complete `todo.write` input can look like this.
+
+```json
+{
+  "goal": "Prepare the festival cards",
+  "decisions": ["Use Willowmere for the guest network"],
+  "todos": [
+    {"content": "Locker card", "status": "completed"},
+    {"content": "Lunch card", "status": "cancelled"},
+    {"content": "Network card", "status": "pending"}
+  ]
+}
+```
+
+Each write replaces the entire state. Omit superseded decisions. Send
+`{"todos":[]}` alone to clear it. The goal and up to 12 decisions are
+optional. Each text field holds up to 300 characters. The list holds up to
+50 steps, including `in_progress` steps. Cancelled items stay visible and
+are excluded from the completion count.
+
+After restart or a fork, the plugin rebuilds state from successful writes
+in that session's log. The saved data can outlive the model's recent
+history. When the reader is offered and a nonempty write is present
+before trimming, the short commands below get a request-only reminder to
+use `todo.read`. It takes precedence over the generic continuation hint.
+Normal tool permissions apply. Later user instructions override saved notes.
+
+### Short continuation requests
+
+Set `continuation_hint = true` in `context-default` to enable an experimental
+reminder (off by default). The plugin appends
+a reminder to the latest user input in the model request when it consists
+of `next`, `continue`, `繼續`, `继续` or `下一步` and an earlier user input
+remains in context. Matching ignores ASCII case, surrounding whitespace
+and trailing periods or exclamation marks. Longer requests stay unchanged.
+
+The reminder asks the model to use the latest correction, skip cancelled
+or completed work and preserve the requested format and stopping condition.
+It stays with the current turn during tool calls. The session log and later
+turns retain the original input. This can reduce prompt cache reuse on
+the next turn. [Local tests](plans/2026-12-14-review-reliability.md#continuation-reminder-comparison)
+showed inconsistent recall and increased latency.
 
 ### Memory
 

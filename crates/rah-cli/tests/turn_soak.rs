@@ -1,5 +1,7 @@
 //! Opt-in sustained turn checks. All files and logs belong to temporary homes.
 mod common;
+#[path = "turn_soak/recall.rs"]
+mod recall;
 
 use std::{
     sync::{Arc, Mutex},
@@ -9,7 +11,7 @@ use std::{
 use common::{TempDir, headless, kernel, new_session, turn_with};
 use futures::future::join_all;
 use rah_api::{CancellationToken, KernelHandle, session::SESSION};
-use rah_protocol::{AgentEvent, SessionEntry, SessionId, ToolEffect};
+use rah_protocol::{AgentEvent, ModelRequest, ModelUsage, SessionEntry, SessionId, ToolEffect};
 use serde_json::json;
 
 fn isolated(dir: &TempDir) -> rah_cli::Distribution {
@@ -26,7 +28,12 @@ fn isolated(dir: &TempDir) -> rah_cli::Distribution {
     distribution
 }
 
-async fn checked_turn(handle: &KernelHandle, id: &SessionId, prompt: &str) -> Vec<AgentEvent> {
+async fn checked_turn(
+    handle: &KernelHandle,
+    id: &SessionId,
+    prompt: &str,
+    probe: Option<&Mutex<Timing>>,
+) -> Vec<AgentEvent> {
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();
     let events = tokio::time::timeout(
@@ -34,7 +41,17 @@ async fn checked_turn(handle: &KernelHandle, id: &SessionId, prompt: &str) -> Ve
         turn_with(handle, id, prompt, cancel),
     )
     .await
-    .expect("turn timed out");
+    .unwrap_or_else(|_| {
+        if let Some(probe) = probe {
+            let t = probe.lock().unwrap();
+            eprintln!(
+                "assembly_us={} since_last_request_ms={:?} tool_response_ms={:?} first_text_ms={:?} requests={:?}",
+                t.assembly_us, t.model.map(|start| start.elapsed().as_millis()),
+                t.tool_response_ms, t.first_text_ms, t.requests
+            );
+        }
+        panic!("turn timed out after 90 seconds")
+    });
     assert!(
         matches!(events.last(), Some(AgentEvent::Completed { .. })),
         "{:?}",
@@ -107,7 +124,7 @@ async fn concurrent_mock_turns() {
                 let id = new_session(&handle).await;
                 for index in 0..TURNS {
                     let prompt = format!("session-{worker}-round-{index}");
-                    let events = checked_turn(&handle, &id, &prompt).await;
+                    let events = checked_turn(&handle, &id, &prompt, None).await;
                     assert!(
                         matches!(events.last(), Some(AgentEvent::Completed {output,..})
                     if output.message.content.ends_with(&format!("echo returned: {prompt}")))
@@ -135,7 +152,42 @@ struct Timing {
     assembly_us: u128,
     tool_response_ms: Option<u128>,
     first_text_ms: Option<u128>,
+    previous: Option<ModelRequest>,
+    requests: Vec<RequestSample>,
+}
+
+#[derive(Debug)]
+struct RequestSample {
     items: usize,
+    shared_items: usize,
+    tools_changed: Option<bool>,
+    usage: ModelUsage,
+}
+
+impl Timing {
+    fn next_turn(&mut self) {
+        *self = Self {
+            previous: self.previous.take(),
+            ..Self::default()
+        };
+    }
+
+    fn record(&mut self, request: &ModelRequest) {
+        let previous = self.previous.as_ref();
+        self.requests.push(RequestSample {
+            items: request.items.len(),
+            shared_items: previous.map_or(0, |p| {
+                p.items
+                    .iter()
+                    .zip(&request.items)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            }),
+            tools_changed: previous.map(|p| p.tools != request.tools),
+            usage: ModelUsage::default(),
+        });
+        self.previous = Some(request.clone());
+    }
 }
 
 struct Probe(rah_api::PluginManifest, Arc<Mutex<Timing>>);
@@ -156,7 +208,7 @@ impl rah_api::Plugin for Probe {
         scope.hook_waterfall::<rah_api::hooks::ModelBeforeRequest, _, _>(-1000, move |request| {
             let mut t = timing.lock().unwrap();
             t.assembly_us += t.hooks.take().unwrap().elapsed().as_micros();
-            t.items = request.items.len();
+            t.record(&request);
             std::future::ready(request)
         });
         let timing = self.1.clone();
@@ -164,6 +216,9 @@ impl rah_api::Plugin for Probe {
             let mut t = timing.lock().unwrap();
             match event.event {
                 AgentEvent::ModelRequestStarted { .. } => t.model = Some(Instant::now()),
+                AgentEvent::ModelUsage { usage, .. } => {
+                    t.requests.last_mut().unwrap().usage = usage
+                }
                 // Tool arguments are only available once the provider finishes
                 // parsing the response and the loop persists the call.
                 AgentEvent::ToolRequested { .. } => {
@@ -179,17 +234,95 @@ impl rah_api::Plugin for Probe {
     }
 }
 
+async fn probe(host: &rah_api::Kernel) -> Arc<Mutex<Timing>> {
+    let timing = Arc::new(Mutex::new(Timing::default()));
+    host.mount(
+        Arc::new(Probe(
+            rah_api::PluginManifest::new("soak-timing", "1"),
+            timing.clone(),
+        )),
+        rah_api::MountOptions::default(),
+    )
+    .await
+    .unwrap();
+    timing
+}
+
 #[tokio::test]
-#[ignore = "live read-only turns, requires RAH_SMALL_MODEL and RAH_SMALL_MODEL_PORT on loopback"]
-async fn live_sustained_reads() {
+async fn grouped_history_preserves_the_previous_request_between_cuts() {
+    let dir = TempDir::new("soak-prefix-small");
+    let mut distribution = isolated(&dir);
+    assert!(distribution.set_config("context-default", "max_items", json!(32)));
+    assert!(distribution.set_config("context-default", "window_step_items", json!(8)));
+    check_prefixes(&distribution, 16, &[(9, 3), (11, 5), (13, 7), (15, 9)]).await;
+}
+
+#[tokio::test]
+async fn default_history_changes_prefix_twice_in_64_short_tool_turns() {
+    let dir = TempDir::new("soak-prefix-default");
+    check_prefixes(&isolated(&dir), 64, &[(51, 11), (61, 21)]).await;
+}
+
+#[tokio::test]
+async fn twenty_item_steps_keep_five_more_turns_at_the_first_cut() {
+    let dir = TempDir::new("soak-prefix-twenty");
+    let mut distribution = isolated(&dir);
+    assert!(distribution.set_config("context-default", "window_step_items", json!(20)));
+    check_prefixes(&distribution, 64, &[(51, 6), (56, 11), (61, 16)]).await;
+}
+
+// Each expected pair gives the cut turn and the first retained turn, both one-based.
+async fn check_prefixes(
+    distribution: &rah_cli::Distribution,
+    turns: usize,
+    expected: &[(usize, usize)],
+) {
+    let host = kernel(distribution).await;
+    let timing = probe(&host).await;
+    let handle = host.handle();
+    let id = new_session(&handle).await;
+    let mut previous_items = 0;
+    let mut cuts = Vec::new();
+    for round in 1..=turns {
+        timing.lock().unwrap().next_turn();
+        checked_turn(&handle, &id, &format!("round-{round}"), Some(&timing)).await;
+        let t = timing.lock().unwrap();
+        assert_eq!(t.requests.len(), 2);
+        for (index, sample) in t.requests.iter().enumerate() {
+            assert!(sample.usage.input_tokens.is_some());
+            assert_ne!(sample.tools_changed, Some(true), "{round}: {sample:?}");
+            if sample.shared_items < previous_items {
+                assert_eq!(index, 0, "history changed mid-turn at {round}");
+                cuts.push((round, t.previous.as_ref().unwrap().items.clone()));
+            }
+            previous_items = sample.items;
+        }
+    }
+    assert_eq!(cuts.len(), expected.len());
+    check_log(&handle, &id, turns, turns).await;
+    let records = handle.get(SESSION).unwrap().read(&id).await.unwrap();
+    let history = rah_api::session::rebuild_context(&records);
+    assert_eq!(history.len(), turns * 4);
+    for ((round, items), &(cut, first)) in cuts.into_iter().zip(expected) {
+        assert_eq!(round, cut);
+        // The second request includes the current tool result but no final answer.
+        let mut retained = items.as_slice();
+        while let [rah_protocol::ContextItem::System { .. }, rest @ ..] = retained {
+            retained = rest;
+        }
+        assert_eq!(retained, &history[(first - 1) * 4..cut * 4 - 1]);
+    }
+    host.shutdown().await.unwrap();
+}
+
+fn live_distribution(dir: &TempDir) -> (rah_cli::Distribution, String) {
     let port: u16 = std::env::var("RAH_SMALL_MODEL_PORT")
         .unwrap()
         .parse()
         .unwrap();
     let model = std::env::var("RAH_SMALL_MODEL").unwrap();
     assert!(port > 0 && !model.is_empty());
-    let dir = TempDir::new("live-soak");
-    let mut distribution = isolated(&dir);
+    let mut distribution = isolated(dir);
     distribution
         .set_model(
             &format!("openai-compatible/{model}"),
@@ -202,6 +335,73 @@ async fn live_sustained_reads() {
         .unwrap();
     assert!(distribution.set_config("loop-react", "max_rounds", json!(4)));
     assert!(distribution.set_config("loop-react", "retries", json!(0)));
+    (distribution, model)
+}
+
+#[tokio::test]
+#[ignore = "live recall, requires RAH_SMALL_MODEL and RAH_SMALL_MODEL_PORT on loopback"]
+async fn live_history_recall() {
+    let dir = TempDir::new("live-recall");
+    let seed = kernel(&isolated(&dir)).await;
+    let handle = seed.handle();
+    let id = new_session(&handle).await;
+    let code = |n: u32| format!("R{:08X}", n.wrapping_mul(0x9E3779B9));
+    for n in 1..=50 {
+        let prompt = format!("Record {n:02} has verification code {}.", code(n));
+        checked_turn(&handle, &id, &prompt, None).await;
+    }
+    check_log(&handle, &id, 50, 50).await;
+    let records = handle.get(SESSION).unwrap().read(&id).await.unwrap();
+    let at = records.last().unwrap().seq;
+    seed.shutdown().await.unwrap();
+
+    let mut failures = Vec::new();
+    for (step, first) in [(40, 11), (20, 6)] {
+        let (mut distribution, model) = live_distribution(&dir);
+        if step == 20 {
+            assert!(distribution.set_config("context-default", "window_step_items", json!(step)));
+        }
+        let host = kernel(&distribution).await;
+        let timing = probe(&host).await;
+        let handle = host.handle();
+        for n in [5, 6, 10, 11, 50] {
+            // Independent branches prevent one answer from leaking into the next question.
+            let branch = handle.get(SESSION).unwrap().fork(&id, at).await.unwrap();
+            let prompt = format!(
+                "Using only the conversation above, what is the verification code for record {n:02}? Reply only with the code, or UNKNOWN if that record is absent. Do not use tools."
+            );
+            timing.lock().unwrap().next_turn();
+            let events = checked_turn(&handle, &branch.id, &prompt, Some(&timing)).await;
+            let t = timing.lock().unwrap();
+            assert_eq!(t.requests.len(), 1, "expected a tool-free answer");
+            let items = &t.previous.as_ref().unwrap().items;
+            let visible = items.iter().any(|item| {
+                matches!(item,
+                rah_protocol::ContextItem::User { text } if text.contains(&code(n)))
+            });
+            assert_eq!(visible, n >= first);
+            let expected = if visible { code(n) } else { "UNKNOWN".into() };
+            let Some(AgentEvent::Completed { output, .. }) = events.last() else {
+                unreachable!()
+            };
+            let answer = output.message.content.trim();
+            eprintln!(
+                "{model} step={step} record={n} visible={visible} expected={expected} answer={answer:?}"
+            );
+            if answer != expected {
+                failures.push((step, n));
+            }
+        }
+        host.shutdown().await.unwrap();
+    }
+    assert!(failures.is_empty(), "recall failures: {failures:?}");
+}
+
+#[tokio::test]
+#[ignore = "live read-only turns, requires RAH_SMALL_MODEL and RAH_SMALL_MODEL_PORT on loopback"]
+async fn live_sustained_reads() {
+    let dir = TempDir::new("live-soak");
+    let (mut distribution, model) = live_distribution(&dir);
     if let Ok(items) = std::env::var("RAH_SOAK_MAX_ITEMS") {
         assert!(distribution.set_config(
             "context-default",
@@ -217,16 +417,7 @@ async fn live_sustained_reads() {
         ));
     }
     let host = kernel(&distribution).await;
-    let timing = Arc::new(Mutex::new(Timing::default()));
-    host.mount(
-        Arc::new(Probe(
-            rah_api::PluginManifest::new("soak-timing", "1"),
-            timing.clone(),
-        )),
-        rah_api::MountOptions::default(),
-    )
-    .await
-    .unwrap();
+    let timing = probe(&host).await;
     let handle = host.handle();
     let id = new_session(&handle).await;
     let mut timings = Vec::new();
@@ -237,9 +428,13 @@ async fn live_sustained_reads() {
     // Four model context items per round cross the default 200-item window.
     let turns = std::env::var("RAH_SOAK_TURNS").map_or(64, |v| v.parse::<usize>().unwrap());
     assert!((2..=256).contains(&turns));
+    // Change the synthetic answers without changing file names or prompts.
+    let offset = std::env::var("RAH_SOAK_CODE_OFFSET").map_or(0, |v| v.parse::<u32>().unwrap());
+    eprintln!("code_offset={offset}");
     for index in 0..turns {
         let file = format!("record-{index:02}.txt");
-        let code = format!("R{:08X}", (index as u32 + 1).wrapping_mul(2654435761));
+        let sequence = offset.wrapping_add(index as u32 + 1);
+        let code = format!("R{:08X}", sequence.wrapping_mul(2654435761));
         std::fs::write(
             dir.workspace().join(&file),
             format!("Verification code: {code}\n"),
@@ -248,9 +443,9 @@ async fn live_sustained_reads() {
         let prompt = format!(
             "Use fs.read exactly once on {file}. Reply only with the verification code from that file. Do not call other tools."
         );
-        *timing.lock().unwrap() = Timing::default();
+        timing.lock().unwrap().next_turn();
         let now = Instant::now();
-        let events = checked_turn(&handle, &id, &prompt).await;
+        let events = checked_turn(&handle, &id, &prompt, Some(&timing)).await;
         timings.push(now.elapsed().as_millis());
         let tools: Vec<_> = events
             .iter()
@@ -271,11 +466,24 @@ async fn live_sustained_reads() {
             index + 1,
             timings[index],
             tools.len(),
-            t.items,
+            t.requests.last().unwrap().items,
             t.assembly_us,
             t.tool_response_ms,
             t.first_text_ms
         );
+        for (i, sample) in t.requests.iter().enumerate() {
+            eprintln!(
+                "round={} request={} items={} shared_items={} tools_changed={:?} input={:?} cached={:?} output={:?}",
+                index + 1,
+                i + 1,
+                sample.items,
+                sample.shared_items,
+                sample.tools_changed,
+                sample.usage.input_tokens,
+                sample.usage.cached_input_tokens,
+                sample.usage.output_tokens
+            );
+        }
     }
     check_log(&handle, &id, turns, calls).await;
     host.shutdown().await.unwrap();

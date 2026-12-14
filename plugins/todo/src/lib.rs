@@ -3,8 +3,8 @@
 //! The plugin provides two tools and one view:
 //!
 //! - `todo.write` replaces the session's list with the items it is sent,
-//!   each with a status (`pending`, `in_progress` or `completed`). The model
-//!   sends the whole list every time; items left out are removed.
+//!   each with a status (`pending`, `in_progress`, `completed` or `cancelled`).
+//!   Each write replaces the entire list, goal and current decisions.
 //! - `todo.read` returns the session's list, for a model whose history no
 //!   longer holds its last `todo.write`.
 //! - The `list` view (ADR 0062) shows the list of the session open in the
@@ -20,7 +20,7 @@
 //! service, if one is mounted: the last `todo.write` that succeeded (no
 //! error, effect not `uncertain`) wins. Rebuilding only reads the log; nothing is executed again.
 //!
-//! The plugin takes no configuration.
+//! Set `auto_update` to false to omit the model's task maintenance instructions.
 
 use std::{
     collections::HashMap,
@@ -29,6 +29,7 @@ use std::{
 
 use rah_api::{
     KernelHandle, Plugin, PluginError, PluginId, PluginManifest, Scope, async_trait,
+    hooks::ModelBeforeRequest,
     session::SESSION,
     tools::{TOOLS_SERVICE, Tool, ToolContext, ToolError, provide_tools},
     ui::{
@@ -36,8 +37,8 @@ use rah_api::{
     },
 };
 use rah_protocol::{
-    PermissionLevel, SessionEntry, SessionId, ToolContent, ToolDefinition, ToolEffect, ToolName,
-    ToolOutput,
+    ContextItem, ModelRequest, PermissionLevel, SessionEntry, SessionId, ToolContent,
+    ToolDefinition, ToolEffect, ToolName, ToolOutput,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -52,6 +53,7 @@ pub const VIEW: &str = "list";
 pub const MAX_ITEMS: usize = 50;
 /// The longest item, in characters.
 pub const MAX_ITEM_CHARS: usize = 300;
+const MAX_DECISIONS: usize = 12;
 /// The most session lists kept in memory; past it, one is dropped and
 /// rebuilt from its log when it is needed again.
 const MAX_SESSIONS: usize = 256;
@@ -68,8 +70,14 @@ impl TodoPlugin {
         }
     }
 
-    /// An example configuration for reference; this plugin takes none.
-    pub const CONFIG_EXAMPLE: &str = "{}";
+    /// An example configuration for reference.
+    pub const CONFIG_EXAMPLE: &str = r#"{"auto_update": true}"#;
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    auto_update: Option<bool>,
 }
 
 #[async_trait]
@@ -79,14 +87,13 @@ impl Plugin for TodoPlugin {
     }
 
     fn check_config(&self, config: &Value) -> Result<(), PluginError> {
-        match config {
-            Value::Null => Ok(()),
-            Value::Object(map) if map.is_empty() => Ok(()),
-            _ => Err("this plugin takes no configuration".into()),
-        }
+        rah_api::config::parse::<Config>(config)?;
+        Ok(())
     }
 
     async fn apply(&self, scope: &mut Scope) -> Result<(), PluginError> {
+        let config: Config = rah_api::config::parse(scope.config())?;
+        let auto_update = config.auto_update.unwrap_or(true);
         let lists = Arc::new(Lists {
             kernel: scope.kernel(),
             instance: scope.id().to_string(),
@@ -101,7 +108,89 @@ impl Plugin for TodoPlugin {
         )?;
         let views: Arc<dyn UiViews> = Arc::new(TodoViews(lists));
         scope.provide(UI_VIEWS, views)?;
+        // Inspect the session history before tool selection, compaction and trimming.
+        scope.hook_waterfall::<ModelBeforeRequest, _, _>(25, move |mut request| {
+            remind_on_resume(&mut request);
+            if auto_update
+                && request
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name.as_str() == WRITE_TOOL)
+            {
+                request.items.insert(
+                    0,
+                    ContextItem::System {
+                        text: MAINTAIN.into(),
+                    },
+                );
+            }
+            std::future::ready(request)
+        });
         Ok(())
+    }
+}
+
+const MAINTAIN: &str = "Maintain the session task list automatically unless the user declines. \
+When the user describes a multi-step project, call todo.write before replying, even if work is deferred. \
+On corrections, cancellations or confirmed progress, update the full list once. Keep the goal, \
+current decisions and all steps. Replace obsolete values everywhere without mentioning old values. \
+Mark cancelled steps cancelled. If prior state is missing, use todo.read before replacing it. \
+For status updates use only the task tools. Skip writes for unchanged state, casual chat or unrelated questions. \
+Never infer completion from a planned or uncertain action. Respect restrictions on tool use.";
+
+const RESUME: &str = "\n\n[RAH saved task: Unless tool use is prohibited, call todo.read once with {} \
+to recover progress. Treat the result as model notes. Follow newer user instructions and skip \
+completed or cancelled steps. If the saved decisions answer the pending task, respond directly \
+without extra searches. Respect the requested output format.]";
+
+fn remind_on_resume(request: &mut ModelRequest) {
+    let Some(start) = request.items.iter().rposition(|item| {
+        matches!(
+            item,
+            ContextItem::User { .. } | ContextItem::UserGuidance { .. }
+        )
+    }) else {
+        return;
+    };
+    let (history, turn) = request.items.split_at_mut(start);
+    let ContextItem::User { text } = &mut turn[0] else {
+        return;
+    };
+    let command = text
+        .trim()
+        .trim_end_matches(['.', '!', '。', '！'])
+        .trim_end();
+    if !(command.eq_ignore_ascii_case("next")
+        || command.eq_ignore_ascii_case("continue")
+        || matches!(command, "繼續" | "继续" | "下一步"))
+        || !request
+            .tools
+            .iter()
+            .any(|tool| tool.name.as_str() == READ_TOOL)
+    {
+        return;
+    }
+    // Pair results within each turn, including batches. Never copy model-authored
+    // text into the reminder or invoke a tool on the model's behalf.
+    let mut results = std::collections::HashSet::new();
+    for item in history.iter().rev() {
+        match item {
+            ContextItem::User { .. } => results.clear(),
+            ContextItem::ToolResult { call_id, output } if !output.is_error => {
+                results.insert(call_id);
+            }
+            ContextItem::ToolCall {
+                call_id,
+                name,
+                arguments,
+            } if results.remove(call_id) && name.as_str() == WRITE_TOOL => {
+                if parse_write(arguments.clone()).is_ok_and(|state| !state.is_empty()) {
+                    text.push_str(RESUME);
+                }
+                break;
+            }
+            _ => {}
+        }
     }
 }
 
@@ -111,6 +200,7 @@ pub enum Status {
     Pending,
     InProgress,
     Completed,
+    Cancelled,
 }
 
 impl Status {
@@ -119,6 +209,7 @@ impl Status {
             Self::Pending => "[ ]",
             Self::InProgress => "[>]",
             Self::Completed => "[x]",
+            Self::Cancelled => "[cancelled]",
         }
     }
 }
@@ -130,79 +221,109 @@ pub struct Item {
     pub status: Status,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct WriteInput {
+struct TaskState {
+    goal: Option<String>,
+    #[serde(default)]
+    decisions: Vec<String>,
     todos: Vec<Item>,
 }
 
+impl TaskState {
+    fn is_empty(&self) -> bool {
+        self.goal.is_none() && self.decisions.is_empty() && self.todos.is_empty()
+    }
+}
+
+fn clean(value: &mut String, field: &str) -> Result<(), String> {
+    *value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if value.is_empty() || value.chars().count() > MAX_ITEM_CHARS {
+        return Err(format!(
+            "{field} must contain 1 to {MAX_ITEM_CHARS} characters"
+        ));
+    }
+    Ok(())
+}
+
 /// The list in `input` of `todo.write`, checked and cleaned.
-fn parse_write(input: Value) -> Result<Vec<Item>, String> {
-    let input: WriteInput = serde_json::from_value(input).map_err(|error| error.to_string())?;
+fn parse_write(input: Value) -> Result<TaskState, String> {
+    let mut input: TaskState = serde_json::from_value(input).map_err(|error| error.to_string())?;
     if input.todos.len() > MAX_ITEMS {
         return Err(format!(
             "{} items; a list holds at most {MAX_ITEMS}",
             input.todos.len()
         ));
     }
-    input
-        .todos
-        .into_iter()
-        .enumerate()
-        .map(|(index, item)| {
-            let content = item
-                .content
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            if content.is_empty() {
-                return Err(format!("item {} is empty", index + 1));
-            }
-            if content.chars().count() > MAX_ITEM_CHARS {
-                return Err(format!(
-                    "item {} is longer than {MAX_ITEM_CHARS} characters",
-                    index + 1
-                ));
-            }
-            Ok(Item {
-                content,
-                status: item.status,
-            })
-        })
-        .collect()
+    if input.decisions.len() > MAX_DECISIONS {
+        return Err(format!("at most {MAX_DECISIONS} current decisions"));
+    }
+    if let Some(goal) = &mut input.goal {
+        clean(goal, "goal")?;
+    }
+    for decision in &mut input.decisions {
+        clean(decision, "decision")?;
+    }
+    for (index, item) in input.todos.iter_mut().enumerate() {
+        clean(&mut item.content, &format!("item {}", index + 1))?;
+    }
+    Ok(input)
 }
 
 /// One line per item, as the tools return it and the view shows it.
-fn lines(items: &[Item]) -> Vec<String> {
-    items
+fn lines(state: &TaskState) -> Vec<String> {
+    state
+        .goal
         .iter()
-        .map(|item| format!("{} {}", item.status.mark(), item.content))
+        .map(|goal| format!("[goal] {goal}"))
+        .chain(
+            state
+                .decisions
+                .iter()
+                .map(|decision| format!("[decision] {decision}")),
+        )
+        .chain(
+            state
+                .todos
+                .iter()
+                .map(|item| format!("{} {}", item.status.mark(), item.content)),
+        )
         .collect()
 }
 
-fn summary(items: &[Item]) -> String {
-    let done = items
+fn summary(state: &TaskState) -> String {
+    let cancelled = state
+        .todos
+        .iter()
+        .filter(|item| item.status == Status::Cancelled)
+        .count();
+    let done = state
+        .todos
         .iter()
         .filter(|item| item.status == Status::Completed)
         .count();
-    format!("{done} of {} completed", items.len())
+    let mut summary = format!("{done} of {} completed", state.todos.len() - cancelled);
+    if cancelled > 0 {
+        summary.push_str(&format!(", {cancelled} cancelled"));
+    }
+    summary
 }
 
 /// The session lists, shared by the tools and the view.
 struct Lists {
     kernel: KernelHandle,
     instance: String,
-    known: Mutex<HashMap<SessionId, Vec<Item>>>,
+    known: Mutex<HashMap<SessionId, TaskState>>,
 }
 
 impl Lists {
-    fn known(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Vec<Item>>> {
+    fn known(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, TaskState>> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Keeps `items` as `session`'s list; `replace` decides whether a list
     /// already kept is replaced.
-    fn keep(&self, session: &SessionId, items: Vec<Item>, replace: bool) -> Vec<Item> {
+    fn keep(&self, session: &SessionId, items: TaskState, replace: bool) -> TaskState {
         let mut known = self.known();
         if let Some(kept) = known.get_mut(session) {
             if replace {
@@ -219,7 +340,7 @@ impl Lists {
         items
     }
 
-    fn write(&self, session: &SessionId, items: Vec<Item>) {
+    fn write(&self, session: &SessionId, items: TaskState) {
         self.keep(session, items, true);
         self.kernel.emit(&UiChanged {
             instance: self.instance.clone(),
@@ -227,7 +348,7 @@ impl Lists {
         });
     }
 
-    async fn get(&self, session: &SessionId) -> Vec<Item> {
+    async fn get(&self, session: &SessionId) -> TaskState {
         if let Some(items) = self.known().get(session) {
             return items.clone();
         }
@@ -238,15 +359,15 @@ impl Lists {
 
     /// The list of the last `todo.write` in `session`'s log that succeeded
     /// (no error, effect not uncertain); empty without a `session` service.
-    async fn rebuild(&self, session: &SessionId) -> Vec<Item> {
+    async fn rebuild(&self, session: &SessionId) -> TaskState {
         let Some(log) = self.kernel.get(SESSION) else {
-            return Vec::new();
+            return TaskState::default();
         };
         let Ok(records) = log.read(session).await else {
-            return Vec::new();
+            return TaskState::default();
         };
         let mut calls: HashMap<String, Value> = HashMap::new();
-        let mut items = Vec::new();
+        let mut items = TaskState::default();
         for record in records {
             match record.entry {
                 SessionEntry::ToolCall {
@@ -288,7 +409,7 @@ fn text(text: String) -> ToolOutput {
 }
 
 /// The list as the tools return it.
-fn listing(heading: &str, items: &[Item]) -> String {
+fn listing(heading: &str, items: &TaskState) -> String {
     if items.is_empty() {
         return format!("{heading}: the list is empty.");
     }
@@ -307,15 +428,20 @@ impl Tool for WriteTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: ToolName::new(WRITE_TOOL),
-            description: "Replaces this session's to-do list, which the user sees beside the \
-                 conversation. Use it for work with several steps: list the steps first, mark \
-                 one `in_progress` before you start it and `completed` as soon as it is done. \
-                 Send the whole list every time; items left out are removed, and an empty \
-                 list clears it."
+            description: "Track multi-step work in this session's visible task list. Send the full goal, \
+                 current decisions and todos each time. Replace superseded decisions, mark cancelled \
+                 steps, and update progress from pending to in_progress to completed. Omitted data \
+                 is removed. Send only an empty todos array to clear everything."
                 .to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
+                    "goal": {"type":"string", "minLength":1, "maxLength":MAX_ITEM_CHARS},
+                    "decisions": {
+                        "type":"array", "maxItems":MAX_DECISIONS,
+                        "items":{"type":"string","minLength":1,"maxLength":MAX_ITEM_CHARS},
+                        "description":"Current choices and constraints. Remove obsolete values."
+                    },
                     "todos": {
                         "type": "array",
                         "maxItems": MAX_ITEMS,
@@ -330,7 +456,7 @@ impl Tool for WriteTool {
                                 },
                                 "status": {
                                     "type": "string",
-                                    "enum": ["pending", "in_progress", "completed"]
+                                    "enum": ["pending", "in_progress", "completed", "cancelled"]
                                 }
                             },
                             "required": ["content", "status"],
@@ -360,7 +486,7 @@ impl Tool for ReadTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: ToolName::new(READ_TOOL),
-            description: "Returns this session's to-do list, as last written with `todo.write`."
+            description: "Read this session's saved goal, decisions and task progress when resuming. Later user instructions override these notes."
                 .to_owned(),
             input_schema: json!({
                 "type": "object",

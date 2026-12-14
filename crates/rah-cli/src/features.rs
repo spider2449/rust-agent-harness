@@ -284,7 +284,7 @@ pub const FEATURES: [Feature; 15] = [
     },
     Feature {
         name: "todo",
-        summary: "a to-do list the model keeps per session (`todo.*`), shown in the Web UI",
+        summary: "a per-session goal, decisions and task list (`todo.*`), shown in the Web UI",
         argument: None,
         needs_any: &[],
         mount: Mount::Plugin {

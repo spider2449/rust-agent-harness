@@ -16,6 +16,85 @@ fn assistant(text: &str) -> ContextItem {
     ContextItem::Assistant { text: text.into() }
 }
 
+#[test]
+fn only_a_standalone_follow_up_gets_the_continuation_hint() {
+    for command in [" Next! ", "CONTINUE.", "繼續。", "继续", "下一步！"] {
+        let mut items = vec![
+            user("plan"),
+            assistant("first"),
+            user(command),
+            call("1"),
+            result("1"),
+        ];
+        let mut expected = items.clone();
+        expected[2] = user(&format!("{command}{CONTINUATION_HINT}"));
+        hint_continuation(&mut items);
+        hint_continuation(&mut items);
+        assert_eq!(items, expected);
+    }
+    for mut items in [
+        vec![user("next")],
+        vec![user("plan"), user("next file")],
+        vec![user("plan"), user("繼續整理")],
+        vec![
+            user("plan"),
+            user("next"),
+            ContextItem::UserGuidance {
+                text: "stop".into(),
+            },
+        ],
+        vec![user("plan"), assistant("continue")],
+    ] {
+        let original = items.clone();
+        hint_continuation(&mut items);
+        assert_eq!(items, original);
+    }
+}
+
+#[tokio::test]
+async fn continuation_hint_is_request_local_and_opt_in() {
+    for enabled in [true, false] {
+        let kernel = Kernel::new();
+        let mut config = json!({"system":"custom", "environment":false});
+        if enabled {
+            config["continuation_hint"] = json!(true);
+        }
+        kernel
+            .mount(
+                Arc::new(ContextPlugin::new("context")),
+                MountOptions::with_config(config),
+            )
+            .await
+            .unwrap();
+        let mut history = vec![user("task"), assistant("first"), user("next")];
+        let shaped = kernel
+            .handle()
+            .waterfall::<ModelBeforeRequest>(request(history.clone()))
+            .await
+            .unwrap();
+        let expected = if enabled {
+            format!("next{CONTINUATION_HINT}")
+        } else {
+            "next".into()
+        };
+        assert_eq!(
+            shaped.items[0],
+            ContextItem::System {
+                text: "custom".into()
+            }
+        );
+        assert_eq!(shaped.items[3], user(&expected));
+        history.extend([assistant("second"), user("new task")]);
+        let shaped = kernel
+            .handle()
+            .waterfall::<ModelBeforeRequest>(request(history.clone()))
+            .await
+            .unwrap();
+        assert_eq!(&shaped.items[1..], history);
+        kernel.shutdown().await.unwrap();
+    }
+}
+
 fn call(id: &str) -> ContextItem {
     ContextItem::ToolCall {
         call_id: id.into(),
@@ -197,33 +276,30 @@ fn the_window_starts_at_a_user_message_and_marks_the_omission() {
 
 #[test]
 fn full_windows_keep_the_same_prefix_until_the_next_group() {
+    check_window_prefix(DEFAULT_WINDOW_STEP, &[51, 61]);
+    check_window_prefix(20, &[51, 56, 61]);
+}
+
+fn check_window_prefix(step: usize, cuts: &[usize]) {
     let window = Window {
         max_items: 200,
         max_chars: 200_000,
     };
     let mut items = Vec::new();
     let mut previous = Vec::new();
-    for turn in 1..=61 {
+    let mut omitted = 0;
+    for turn in 1..=64 {
+        if cuts.contains(&turn) {
+            omitted += step;
+        }
         let id = turn.to_string();
         items.push(user(&id));
         for after_call in [false, true] {
             if after_call {
                 items.extend([call(&id), result(&id)]);
             }
-            let shaped = shape_with_step(
-                request(items.clone()),
-                Some("system"),
-                None,
-                window,
-                DEFAULT_WINDOW_STEP,
-            )
-            .items;
-            let omitted = match turn {
-                1..=50 => 0,
-                51..=55 => 20,
-                56..=60 => 40,
-                _ => 60,
-            };
+            let shaped =
+                shape_with_step(request(items.clone()), Some("system"), None, window, step).items;
             assert_eq!(
                 shaped[0],
                 ContextItem::System {
@@ -240,13 +316,54 @@ fn full_windows_keep_the_same_prefix_until_the_next_group() {
             }
             assert_eq!(&shaped[1 + usize::from(omitted > 0)..], &items[omitted..]);
             assert!(items.len() - omitted <= window.max_items);
-            if after_call || !matches!(turn, 51 | 56 | 61) {
+            if after_call || !cuts.contains(&turn) {
                 assert!(shaped.starts_with(&previous), "turn {turn}");
             }
             previous = shaped;
         }
         items.push(assistant("done"));
     }
+}
+
+#[test]
+fn smaller_groups_keep_a_large_turn_and_still_share_a_prefix() {
+    let window = Window {
+        max_items: 200,
+        max_chars: 10_000,
+    };
+    let mut history: Vec<_> = (0..51)
+        .flat_map(|i| {
+            let id = i.to_string();
+            [user(&id), call(&id), result(&id), assistant("done")]
+        })
+        .collect();
+    // Dropping 40 items would also drop the large result in the sixth
+    // turn. A 20-item cut leaves it intact and fits both limits.
+    history[22] = ContextItem::ToolResult {
+        call_id: "5".into(),
+        output: ToolOutput {
+            content: vec![ToolContent::Text("x".repeat(1100))],
+            is_error: false,
+        },
+    };
+    let first = shape_with_step(
+        request(history.clone()),
+        None,
+        None,
+        window,
+        DEFAULT_WINDOW_STEP,
+    );
+    assert_eq!(&first.items[1..], &history[20..]);
+    history.push(user("next"));
+    let next = shape_with_step(
+        request(history.clone()),
+        None,
+        None,
+        window,
+        DEFAULT_WINDOW_STEP,
+    );
+    assert!(next.items.starts_with(&first.items));
+    assert_eq!(&next.items[1..], &history[20..]);
 }
 
 #[test]

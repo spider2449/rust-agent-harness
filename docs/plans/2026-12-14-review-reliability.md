@@ -130,6 +130,572 @@ from the RAH build and browser tests. Both runs also had slow requests on
 turns 52, 55, 58 and 64 without a window shift. These timings describe
 this machine and workload. They do not establish an end-to-end speedup.
 
+### Request prefix comparison
+
+The sustained read probe now prints one additional line per model request.
+`shared_items` counts equal leading context items in consecutive shaped
+requests, including the transition from the previous turn. Compare it with
+the **preceding** request's `items`. `tools_changed` compares the ordered
+definitions separately. Input, cached input and output counts come from
+provider usage events. `None` means unreported. Equal items do not guarantee
+equal tokens or cache reuse. The probe retains one request in memory and
+prints counts only.
+
+On 2026-12-14 a loopback Chat Completions stub answered the same 64 synthetic
+reads twice. It returned an `fs_read` call for each requested file and
+echoed the code from each tool result. For each POST, the stub compared
+the parsed messages with the preceding message list and compared the
+remaining JSON fields separately. All 128 reads and answers were correct.
+All non-message fields stayed equal within each run.
+
+| 200-item window | Turns where the previous message list was no longer a prefix |
+| --- | --- |
+| Exact | 51 through 64, first request only |
+| 20-item groups | 51, 56 and 61, first request only |
+
+With grouping, the first requests of turns 52, 55, 58 and 64 retained
+all 185, 197, 189 and 193 preceding messages respectively. This checks
+RAH's request construction with synthetic replies. The stub performs no
+inference. To investigate a slow live turn, compare its first request's
+shared items and cached input with the preceding request, then check the
+provider's prompt processing time if available.
+
+### Local Strata observations
+
+On 2026-12-14 the live probe used the model and port above. Two complete
+turns each read exactly one correct file and returned the correct code.
+The run was stopped during turn 3 because other traffic was interleaved.
+The table matches the client usage events to local Strata metrics by
+order and input and output counts. Each adjacent pair of rows had another
+request between them on the server.
+
+| Turn | Request | Shared / preceding items | Input tokens | Cached tokens | Prompt ms | Decode ms |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Tool | Initial | 3330 | 0 | 7553 | 1746 |
+| 1 | Answer | 2 / 2 | 3384 | 0 | 7628 | 1064 |
+| 2 | Tool | 4 / 4 | 3433 | 0 | 7755 | 1600 |
+| 2 | Answer | 6 / 6 | 3486 | 0 | 7855 | 909 |
+
+Turn times were 28.13 and 31.85 seconds. Request hooks took 2.40 and
+2.75 milliseconds in total per turn. The server reported zero reuse even
+as the preceding context stayed intact. This does not establish why reuse
+failed or explain all the time outside prompt processing and decoding.
+
+A second run began with an idle server. The very first turn hit the probe's
+90-second deadline. Strata eventually reported 155.2 seconds of prompt
+processing for 3330 tokens, zero output tokens and no decoding. At
+39 seconds the GPU reported 100% utilization and about 98% of its memory
+in use. These samples do not identify the cause. No history cut was possible
+on this first request. The probe now prints the partial request measurements
+on timeout. Do not treat either partial run as a 64-turn comparison.
+
+For a smaller control, four synthetic conversations went directly to
+the same loopback Chat Completions endpoint without tools or streaming.
+Each used a distinct list prompt, temperature zero and a 12-token output
+limit. The follow-up appended the assistant reply and a short user message.
+In alternating cases, an unrelated synthetic request ran between the two
+messages. The server was idle before each submission.
+
+| Case | Intervening request | Follow-up input | Cached tokens | Prompt ms |
+| --- | --- | ---: | ---: | ---: |
+| A | No | 231 | 216 | 727 |
+| B | Yes | 230 | 0 | 712 |
+| C | No | 230 | 215 | 625 |
+| D | Yes | 230 | 0 | 1435 |
+
+Interleaving reproduced loss of reuse in this small sample. Prompt times
+overlap, so this does not quantify the delay in a long session. For a
+future long comparison, first establish a stable first-turn latency and
+use an otherwise idle provider throughout the run.
+
+### RTX 3060 memory and PCIe observations
+
+On 2026-12-14, the running Strata process used a 2048-token chunk and
+a 2048 MiB VRAM reserve. No settings were changed. Windows GPU Process
+Memory reported 10984.8 MiB dedicated and 6774 MiB shared for Strata both
+at idle and during a slow request. The engine reported 5593 experts on
+the GPU and 4647 on the host. Shared memory alone cannot distinguish
+planned host allocations from memory pressure. The whole GPU had about
+200 MiB free according to NVIDIA's counters.
+
+The test sent synthetic lists directly to the local Chat Completions API,
+with no tools, no streaming, temperature zero and at most five output
+tokens. Each new list used a different prefix. Each follow-up appended
+the two-token answer and a request to reply with END. The server was
+idle before submission. NVML samples cover the whole GPU. Rates are
+median receive and transmit readings in MiB/s during the estimated prompt
+interval, measured from submission for the server-reported prompt duration.
+
+| Input | Reused | Prompt ms | Samples | PCIe RX | PCIe TX |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 215 | 0 | 1316 | 8 | 8437 | 7955 |
+| 232 | 217 | 404 | 3 | 7488 | 7981 |
+| 524 | 0 | 1851 | 11 | 9367 | 7751 |
+| 541 | 526 | 452 | 3 | 7921 | 8477 |
+
+The next fresh prompt had 1124 tokens. The client timed out at 45 seconds.
+Across 262 samples during that interval the median PCIe rates were 5114
+MiB/s RX and 8108 MiB/s TX at 50.9 W. The GPU stayed busy and the queue
+was empty at the 45-second check. The faster 524-token request had a
+higher median receive rate. These samples do not establish PCIe saturation
+or a GPU memory eviction.
+
+Strata eventually logged **196.24 seconds** of prompt processing for the
+1124-token request, with zero reused tokens and zero output tokens. Once
+the server became idle, a separate conversation appended four 88-item
+synthetic lists one at a time, retaining each previous reply.
+
+| Input | Reused | Newly processed | Prompt ms | Decode ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 375 | 0 | 375 | 1802 | 270 |
+| 740 | 377 | 363 | 848 | 4038 |
+| 1105 | 742 | 363 | 2401 | 308 |
+| 1470 | 1107 | 363 | 3164 | 569 |
+
+The 1105-token and 1470-token requests both finished prompt processing
+in under four seconds. Total context length alone does not predict this
+stall. These direct calls bypassed RAH. The prompts differed and the
+slow call outlived its client, so the measurements cannot establish a
+size threshold or a speedup.
+
+### VRAM reserve comparison after reload
+
+On 2026-12-14 the RTX 3060 ran three fresh loads, in the order shown.
+The original controller served the first case. Separate loopback
+controllers used temporary copies of the profile for the other two,
+with only one model loaded at a time. All used the same model, MTP
+speculation setting of 2, 2048-token chunk and int8 KV. Engine logs
+showed that MTP raised the 2048 MiB setting to a 2340 MiB floor.
+
+Each load received five synthetic prompts, each followed by a continuation,
+using the direct API settings above. The lists contained 48, 120, 240,
+240 and 240 entries. Each entry was `item` followed by its zero-based
+index, separated by comma and space. Prompts used distinct prefixes
+within a run and the same sequence across loads. All 30 responses
+matched the expected OK or END. The table shows median server prompt
+times over the three 1124-token fresh inputs and their 1141-token
+continuations (1126 tokens reused). Free memory is the minimum sampled
+with NVIDIA's command-line utility after those six responses, not a
+guarantee of available memory during inference.
+
+| Reserve MiB | Effective floor MiB | GPU experts | Free MiB | Fresh ms | Continuation ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2048 | 2340 | 5604 | 566 | 1060.7 | 170.8 |
+| 3072 | 3072 | 4681 | 1293 | 1120.1 | 185.6 |
+| 4096 | 4096 | 3415 | 2247 | 1255.9 | 233.7 |
+
+The same first 1124-token prompt that previously stalled took 1100.9 ms
+after reloading at the original setting. Increasing the reserve was not
+necessary for that recovery. At 3072 MiB the measured free memory grew
+by 727 MiB and the median fresh prompt took 5.6% longer. This is a
+candidate for a shared GPU, pending sustained use with other applications.
+One load per setting cannot separate the effects of load order, changing
+desktop activity and learned expert placement. The original controller
+reloaded the original profile and its file contents were verified unchanged.
+
+### Sustained check on the restored profile
+
+On 2026-12-14 the original controller loaded the 2048 MiB profile again
+(5617 GPU experts, 530 MiB free immediately after loading). With 200
+items and a 20-item step, all 64 RAH turns read exactly the requested
+file once and returned the correct code. Total time was 194.00 seconds,
+p50 1522 ms, p95 9891 ms and maximum 10612 ms. All 128 requests matched
+consecutive Strata metrics records by input, reused and output token counts.
+The tool definitions stayed equal. All 64 second requests reported reuse.
+
+| First request in a turn | Turns | Median prompt ms | Median turn ms |
+| --- | ---: | ---: | ---: |
+| Initial request | 1 | 3766.0 | 5547 |
+| History cut, zero reuse | 3 | 8320.1 | 9799 |
+| Complete preceding prefix, zero reuse | 9 | 8401.2 | 9699 |
+| Complete preceding prefix, some reuse | 51 | 360.5 | 1502 |
+
+The cuts were at turns 51, 56 and 61. The other misses occurred at
+13, 29, 30, 35, 37, 45, 52, 55 and 64. Turn 58 reused 8046 of 8086
+input tokens this time. No intervening requests were observed. Equal
+provider-neutral items cannot establish that the provider's rendered
+tokens, including the previous generated answer, matched its stored
+state. The cause of these nine misses remains open. Only the original
+profile was tested for 64 turns.
+
+### Comparing answers with the following request
+
+For the restored profile, pair each second request (the verification
+code answer) with the next turn's first request. Omit the three window
+cuts. All 60 transitions retained the previous item list and identical
+tools. The next input count always equalled the preceding input plus its
+output plus 39 tokens. Counts alone cannot show token identity.
+
+Using the previous answer's Strata metrics, compute
+`output_tokens - drafts_accepted - drafts_offered / 2` with ordinary
+division. The divisor reflects the configured MTP speculation setting
+of 2. This is an empirical comparison of server counters, not an API
+guarantee. No provider-specific rule runs in the harness.
+
+| Difference | Transitions | Following request's cached tokens | Median prompt ms |
+| ---: | ---: | --- | ---: |
+| 0 | 29 | Previous input plus output | 358.0 |
+| 1 | 22 | Previous input plus output minus one | 371.0 |
+| −1 | 9 | Zero | 8401.2 |
+
+The exact −1 condition was identified after inspecting those 60 cases.
+In a separate short control, 24 synthetic tool replies and their follow-ups
+were submitted directly to Strata. All answers matched, all follow-ups
+reported reuse and none met the condition. Two earlier plain-text trials
+hit their output limits and were excluded from the tool comparison.
+
+For new codes with unchanged file names and user prompts, set
+`RAH_SOAK_CODE_OFFSET=1000`, `RAH_SOAK_TURNS=32`,
+`RAH_SOAK_MAX_ITEMS=200` and `RAH_SOAK_WINDOW_STEP=20` before running
+`live_sustained_reads`. The offset defaults to zero. The first ten turns
+showed a counterexample at turn 3. The previous answer had 8 output tokens,
+5 accepted drafts and 7 offered drafts. The difference was −0.5 and the
+following request reported zero reuse. After inspecting those ten turns,
+the comparison was broadened to any negative difference for turns 11–32.
+
+All 32 turns returned the correct code with exactly one correct read.
+The 64 requests matched consecutive server records by input, output and
+reused counts. There were no cuts or tool changes. All 31 transitions
+again added the preceding output plus 39 tokens. The exact −1 condition
+identified turns 17, 27 and 30 but missed turns 3 and 29 (both −0.5).
+In the remaining 22 transitions, turns 17, 27, 29 and 30 were the only
+negative differences and the only misses. Across the full 32-turn run
+the median elapsed time was 12.38 seconds for the five misses and 3.05
+seconds for the 26 transitions with reuse. The first turn is separate.
+
+This association is specific to the observed model, server and workload.
+It does not establish the cause of a cache miss.
+
+### MTP comparison with identical synthetic files
+
+On 2026-12-14 the RTX 3060 ran the 32-turn offset-1000 test above twice.
+Each run started with a fresh model load, a 2048 MiB configured reserve,
+int8 KV and a 2048-token chunk. The first used a temporary loopback
+controller with `drafting` and `qwen4_mtp_mode` set to `off`. The second
+used the restored original controller with MTP and speculation setting 2.
+Engine status and startup arguments confirmed the respective modes.
+The original profile's SHA-256 was unchanged.
+
+Both runs made 32 correct single reads and returned 32 correct answers.
+All 64 requests in each run matched consecutive Strata records, with
+equal input and output token counts at each position across runs. No
+history cuts or tool changes occurred. Exclude turn 1 when counting
+cross-turn misses. Include it in elapsed time and nearest-rank percentiles.
+Decode throughput is 1242 output tokens divided by summed server decode
+seconds. Model loading is excluded.
+
+| Metric | MTP off | MTP on |
+| --- | ---: | ---: |
+| Zero reuse on the next turn | 0/31 | 4/31 |
+| Uncached input tokens across all requests | 5332 | 26985 |
+| Total prompt processing | 20.73 s | 42.18 s |
+| Total decoding | 20.65 s | 21.58 s |
+| Decode tokens per second | 60.15 | 57.57 |
+| Turn p50 | 1.244 s | 1.260 s |
+| Turn p95 | 1.381 s | 7.309 s |
+| Total elapsed | 42.88 s | 65.26 s |
+| GPU experts at load | 5934 | 5561 |
+| Free GPU memory after run | 1995 MiB | 412 MiB |
+
+With MTP on, turns 3, 27, 29 and 30 reported zero reuse. These were
+exactly the four transitions with a negative draft-counter difference.
+Turn 17 retained reuse this time. All 32 within-turn continuations reused
+tokens in both runs. Prompt processing accounted for 21.45 of the 22.38
+additional seconds with MTP on.
+
+For this short, tool-heavy workload, disabling MTP reduced elapsed time
+by 34.3%. There was one run per mode in a fixed order. The change also
+affected GPU memory availability and expert placement. This comparison
+cannot isolate a specific engine defect or predict long-answer throughput.
+
+### 64 turns with the RAH launcher
+
+On 2026-12-14 the separate `start-strata-rah.bat` launcher loaded
+`strata-3060-rah.json` on the same RTX 3060. Strata reported drafting
+and speculation off, 5932 GPU experts and no offered drafts. The test
+used the model and port above, 64 turns, code offset 0, 200 items and
+a 20-item step. The comparison uses the earlier
+[restored-profile run](#sustained-check-on-the-restored-profile).
+The runs were separate, with one load per profile.
+
+Both runs answered all 64 turns correctly with one correct read per turn.
+Each run matched 128 consecutive server records. At every request
+position, input and output token counts, item counts and shared prefix
+lengths matched across runs. Both generated 2491 tokens in total.
+
+| Metric | RAH launcher, MTP off | Original, MTP on |
+| --- | ---: | ---: |
+| Zero reuse with intact preceding context | 0/60 | 9/60 |
+| Zero reuse after a history cut | 3/3 | 3/3 |
+| Uncached input tokens | 30903 | 93312 |
+| Prompt processing | 59.92 s | 136.84 s |
+| Decode tokens per second | 56.88 | 46.90 |
+| Turn p50 | 1.340 s | 1.522 s |
+| Turn p95 | 4.186 s | 9.891 s |
+| Total elapsed | 107.52 s | 194.00 s |
+
+The RAH launcher's elapsed time was 44.6% lower. Its first requests
+after the cuts at turns 51, 56 and 61 still had to process the entire
+prompt. Those turns took 7.823, 7.675 and 7.756 seconds respectively.
+Reuse resumed on the second request of each turn. All 60 turns after
+the initial turn without a cut completed in at most 1.482 seconds.
+The test service was stopped afterwards. These timings describe short
+tool calls and answers on this host. They do not establish the same
+benefit for other workloads or isolate MTP from GPU memory placement.
+
+### Comparing 20 and 40 item steps
+
+On 2026-12-14 the same RAH launcher and 64 synthetic reads were used
+with `RAH_SOAK_WINDOW_STEP=40` and compared with the preceding 20-item
+run. Both had MTP off, a 200-item limit, code offset zero and no
+intervening server requests. Each made exactly one correct read and
+returned the correct code on every turn. Both generated 2491 tokens.
+
+| Metric | Step 20 | Step 40 |
+| --- | ---: | ---: |
+| Turns changing the history prefix | 51, 56, 61 | 51, 61 |
+| Uncached input tokens | 30903 | 22055 |
+| Elapsed time, turns 51–64 | 38.00 s | 31.96 s |
+| Elapsed time, all 64 turns | 107.52 s | 100.74 s |
+| Turn p50 | 1.340 s | 1.325 s |
+| Turn p95 | 4.186 s | 1.515 s |
+| Slowest turn | 7.823 s | 7.679 s |
+
+The larger step avoided one full prompt read. The two remaining cuts
+took 7.679 and 7.637 seconds. With 64 samples the nearest-rank p95
+excludes the three slowest turns, including the initial request in the
+40-item run. The main change is how often the delay occurs. Immediately
+after the first cut, 40 previous four-item turns remained instead of 45.
+The test checks current file reads and does not measure recall of older
+information.
+
+The live comparison used explicit steps before rebuilding. After the
+default changed to 40, a rebuilt client reproduced both cut schedules
+against the loopback stub with the default and an explicit step of 20.
+Plugin tests cover smaller groups when the extra omissions would exceed
+the byte allowance. The live workload did not need this fallback.
+
+The offline `turn_soak` regression compares the second model request at
+each cut with the corresponding slice of the complete session log. Both
+64-turn runs preserved all 256 conversation items on disk. With the
+default step, the earliest retained turns were 11 and 21 at turns 51
+and 61. With a step of 20 they were 6, 11 and 16 at turns 51, 56 and 61.
+Each retained slice matched through the current tool result. This checks
+what the model receives.
+
+### Recall at the first history cut
+
+On 2026-12-14 the mock model seeded 50 four-item echo turns with distinct
+verification codes in a temporary session. Local Qwen4-35B-A3B-Compact
+on the RAH launcher answered each question on a separate branch of that
+session at turn 51. Each answer took one request without tools. The probe
+checked code visibility in the outgoing user messages before scoring.
+
+| Step | Records visible among the five queried | Correct codes | Correctly identified as missing | Exact replies |
+| --- | --- | --- | --- | --- |
+| Default 40 | 11, 50 | 2/2 | 3/3 | 4/5 |
+| 20 | 6, 10, 11, 50 | 4/4 | 1/1 | 5/5 |
+
+The strict test failed for record 10 at step 40. The model explained
+that only records 11 through 50 remained before giving `UNKNOWN`.
+The missing-record column includes that response after manual review.
+The smaller step kept two additional queried codes available. Each code
+appeared repeatedly in its echo turn, so this small sample cannot predict
+recall of a single mention in natural conversation.
+
+Wait for Strata to report ready, set the model and port as above, then run
+
+```powershell
+cargo test -p rah-cli --test turn_soak live_history_recall -- --ignored --nocapture
+```
+
+### Single mentions in workshop planning
+
+The `turn_soak` fixture seeds 100 scripted question-and-answer turns about
+an arts festival. Six user messages each supply a different detail once.
+The replies acknowledge the decisions without repeating them. Each question
+starts a separate branch at turn 101, when the new prompt exceeds 200 items.
+The offline test and the live probe count all six answer strings in every
+serialized RAH model request. Retained answers must appear once and omitted
+answers must be absent. The live probe also requires a single request and
+compares the trimmed reply with the answer or `UNKNOWN`, ignoring ASCII case.
+
+On 2026-12-14 local Qwen4-35B-A3B-Compact on the RAH launcher completed
+all 12 questions in 63.99 seconds.
+
+| Step | First retained turn | Recalled turns | Correct UNKNOWN turns |
+| --- | ---: | --- | --- |
+| Default 40 | 21 | 21, 55, 100 | 10, 11, 20 |
+| 20 | 11 | 11, 20, 21, 55, 100 | 10 |
+
+The smaller step kept the badge color and catering surname available.
+Both settings recovered every visible answer. This run used templated
+dialogue and short identifiers. It did not test conflicting updates or
+multi-step reasoning.
+
+Run the first command offline. For the second, use the loopback model and
+port above after Strata reports ready.
+
+```powershell
+cargo test -p rah-cli --test turn_soak single_mentions_follow_the_history_cut
+cargo test -p rah-cli --test turn_soak live_single_mention_recall -- --ignored --nocapture
+```
+
+### Corrections during workshop planning
+
+The second workshop fixture changes five decisions without repeating their
+old values. It retains the shuttle pickup as an unchanged control. Questions
+and scoring are identical to the single-mention run. Each question starts
+from the same 100-turn history on a separate branch. The offline test
+checks that each retained value occurs once, that omitted values are absent
+and that visible corrections follow their originals.
+
+| Decision | Original turn | Correction turn | Step 40 sees | Step 20 sees |
+| --- | ---: | ---: | --- | --- |
+| Check-in room | 10 | 15 | Neither | Correction only |
+| Badge color | 11 | 19 | Neither | Both |
+| Catering surname | 20 | 22 | Correction only | Both |
+| Projector locker | 21 | 48 | Both | Both |
+| Wi-Fi name | 55 | 95 | Both | Both |
+| Shuttle entrance | 100 | None | Original | Original |
+
+On 2026-12-14 local Qwen4-35B-A3B-Compact completed 12 questions in
+63.45 seconds. Manual review found the latest value in all six cases
+with both versions and both cases with only the correction. Both missing
+decisions received UNKNOWN and both controls received Foxglove. The strict
+test failed with 4/6 exact replies at step 40 and 5/6 at step 20. The
+model wrapped Norcott in Markdown bold at both steps and UNKNOWN for
+the room at step 40. This run covers one explicit change per decision.
+
+Run the offline check first. The second command uses the same loopback
+settings as the single-mention probe.
+
+```powershell
+cargo test -p rah-cli --test turn_soak corrections_follow_the_history_cut
+cargo test -p rah-cli --test turn_soak live_correction_recall -- --ignored --nocapture
+```
+
+### Continuing a task after repeated changes and a cancellation
+
+At turn 26 the user requests four festival cards in order. They change
+the projector locker twice, cancel the lunch card at turn 74 and change
+the guest network from Ternwick to Brindleford (95) to Willowmere (98).
+After the 100 scripted turns, the main session receives `start cards`
+and three successive `next` messages. A separate branch after card one asks
+directly for the latest network name. The probe checks each non-system
+history against the retained log and actual preceding answers. Both paths
+include all three network names in order.
+
+On 2026-12-14 local Qwen4-35B-A3B-Compact gave these replies on Strata.
+
+| Case | Expected | Default 40 | Step 20 |
+| --- | --- | --- | --- |
+| First card | H-319 | H-319 | H-319 |
+| Direct question on fork | Willowmere | Willowmere | Willowmere |
+| First next | Willowmere | Brindleford | Brindleford |
+| Second next | Foxglove | Foxglove entrance | Foxglove |
+| Third next | DONE | DONE | DONE |
+
+Both sequences skipped lunch and stopped on schedule. Seven of ten
+replies matched exactly. The extra word on the entrance card accounts
+for one mismatch. In an earlier run without the fork both steps also
+returned Brindleford on the first continuation. Only step 20 added the
+extra word in that run. The results do not establish a benefit from
+changing the window step for this task.
+
+Run the first check offline and the second with the loopback settings above.
+
+```powershell
+cargo test -p rah-cli --test turn_soak card_instructions_survive_follow_up_turns
+cargo test -p rah-cli --test turn_soak live_card_continuation -- --ignored --nocapture
+```
+
+### Continuation reminder comparison
+
+On 2026-12-14 the same card probe compared standalone `next` requests
+with and without a reminder on local Qwen4-35B-A3B-Compact. The probe
+checks the actual model input, the retained history and the rebuilt log.
+Only the current command in the model request gets the reminder.
+Each run includes five replies per step, including the direct question.
+
+An initial system prompt reminder left both stale names unchanged.
+With the selected reminder appended to the current input, the first run
+passed 10/10 in 45.41 s. A repeat passed 7/10 in 44.89 s. At step 40 the
+model returned Brindleford, then Willowmere, then Foxglove, leaving the
+sequence one step behind. A shorter reminder also showed this failure.
+The feature remains opt-in. Removing the reminder from prior inputs on
+later turns changes the shared prefix. The timings do not isolate the
+cost of cache misses.
+
+| Final comparison | Exact replies | Latest network on next | Elapsed |
+| --- | ---: | ---: | ---: |
+| Off | 6/10 | 0/2 | 24.42 s |
+| On | 9/10 | 2/2 | 44.69 s |
+
+Both strict tests failed. With the reminder off, both steps returned
+Brindleford and added "entrance" to Foxglove. With it on, step 40
+returned DONE one turn early and skipped the entrance. All step 20
+replies matched. These are repeated trials of one scripted task.
+
+With the loopback settings above, compare the two modes in PowerShell.
+Each command returns a failing test status for any exact mismatch.
+
+```powershell
+$env:RAH_SOAK_CONTINUATION_HINT = '0'
+cargo test -p rah-cli --test turn_soak live_card_continuation -- --ignored --nocapture
+$env:RAH_SOAK_CONTINUATION_HINT = '1'
+cargo test -p rah-cli --test turn_soak live_card_continuation -- --ignored --nocapture
+Remove-Item Env:RAH_SOAK_CONTINUATION_HINT
+```
+
+### Resuming from a saved task
+
+On 2026-12-14 two separate probes passed on local Qwen4-35B-A3B-Compact
+with the optional `todo` feature. In the first, the user explicitly asked
+the model to save the plan and later replace the network decision and cancel
+the lunch card. The two successful writes retained the completed locker
+card and pending network card. The final run took 12.24 seconds.
+
+The second probe seeded two successful writes using the mock model, then
+restarted the harness with a six-item history limit. Neither network name
+appeared in the shaped history before the first call. On `next`, Qwen4
+called only `todo.read` and returned Willowmere in 7.53 seconds. The offline
+variant also confirmed that a fork taken between writes retained Brindleford.
+
+These probes test explicit updates and retrieval separately. They do not
+show that a model will maintain the list without prompting or solve the
+earlier continuation failure when no list exists. The feature is optional.
+
+```powershell
+cargo test -p rah-cli --test turn_soak saved_task_survives_restart_and_fork
+cargo test -p rah-cli --test turn_soak live_task_correction -- --ignored --nocapture
+cargo test -p rah-cli --test turn_soak live_saved_task_resume -- --ignored --nocapture
+```
+
+### Automatic task updates
+
+On 2026-12-14 the local Qwen4-35B-A3B-Compact probe used four messages
+without tool names or requests to save a list. Before the maintenance
+instruction the model skipped the initial write, kept both network names
+in the correction and attempted an unrelated Git operation in a temporary
+directory without a repository.
+
+With the optional `todo` feature and its default `auto_update` setting, two
+runs produced one write for the initial plan, one for the correction and
+cancellation, none for a thank-you, and one for confirmed completion.
+The final run checked logged writes and results in 21.69 seconds. The
+last list had two completed items, one cancelled item and the current
+network name. The model also retained the instruction to defer making
+cards. This test checks the specific decisions and statuses above. It
+does not establish that a model will remove every outdated note.
+
+The explicit correction and restart probes also passed with the new
+instruction. Run the automatic case with the same loopback settings.
+
+```powershell
+cargo test -p rah-cli --test turn_soak live_automatic_task_updates -- --ignored --nocapture
+```
+
 ## Branch switching regression
 
 During the full Edge suite the edit after regeneration timed out. The
