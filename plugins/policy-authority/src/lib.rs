@@ -92,7 +92,7 @@ impl Plugin for PolicyAuthorityPlugin {
         let in_flight = InFlight::new(config.max_in_flight.unwrap_or(DEFAULT_MAX_IN_FLIGHT));
         let policy = std::sync::Arc::new(Policy::new(config)?);
         let request_policy = policy.clone();
-        scope.hook_waterfall::<ModelBeforeRequest, _, _>(5, move |mut request| {
+        scope.hook_waterfall::<ModelBeforeRequest, _, _>(15, move |mut request| {
             // If selection needs approval, keep the normal catalog available.
             request.tools.retain(|tool| {
                 tool.name.as_str() != TOOL_SELECTION_NAME

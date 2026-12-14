@@ -127,7 +127,18 @@ pub const UNRECORDED_RESULT: &str =
 /// re-executed: a call without a recorded result gets a synthetic error
 /// result marking its effect as unknown.
 pub fn rebuild_context(records: &[SessionRecord]) -> Vec<ContextItem> {
-    let mut items = Vec::new();
+    context_before(records, None)
+}
+
+/// Reconstruct the history just before appending a new user message.
+pub fn history_for_input(records: &[SessionRecord], input: &str) -> Vec<ContextItem> {
+    context_before(records, Some(input))
+}
+
+fn context_before(records: &[SessionRecord], next_input: Option<&str>) -> Vec<ContextItem> {
+    let mut items = Vec::with_capacity(records.len());
+    let mut batch_results = 0;
+    let mut result_turn = None;
     let mut open: Vec<String> = Vec::new();
     let close = |items: &mut Vec<ContextItem>, open: &mut Vec<String>| {
         for call_id in open.drain(..) {
@@ -140,32 +151,59 @@ pub fn rebuild_context(records: &[SessionRecord]) -> Vec<ContextItem> {
             });
         }
     };
-    for record in records {
+    for (index, record) in records.iter().enumerate() {
+        let previous_result = result_turn.take();
         match &record.entry {
             SessionEntry::ToolCall {
                 call_id,
                 name,
                 arguments,
+                continues_batch,
+                turn,
                 ..
             } => {
+                // Only explicit continuations may cross a preceding result.
+                if !continues_batch || previous_result != Some(turn) {
+                    batch_results = 0;
+                }
                 open.push(call_id.clone());
-                items.push(ContextItem::ToolCall {
-                    call_id: call_id.clone(),
-                    name: name.clone(),
-                    arguments: arguments.clone(),
-                });
+                items.insert(
+                    items.len() - batch_results,
+                    ContextItem::ToolCall {
+                        call_id: call_id.clone(),
+                        name: name.clone(),
+                        arguments: arguments.clone(),
+                    },
+                );
             }
             SessionEntry::ToolResult {
-                call_id, output, ..
+                call_id,
+                output,
+                turn,
+                ..
             } => {
+                result_turn = Some(turn);
+                batch_results += 1;
                 open.retain(|id| id != call_id);
                 items.push(ContextItem::ToolResult {
                     call_id: call_id.clone(),
                     output: output.clone(),
                 });
             }
-            SessionEntry::TurnStarted { input, .. } => {
+            SessionEntry::TurnStarted { input, turn } => {
                 close(&mut items, &mut open);
+                // Only collapse a failed opening attempt immediately followed
+                // by the same input. Any intervening event preserves the turn.
+                if matches!(records.get(index + 1).map(|r| &r.entry),
+                    Some(SessionEntry::TurnFailed { turn: failed, .. }) if failed == turn)
+                    && match records.get(index + 2).map(|r| &r.entry) {
+                        Some(SessionEntry::TurnStarted { input: next, .. }) => next == input,
+                        None => next_input == Some(input.as_str()),
+                        _ => false,
+                    }
+                {
+                    continue;
+                }
                 items.push(ContextItem::User {
                     text: input.clone(),
                 });
@@ -200,6 +238,32 @@ mod tests {
     }
 
     #[test]
+    fn retry_collapses_only_an_empty_failed_attempt() {
+        let turn = RequestId::new();
+        let start = |id: RequestId| SessionEntry::TurnStarted {
+            turn: id,
+            input: "hello".into(),
+        };
+        let mut records = vec![
+            record(1, start(turn.clone())),
+            record(
+                2,
+                SessionEntry::TurnFailed {
+                    turn: turn.clone(),
+                    message: "rejected".into(),
+                },
+            ),
+        ];
+        assert!(history_for_input(&records, "hello").is_empty());
+        assert_eq!(history_for_input(&records, "different").len(), 1);
+        assert_eq!(rebuild_context(&records).len(), 1);
+        records.push(record(3, start(RequestId::new())));
+        assert_eq!(rebuild_context(&records).len(), 1);
+        records[1].entry = SessionEntry::TurnCompleted { turn };
+        assert_eq!(rebuild_context(&records).len(), 2);
+    }
+
+    #[test]
     fn interrupted_tool_calls_get_an_unknown_effect_result_and_are_not_replayed() {
         let turn = RequestId::new();
         let records = [
@@ -213,6 +277,7 @@ mod tests {
             record(
                 2,
                 SessionEntry::ToolCall {
+                    continues_batch: false,
                     turn: turn.clone(),
                     call_id: "c1".into(),
                     tool_call_id: ToolCallId::new(),
@@ -237,6 +302,7 @@ mod tests {
         ];
         let items = rebuild_context(&records);
         assert_eq!(items.len(), 4);
+        assert_eq!(history_for_input(&records[..3], "write it"), items[..3]);
         assert!(matches!(&items[0], ContextItem::User { text } if text == "write it"));
         assert!(matches!(&items[1], ContextItem::ToolCall { call_id, .. } if call_id == "c1"));
         assert!(matches!(
@@ -257,6 +323,7 @@ mod tests {
             record(
                 1,
                 SessionEntry::ToolCall {
+                    continues_batch: false,
                     turn: turn.clone(),
                     call_id: "c1".into(),
                     tool_call_id: ToolCallId::new(),
@@ -274,6 +341,13 @@ mod tests {
                 },
             ),
         ];
+        // The original JSONL representation is unchanged for single calls.
+        let legacy = serde_json::to_value(&records[0].entry).unwrap();
+        assert!(legacy.get("continues_batch").is_none());
+        assert_eq!(
+            serde_json::from_value::<SessionEntry>(legacy).unwrap(),
+            records[0].entry
+        );
         let items = rebuild_context(&records);
         assert_eq!(
             items[1],

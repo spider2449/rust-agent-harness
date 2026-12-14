@@ -116,6 +116,24 @@ impl ToolNames {
         }
     }
 
+    /// Suggest selection only for an exact, deferred catalog entry. Build the
+    /// example from our own alias table, never from rejected text or a guess.
+    pub fn selection_guidance(&self, rejected: &str) -> Option<String> {
+        let (alias, _) = self.catalog.get_key_value(rejected).or_else(|| {
+            let alias = self.to_wire.get(rejected)?;
+            self.catalog.get_key_value(alias)
+        })?;
+        if self.original(alias).is_some() {
+            return None;
+        }
+        let selector = self.to_wire.get(TOOL_SELECTION_NAME)?;
+        let args = json!({"names":[alias]});
+        Some(format!(
+            "The last tool call was rejected. To load the missing function, call {selector} with {args}. \
+             Wait for its schema, then use the exact function name. Do not write tool markup as text."
+        ))
+    }
+
     fn encode_selection(&self, entries: &mut [Value]) {
         for entry in entries {
             if let Some(alias) = entry.as_str().and_then(|id| self.to_wire.get(id)) {
@@ -198,12 +216,9 @@ fn selection_output(output: &ToolOutput, names: &ToolNames) -> Option<String> {
         })
         .collect();
     if functions.is_empty() {
-        return Some("Tool selection recorded.".into());
+        return Some("Selection expired.".into());
     }
-    Some(format!(
-        "Selected functions: {}. Invoke them with native tool calls using these exact function names.",
-        json!(functions)
-    ))
+    Some(format!("Call by exact name: {}", json!(functions)))
 }
 
 /// Converts neutral context into Chat Completions messages. Tool calls join
@@ -256,12 +271,11 @@ pub(crate) fn messages(items: &[ContextItem], names: &ToolNames) -> Vec<Value> {
                     Some(last) => match last.get_mut("tool_calls").and_then(Value::as_array_mut) {
                         Some(calls) => calls.push(call),
                         None => {
-                            last.insert("tool_calls".into(), json!([call]));
+                            last.insert("tool_calls".into(), Value::Array(vec![call]));
                         }
                     },
                     None => messages.push(json!({
                         "role": "assistant",
-                        "content": null,
                         "tool_calls": [call],
                     })),
                 }
@@ -593,7 +607,7 @@ mod tests {
         assert_eq!(messages[4]["content"], "{\"ok\":true}");
         // A call after a tool result starts an assistant message of its own.
         assert_eq!(messages[5]["role"], "assistant");
-        assert_eq!(messages[5]["content"], Value::Null);
+        assert!(messages[5].get("content").is_none());
         assert_eq!(messages[5]["tool_calls"][0]["id"], "c3");
     }
 

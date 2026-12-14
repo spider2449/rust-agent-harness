@@ -183,8 +183,16 @@ impl ModelProvider for AnthropicModel {
         request: ModelRequest,
         cancel: CancellationToken,
     ) -> Result<ModelStream, ModelError> {
+        self.stream_ref(&request, cancel).await
+    }
+
+    async fn stream_ref(
+        &self,
+        request: &ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream, ModelError> {
         let names = ToolNames::new(&request.tools).with_history(&request.items);
-        let (body, fallback) = self.body(&request, &names)?;
+        let (body, fallback) = self.body(request, &names)?;
         let body = body.to_string();
         rah_api::model::check_request_body_size(body.len(), wire::MAX_REQUEST_BYTES)?;
         let mut post = self

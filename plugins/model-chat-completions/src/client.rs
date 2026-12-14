@@ -374,6 +374,14 @@ impl ModelProvider for ChatCompletionsModel {
         request: ModelRequest,
         cancel: CancellationToken,
     ) -> Result<ModelStream, ModelError> {
+        self.stream_ref(&request, cancel).await
+    }
+
+    async fn stream_ref(
+        &self,
+        request: &ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream, ModelError> {
         let model = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ModelError::Cancelled),
@@ -392,7 +400,7 @@ impl ModelProvider for ChatCompletionsModel {
             () = cancel.cancelled() => return Err(ModelError::Cancelled),
             capacity = self.context_capacity(&model) => capacity,
         };
-        let body = self.body(model, &request, &names)?.to_string();
+        let body = self.body(model, request, &names)?.to_string();
         rah_api::model::check_request_body_size(body.len(), wire::MAX_INPUT_BYTES)?;
         let post = self
             .authorized(
@@ -465,6 +473,7 @@ fn events(
         let mut bytes = response.bytes_stream();
         let mut sse = Sse::default();
         let mut parsed = Response::default();
+        let mut selection_guidance = None;
         let (mut total, mut count) = (0_usize, 0_usize);
         let (mut reasoning, mut done) = (false, false);
         'read: loop {
@@ -495,6 +504,13 @@ fn events(
                 if count > MAX_CHUNKS {
                     Err::<(), _>(ModelError::from(E::Protocol))?;
                 }
+                if selection_guidance.is_none()
+                    && let Some(rejected) = chunk["strata_rejected_tool_calls"].as_array()
+                {
+                    selection_guidance = rejected.iter().find_map(|call| {
+                        names.selection_guidance(call.get("name")?.as_str()?)
+                    });
+                }
                 for update in parsed.chunk(&chunk).map_err(ModelError::from)? {
                     match update {
                         Update::Text(text) => yield ModelEvent::TextDelta { text },
@@ -517,11 +533,13 @@ fn events(
             Err(E::InvalidToolCall)
         } else {
             parsed.finish().and_then(|calls| {
-                if calls.iter().any(|(_, wire_name, _)| names.original(wire_name).is_none()) {
-                    Err(E::InvalidToolCall)
-                } else {
-                    Ok(calls)
+                for (_, wire_name, _) in &calls {
+                    if names.original(wire_name).is_none() {
+                        selection_guidance = names.selection_guidance(wire_name);
+                        return Err(E::InvalidToolCall);
+                    }
                 }
+                Ok(calls)
             })
         };
         let calls = match finished {
@@ -538,6 +556,9 @@ fn events(
                 }
                 if error == E::MissingFinish && !done {
                     Err(ModelError::StreamInterrupted(error.to_string()))?;
+                }
+                if error == E::InvalidToolCall && let Some(guidance) = selection_guidance {
+                    Err(ModelError::ToolSelectionRequired { guidance })?;
                 }
                 Err(ModelError::from(error))?
             }

@@ -92,6 +92,29 @@ impl ToolProgress {
         self.progressed |= !repeated;
     }
 
+    /// Execution appends pairs so each result is durable before the next
+    /// invocation. Present one response's calls together in model context.
+    pub fn group_batch(&mut self, batch_start: usize, items: &mut [ContextItem]) {
+        let batch = &mut items[batch_start..];
+        let calls = batch.len() / 2;
+        if calls < 2 {
+            return;
+        }
+        batch.sort_by_key(|item| matches!(item, ContextItem::ToolResult { .. }));
+        for (index, call) in batch[..calls].iter().enumerate() {
+            if let ContextItem::ToolCall {
+                name, arguments, ..
+            } = call
+                && let Some(seen) = self
+                    .observations
+                    .get_mut(name)
+                    .and_then(|map| map.get_mut(arguments))
+            {
+                seen.result_index = batch_start + calls + index;
+            }
+        }
+    }
+
     pub fn finish_round(&mut self) -> bool {
         if self.progressed {
             self.reset_streak();

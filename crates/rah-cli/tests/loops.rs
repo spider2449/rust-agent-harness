@@ -230,6 +230,7 @@ async fn both_loops_stop_repeated_tool_results_and_allow_progress() {
         Error,
         Stable,
         Alternating,
+        Batch,
         ChangedArguments,
         ChangedOutput,
         Uncertain,
@@ -265,6 +266,7 @@ async fn both_loops_stop_repeated_tool_results_and_allow_progress() {
                 Pattern::ChangedArguments if args["variant"] == 0 => {
                     return Err(ToolError::InvalidInput("try a different argument".into()));
                 }
+                Pattern::Batch => args["variant"].to_string(),
                 Pattern::ChangedOutput => runs.to_string(),
                 _ => "same output".into(),
             };
@@ -303,6 +305,30 @@ async fn both_loops_stop_repeated_tool_results_and_allow_progress() {
                 )
             };
             let runs = self.executions.load(Ordering::SeqCst);
+            if matches!(self.pattern, Pattern::Batch) && !request.tools.is_empty() {
+                if runs > 0 {
+                    assert!(matches!(
+                        request.items.as_slice(),
+                        [
+                            ..,
+                            ContextItem::ToolCall { .. },
+                            ContextItem::ToolCall { .. },
+                            ContextItem::ToolResult { .. },
+                            ContextItem::ToolResult { .. }
+                        ]
+                    ));
+                }
+                let calls = (0..2)
+                    .map(move |variant| {
+                        Ok(ModelEvent::ToolCall {
+                            call_id: format!("probe-{runs}-{variant}"),
+                            name: ToolName::new("test.loop_probe"),
+                            arguments: json!({"variant":variant}),
+                        })
+                    })
+                    .chain([Ok(ModelEvent::Completed)]);
+                return Ok(Box::pin(futures::stream::iter(calls)));
+            }
             let event = if request.tools.is_empty() {
                 let text = if has_note("Before acting, write a short numbered plan") {
                     "1. Run the probe\n2. Report the result"
@@ -341,6 +367,7 @@ async fn both_loops_stop_repeated_tool_results_and_allow_progress() {
     for loop_kind in ["loop-react", "loop-plan"] {
         for (pattern, expected_calls, expected_answer) in [
             (Pattern::Error, 4, "stopped after repeated results"),
+            (Pattern::Batch, 8, "stopped after repeated results"),
             (Pattern::Stable, 4, "stopped after repeated results"),
             (Pattern::Alternating, 5, "stopped after repeated results"),
             (Pattern::ChangedArguments, 4, "finished with progress"),
@@ -380,6 +407,30 @@ async fn both_loops_stop_repeated_tool_results_and_allow_progress() {
             let events = turn(&handle, &session, "Run the tool and report.").await;
             assert_eq!(answer(&events), expected_answer, "{loop_kind} {pattern:?}");
             assert_eq!(probe.executions.load(Ordering::SeqCst), expected_calls);
+            if matches!(pattern, Pattern::Batch) {
+                let records = handle
+                    .get(rah_api::session::SESSION)
+                    .unwrap()
+                    .read(&session)
+                    .await
+                    .unwrap();
+                let items = rah_api::session::rebuild_context(&records);
+                let groups = items
+                    .windows(4)
+                    .filter(|w| {
+                        matches!(
+                            w,
+                            [
+                                ContextItem::ToolCall { .. },
+                                ContextItem::ToolCall { .. },
+                                ContextItem::ToolResult { .. },
+                                ContextItem::ToolResult { .. }
+                            ]
+                        )
+                    })
+                    .count();
+                assert_eq!(groups, 4);
+            }
             let history = entries(&handle, &session).await;
             for kind in ["tool-call", "tool-result"] {
                 assert_eq!(
@@ -654,6 +705,57 @@ async fn both_loops_pin_the_workspace_and_accept_steering_while_a_tool_runs() {
             Some(AgentEvent::Completed { .. })
         ));
     }
+}
+
+#[tokio::test]
+async fn planning_and_execution_keep_their_instruction_when_history_is_trimmed() {
+    use rah_protocol::ContextItem;
+    use std::sync::{Arc, Mutex};
+    let dir = TempDir::new("plan-trim");
+    let mut distribution = headless(&dir);
+    distribution.set_config("context-default", "max_items", json!(1));
+    distribution
+        .plugin
+        .iter_mut()
+        .find(|spec| spec.kind == "loop-react")
+        .unwrap()
+        .kind = "loop-plan".into();
+    let kernel = kernel(&distribution).await;
+    let handle = kernel.handle();
+    let session = new_session(&handle).await;
+    turn(&handle, &session, "/notool first").await;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let release = Arc::new(tokio::sync::Notify::new());
+    release.notify_one();
+    kernel
+        .mount(
+            Arc::new(RequestGate {
+                manifest: rah_api::PluginManifest::new("capture-plan", "1"),
+                ready: Arc::new(tokio::sync::Notify::new()),
+                release,
+                requests: requests.clone(),
+            }),
+            rah_api::MountOptions::default(),
+        )
+        .await
+        .unwrap();
+    let events = turn(&handle, &session, "/notool fresh").await;
+    assert!(answer(&events).contains("fresh"));
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0]
+            .items
+            .iter()
+            .any(|i| matches!(i, ContextItem::System { text } if text.contains("Before acting")))
+    );
+    assert!(
+        requests[1]
+            .items
+            .iter()
+            .any(|i| matches!(i, ContextItem::System { text }
+                if text.contains("Execute step 1 of 1") && text.matches("fresh").count() == 1))
+    );
 }
 
 /// Holds the first request so guidance arrives before a text-only reply.

@@ -82,6 +82,7 @@ async fn chat_completions_plugin_drives_the_binary_loop_tools_and_session() {
             json!({"role": "assistant", "content": "Calling echo."}),
             json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "echo", "arguments": "{\"text\":"}}]}),
             json!({"tool_calls": [{"index": 0, "function": {"arguments": "\"hello\"}"}}]}),
+            json!({"tool_calls": [{"index": 1, "id": "call_2", "type": "function", "function": {"name": "echo", "arguments": "{\"text\":\"world\"}"}}]}),
         ],
         "tool_calls",
     );
@@ -165,7 +166,7 @@ config = {{ prompt = "say hello" }}
         .iter()
         .map(|m| m["role"].as_str().unwrap())
         .collect();
-    assert_eq!(roles, ["user", "assistant", "tool"], "{messages:?}");
+    assert_eq!(roles, ["user", "assistant", "tool", "tool"], "{messages:?}");
     assert_eq!(messages[1]["content"], "Calling echo.");
     assert_eq!(messages[1]["tool_calls"][0]["id"], "call_1");
     assert_eq!(
@@ -174,6 +175,11 @@ config = {{ prompt = "say hello" }}
     );
     assert_eq!(messages[2]["tool_call_id"], "call_1");
     assert_eq!(messages[2]["content"], "hello");
+    assert_eq!(messages[1]["tool_calls"].as_array().unwrap().len(), 2);
+    assert_eq!(messages[1]["tool_calls"][1]["id"], "call_2");
+    assert_eq!(messages[3]["tool_call_id"], "call_2");
+    assert_eq!(messages[3]["content"], "world");
+    assert!(!requests[1].1.to_string().contains("continues_batch"));
 }
 
 #[test]

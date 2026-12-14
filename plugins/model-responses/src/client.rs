@@ -388,6 +388,14 @@ impl ModelProvider for ResponsesModel {
         request: ModelRequest,
         cancel: CancellationToken,
     ) -> Result<ModelStream, ModelError> {
+        self.stream_ref(&request, cancel).await
+    }
+
+    async fn stream_ref(
+        &self,
+        request: &ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream, ModelError> {
         let model = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ModelError::Cancelled),
@@ -395,7 +403,7 @@ impl ModelProvider for ResponsesModel {
         };
         let llamacpp = self.is_llamacpp();
         let names = ToolNames::new(&request.tools).with_history(&request.items);
-        let body = self.body(&model, &request, &names)?.to_string();
+        let body = self.body(&model, request, &names)?.to_string();
         rah_api::model::check_request_body_size(body.len(), wire::MAX_INPUT_BYTES)?;
         let mut post = self
             .client

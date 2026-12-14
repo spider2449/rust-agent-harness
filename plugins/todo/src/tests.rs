@@ -269,6 +269,7 @@ async fn unknown_views_are_refused() {
 
 fn write_call(call_id: &str, content: &str) -> SessionEntry {
     SessionEntry::ToolCall {
+        continues_batch: false,
         turn: RequestId::new(),
         call_id: call_id.to_owned(),
         tool_call_id: ToolCallId::new(),

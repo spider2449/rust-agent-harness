@@ -502,8 +502,12 @@ async fn strata_rejected_calls_retry_once_with_the_declared_function_names() {
         assert!(!selection.contains("blender.capture_viewport"));
         let second = &requests[1].1;
         assert_eq!(second["tools"], first["tools"]);
+        assert_eq!(
+            &second["messages"].as_array().unwrap()[..3],
+            first["messages"].as_array().unwrap()
+        );
         assert!(
-            second["messages"][0]["content"]
+            second["messages"][3]["content"]
                 .as_str()
                 .unwrap()
                 .contains("exact function name")
@@ -556,8 +560,72 @@ async fn selector_aliases_round_trip_without_enabling_deferred_functions() {
             request(user("Inspect the viewport"), vec![viewport_selector()])
         )
         .await,
-        Err(ModelError::ToolCallRejected)
+        Err(ModelError::ToolSelectionRequired { .. })
     ));
+}
+
+#[tokio::test]
+async fn rejected_catalog_calls_get_one_selection_example_without_replaying_the_call() {
+    use rah_api::retry::{self, RetryPolicy};
+    use rah_protocol::{ModelRequestId, SessionId};
+    let rejected = frames(&[
+        delta(json!({"content":"untrusted partial content"})),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+            "strata_rejected_tool_calls":[{"name":"blender.capture_viewport",
+                "closest_declared":"untrusted_suggestion","arguments":"untrusted arguments"}]}),
+    ]);
+    let selection = frames(&[
+        delta(json!({"tool_calls":[{"index":0,"id":"fresh","function":{
+            "name":"tools_select","arguments":"{\"names\":[\"blender_capture_viewport\"]}"}}]})),
+        finish("tool_calls"),
+    ]);
+    for retries in [0, 1] {
+        let server = Server::new(vec![
+            Reply::Sse(rejected.clone()),
+            Reply::Sse(selection.clone()),
+        ])
+        .await;
+        let model = model(settings(&server, Some("m")));
+        let result = retry::complete(
+            &model,
+            &Kernel::new().handle(),
+            request(user("continue"), vec![viewport_selector()]),
+            &CancellationToken::new(),
+            &RetryPolicy::new(retries, std::time::Duration::ZERO),
+            (&SessionId::new(), &ModelRequestId::new()),
+            |_| {},
+        )
+        .await;
+        let requests = server.requests();
+        if retries == 0 {
+            assert!(matches!(
+                result,
+                Err(ModelError::ToolSelectionRequired { .. })
+            ));
+            assert_eq!(requests.len(), 1);
+            continue;
+        }
+        assert_eq!(
+            result.unwrap(),
+            (
+                String::new(),
+                vec![(
+                    "fresh".into(),
+                    ToolName::new("tools.select"),
+                    json!({"names":["blender.capture_viewport"]})
+                )]
+            )
+        );
+        assert_eq!(requests.len(), 2);
+        let first = &requests[0].1;
+        let second = &requests[1].1;
+        assert_eq!(second["tools"], first["tools"]);
+        assert_eq!(second["messages"][0], first["messages"][0]);
+        assert_eq!(second["messages"][1]["role"], "system");
+        let note = second["messages"][1]["content"].as_str().unwrap();
+        assert!(note.contains(r#"tools_select with {"names":["blender_capture_viewport"]}"#));
+        assert!(!second.to_string().contains("untrusted"));
+    }
 }
 
 #[tokio::test]

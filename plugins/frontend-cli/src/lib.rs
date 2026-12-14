@@ -1478,6 +1478,7 @@ mod tests {
         use rah_protocol::RequestId;
         let turn = RequestId::new();
         let tool_call = |id: &str| SessionEntry::ToolCall {
+            continues_batch: false,
             turn: turn.clone(),
             call_id: id.into(),
             tool_call_id: ToolCallId::new(),

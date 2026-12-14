@@ -373,6 +373,63 @@ async fn assert_logged_result(
 }
 
 #[tokio::test]
+async fn percent_budget_uses_only_the_offered_schemas() {
+    let (kernel, _dir, model) = setup("compact-after-selection", true, false, 4096).await;
+    kernel
+        .update_config(
+            &"context-default".into(),
+            json!({"system":"", "environment":false, "tool_catalog_bytes":1}),
+        )
+        .await
+        .unwrap();
+    kernel
+        .update_config(&"context-compact".into(), json!({"trigger_percent":80}))
+        .await
+        .unwrap();
+    let handle = kernel.handle();
+    let mut tools = rah_api::tools::ToolInvoker::new(handle.clone()).definitions();
+    tools.push(ToolDefinition {
+        name: ToolName::new("large.deferred"),
+        description: "x".repeat(20_000),
+        input_schema: json!({"type":"object"}),
+        permission: PermissionLevel::Read,
+    });
+    let items = vec![
+        ContextItem::User {
+            text: "first".into(),
+        },
+        ContextItem::Assistant {
+            text: "answer".into(),
+        },
+        ContextItem::User {
+            text: "second".into(),
+        },
+    ];
+    let request = handle
+        .waterfall::<ModelBeforeRequest>(ModelRequest {
+            model: None,
+            items: items.clone(),
+            tools,
+        })
+        .await
+        .unwrap();
+    assert!(
+        request
+            .tools
+            .iter()
+            .any(|t| t.name.as_str() == "tools.select")
+    );
+    assert!(
+        !request
+            .tools
+            .iter()
+            .any(|t| t.name.as_str() == "large.deferred")
+    );
+    assert_eq!(request.items, items);
+    assert!(model.sizes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn percent_budget_reduces_a_large_current_tool_result_before_the_first_send() {
     let (kernel, _dir, model) = setup("percent-budget-tool-result", true, false, 131_072).await;
     kernel

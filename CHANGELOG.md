@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## v0.45.54 (2026-12-14)
+
+- Retry failed turns in the same session. Send one copy of the input when
+  an identical retry follows an immediate failure with no intervening work.
+- Keep active plan instructions through history trimming and count only
+  the offered tool schemas when deciding whether to summarize.
+- Group calls from each model response together in live and resumed context.
+  Preserve individual policy checks and the execution order in the log.
+- Mark expired tool selections and show how to select a deferred tool on
+  retry. Keep the original prompt prefix and discard rejected calls.
+- Reduce history copying in HTTP model requests and temporary allocations
+  when estimating context size.
+
 ## v0.45.53 (2026-12-11)
 
 - Stop ReAct and Plan turns after repeated tool rounds produce the same

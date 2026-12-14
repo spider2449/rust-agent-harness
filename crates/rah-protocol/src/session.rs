@@ -33,6 +33,9 @@ pub enum SessionEntry {
         text: String,
     },
     ToolCall {
+        /// This call follows another executed call from the same model response.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        continues_batch: bool,
         turn: RequestId,
         call_id: String,
         tool_call_id: ToolCallId,

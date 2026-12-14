@@ -37,7 +37,7 @@ use rah_api::{
     kernel::Spawner,
     model::MODEL,
     retry::RetryPolicy,
-    session::{SESSION, SessionLog, rebuild_context},
+    session::{SESSION, SessionLog, history_for_input},
     tools::{Invocation, ToolInvoker},
 };
 use rah_protocol::{
@@ -112,8 +112,15 @@ impl Plugin for PlanLoopPlugin {
 
 /// The steps of a plan: numbered or bulleted lines, or the whole text.
 pub fn steps(plan: &str, max: usize) -> Vec<String> {
-    let listed: Vec<String> = plan
-        .lines()
+    let mut steps: Vec<_> = listed_steps(plan).take(max).map(str::to_owned).collect();
+    if steps.is_empty() && max > 0 {
+        steps.push(plan.trim().to_owned());
+    }
+    steps
+}
+
+fn listed_steps(plan: &str) -> impl Iterator<Item = &str> {
+    plan.lines()
         .map(str::trim)
         .filter_map(|line| {
             let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -128,15 +135,6 @@ pub fn steps(plan: &str, max: usize) -> Vec<String> {
             }
         })
         .filter(|step| !step.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let mut steps = if listed.is_empty() {
-        vec![plan.trim().to_owned()]
-    } else {
-        listed
-    };
-    steps.truncate(max);
-    steps
 }
 
 struct PlanLoop {
@@ -362,7 +360,6 @@ impl Turn {
         input: String,
         history: &[rah_protocol::SessionRecord],
     ) -> Result<Ended, Failure> {
-        let mut items = rebuild_context(history);
         let input = rah_api::undo::record_turn_start(
             &self.kernel,
             self.session.as_ref(),
@@ -374,32 +371,34 @@ impl Turn {
         )
         .await
         .map_err(|error| failure(AgentErrorCode::Session, error.to_string()))?;
+        let mut items = history_for_input(history, &input);
         let user = ContextItem::User { text: input };
 
-        // Plan: no tools, the instruction just before the request.
-        let mut planning = items.clone();
+        // Leading instructions survive both the sliding window and summarization.
+        let mut planning = Vec::with_capacity(items.len() + 2);
         planning.push(ContextItem::System {
             text: PLAN_INSTRUCTION.into(),
         });
+        planning.extend_from_slice(&items);
         planning.push(user.clone());
         let Some((plan, _)) = self.model_round(planning, Vec::new()).await? else {
             return Ok(Ended::Cancelled);
         };
         self.assistant(&plan).await?;
-        let steps = steps(&plan, self.max_steps);
+        let step_count = listed_steps(&plan).take(self.max_steps).count().max(1);
 
         items.push(user);
         let invoker = ToolInvoker::new(self.kernel.clone());
         let mut progress = ToolProgress::default();
         let mut answer = String::new();
-        'steps: for (index, step) in steps.iter().enumerate() {
+        'steps: for index in 0..step_count {
             progress.reset_streak();
             let instruction = ContextItem::System {
                 text: format!(
-                    "Plan:\n{plan}\n\nYou are on step {} of {}: {step}\nUse tools as needed. \
-                     When this step is done, reply with its result and no tool calls.",
+                    "Plan:\n{plan}\n\nExecute step {} of {} in the order listed. \
+                     Reply with its result when done.",
                     index + 1,
-                    steps.len()
+                    step_count
                 ),
             };
             let mut rounds = 0;
@@ -417,31 +416,18 @@ impl Turn {
                 // tools asks for the step's result from what it has.
                 let last = stop.is_some() || rounds >= self.max_rounds;
                 rounds = rounds.saturating_add(1);
-                // Put the instruction just before the latest user input.
-                let mut context = items.clone();
-                let at = context
-                    .iter()
-                    .rposition(|item| {
-                        matches!(
-                            item,
-                            ContextItem::User { .. } | ContextItem::UserGuidance { .. }
-                        )
-                    })
-                    .unwrap_or(context.len());
-                context.insert(
-                    at,
-                    if steered {
-                        ContextItem::System {
-                            text: format!(
-                                "Earlier plan:\n{plan}\n\nContinue the turn following the latest \
-                                 user guidance. Adapt the earlier plan as needed. Use tools as \
-                                 needed and reply with the result when done."
-                            ),
-                        }
-                    } else {
-                        instruction.clone()
-                    },
-                );
+                let mut context = Vec::with_capacity(items.len() + 2);
+                context.push(if steered {
+                    ContextItem::System {
+                        text: format!(
+                            "Earlier plan:\n{plan}\n\nContinue the turn following the latest \
+                             user guidance. Adapt the earlier plan as needed and reply with the result when done."
+                        ),
+                    }
+                } else {
+                    instruction.clone()
+                });
+                context.extend_from_slice(&items);
                 let tools = if last {
                     let reason = stop.map_or_else(
                         || {
@@ -484,7 +470,7 @@ impl Turn {
                 }
                 // Tool calls a provider sends in the last round anyway are not run.
                 if calls.is_empty() || last {
-                    let completing = stop.is_some() || steered || index + 1 == steps.len();
+                    let completing = stop.is_some() || steered || index + 1 == step_count;
                     if completing && self.record_steering(&mut items, true).await? {
                         steered = true;
                         continue;
@@ -496,6 +482,7 @@ impl Turn {
                     break;
                 }
                 progress.start_round();
+                let batch_start = items.len();
                 for (call_id, name, arguments) in calls {
                     if self.cancelled() {
                         return Ok(Ended::Cancelled);
@@ -508,10 +495,11 @@ impl Turn {
                         break;
                     }
                     let effect = self
-                        .tool_round(&invoker, &mut items, call_id, name, arguments)
+                        .tool_round(&invoker, &mut items, call_id, name, arguments, batch_start)
                         .await?;
                     progress.record(&items, effect);
                 }
+                progress.group_batch(batch_start, &mut items);
                 if stop.is_none() && !self.steering.has_pending() && progress.finish_round() {
                     stop = Some(ToolLoopStop::RepeatedResults);
                 }
@@ -571,6 +559,7 @@ impl Turn {
         call_id: String,
         name: ToolName,
         arguments: serde_json::Value,
+        batch_start: usize,
     ) -> Result<rah_protocol::ToolEffect, Failure> {
         let tool_call = ToolCall {
             id: ToolCallId::new(),
@@ -578,6 +567,7 @@ impl Turn {
             input: ToolInput(arguments.clone()),
         };
         self.append(SessionEntry::ToolCall {
+            continues_batch: items.len() > batch_start,
             turn: self.id.clone(),
             call_id: call_id.clone(),
             tool_call_id: tool_call.id.clone(),
@@ -594,9 +584,10 @@ impl Turn {
             session_id: self.sid.clone(),
             tool_call: tool_call.clone(),
         });
+        let tool_call_id = tool_call.id.clone();
         let invocation = Invocation {
             session: self.sid.clone(),
-            call: tool_call.clone(),
+            call: tool_call,
             cancel: self.cancel.clone(),
         };
         // Sent when the policy has allowed the call and the tool starts, so a
@@ -605,7 +596,7 @@ impl Turn {
             .invoke(invocation, || {
                 self.emit(AgentEvent::ToolStarted {
                     session_id: self.sid.clone(),
-                    tool_call_id: tool_call.id.clone(),
+                    tool_call_id: tool_call_id.clone(),
                 });
             })
             .await;
@@ -622,7 +613,7 @@ impl Turn {
         });
         self.emit(AgentEvent::ToolFinished {
             session_id: self.sid.clone(),
-            tool_call_id: tool_call.id,
+            tool_call_id,
             output: outcome.output,
         });
         Ok(outcome.effect)

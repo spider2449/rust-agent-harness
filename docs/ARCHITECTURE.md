@@ -94,7 +94,11 @@ Older sessions without a recorded workspace use the active workspace.
 
 Sessions are append-only JSONL with `resume`, `fork(at)` and `replay`. Replay
 re-reads entries and never re-executes tool calls. Tool results carry
-`effect: none | completed | uncertain`.
+`effect: none | completed | uncertain`. In a tool batch the second and
+subsequent call records carry `continues_batch: true`. A missing flag starts
+a new batch. The log stays in execution order. The built-in loops and session
+reconstruction group calls ahead of their results in model context without
+exposing the flag to providers.
 
 `session-jsonl` serializes writers sharing a directory with an OS file lock
 on `.writer.lock`. Sequence caches are valid only at the file length where

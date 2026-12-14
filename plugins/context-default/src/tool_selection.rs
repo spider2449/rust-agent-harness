@@ -22,7 +22,7 @@ impl Tool for SelectTools {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: ToolName::new(TOOL_SELECTION_NAME),
-            description: "Choose catalog IDs for the current step. The next request supplies the callable function names and schemas. Each selection replaces the previous selection. Select new tools when the task changes.".into(),
+            description: "Call this function first to load tools by catalog ID. Only the function definitions in this request are callable. Selections replace earlier selections and expire on the next user turn.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -64,6 +64,11 @@ impl Tool for SelectTools {
 }
 
 pub(super) fn shape(request: &mut ModelRequest, budget: usize) {
+    let turn = request
+        .items
+        .iter()
+        .rposition(|item| matches!(item, ContextItem::User { .. }));
+    let selected = selection_history(&mut request.items, turn);
     let Some(index) = request
         .tools
         .iter()
@@ -76,10 +81,6 @@ pub(super) fn shape(request: &mut ModelRequest, budget: usize) {
         return;
     }
 
-    let turn = request
-        .items
-        .iter()
-        .rposition(|item| matches!(item, ContextItem::User { .. }));
     let current = turn.map_or(&[][..], |start| &request.items[start..]);
     let names = current
         .iter()
@@ -99,7 +100,6 @@ pub(super) fn shape(request: &mut ModelRequest, budget: usize) {
         .filter(|name| available.contains(name))
         .take(MAX_SELECTED)
         .collect();
-    let selected = latest_selection(current);
     selector.input_schema["properties"]["names"]["items"]["enum"] = json!(
         request
             .tools
@@ -110,41 +110,55 @@ pub(super) fn shape(request: &mut ModelRequest, budget: usize) {
 
     request.tools.retain(|tool| {
         let name = tool.name.as_str();
-        name == EAGER_TOOL || named.contains(name) || selected.contains(&name)
+        name == EAGER_TOOL || named.contains(name) || selected.contains(name)
     });
     request.tools.insert(0, selector);
 }
 
-fn latest_selection(items: &[ContextItem]) -> Vec<&str> {
-    items
-        .windows(2)
-        .rev()
-        .find_map(|pair| match pair {
-            [
-                ContextItem::ToolCall { call_id, name, .. },
-                ContextItem::ToolResult {
-                    call_id: result_id,
-                    output,
-                },
-            ] if name.as_str() == TOOL_SELECTION_NAME
-                && call_id == result_id
-                && !output.is_error =>
-            {
-                let [ToolContent::Json(value)] = output.content.as_slice() else {
-                    return None;
-                };
-                let names = value.get("selected_tools")?.as_array()?;
-                Some(
-                    names
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .take(MAX_SELECTED)
-                        .collect(),
-                )
+/// Match by ID even when a response contains several calls before its
+/// results. Only the last successful selection in this turn enables tools.
+/// Older acknowledgements need not repeat the names in their arguments.
+fn selection_history(items: &mut [ContextItem], turn: Option<usize>) -> HashSet<String> {
+    let mut pending = HashSet::new();
+    let mut latest = None;
+    for (index, item) in items.iter_mut().enumerate() {
+        match item {
+            ContextItem::ToolCall { call_id, name, .. } if name.as_str() == TOOL_SELECTION_NAME => {
+                pending.insert(call_id.as_str());
             }
-            _ => None,
-        })
+            ContextItem::ToolResult { call_id, output }
+                if pending.remove(call_id.as_str()) && !output.is_error =>
+            {
+                if selected_names(output).is_some() {
+                    let outdated = if turn.is_some_and(|start| index > start) {
+                        latest.replace(output)
+                    } else {
+                        Some(output)
+                    };
+                    if let Some(old) = outdated {
+                        old.content[0] = ToolContent::Text("Selection expired.".into());
+                    }
+                }
+            }
+            ContextItem::ToolCall { .. } | ContextItem::ToolResult { .. } => {}
+            _ => pending.clear(),
+        }
+    }
+    latest
+        .and_then(|output| selected_names(output))
         .unwrap_or_default()
+        .iter()
+        .filter_map(Value::as_str)
+        .take(MAX_SELECTED)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn selected_names(output: &ToolOutput) -> Option<&[Value]> {
+    let [ToolContent::Json(value)] = output.content.as_slice() else {
+        return None;
+    };
+    value.get("selected_tools")?.as_array().map(Vec::as_slice)
 }
 
 #[cfg(test)]
@@ -228,6 +242,45 @@ mod tests {
         ];
         shape(&mut request, 1);
         assert_eq!(names(&request), [TOOL_SELECTION_NAME, "skills.load"]);
+    }
+
+    #[test]
+    fn batched_selection_keeps_only_the_current_acknowledgement_detailed() {
+        let mut request = catalog();
+        let call = |id: &str, name: &str| ContextItem::ToolCall {
+            call_id: id.into(),
+            name: ToolName::new(name),
+            arguments: json!({}),
+        };
+        let result = |id: &str, name: &str| ContextItem::ToolResult {
+            call_id: id.into(),
+            output: ToolOutput {
+                content: vec![ToolContent::Json(json!({"selected_tools":[name]}))],
+                is_error: false,
+            },
+        };
+        request.items = vec![
+            ContextItem::User {
+                text: "Begin".into(),
+            },
+            call("1", TOOL_SELECTION_NAME),
+            result("1", "scene.read"),
+            call("2", TOOL_SELECTION_NAME),
+            call("3", "scene.read"),
+            result("2", "scene.edit"),
+            result("3", "scene.read"),
+        ];
+        let latest = request.items[5..].to_vec();
+        shape(&mut request, 1);
+        assert_eq!(
+            names(&request),
+            [TOOL_SELECTION_NAME, "skills.load", "scene.edit"]
+        );
+        assert_eq!(request.items[5..], latest);
+        assert!(
+            matches!(&request.items[2], ContextItem::ToolResult { output, .. }
+            if output.content == [ToolContent::Text("Selection expired.".into())])
+        );
     }
 
     #[test]

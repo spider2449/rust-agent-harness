@@ -240,6 +240,9 @@ free port, and says so.
   answer can be regenerated and an earlier message edited, both in a new
   branch. On a failed turn, Retry sends the original message again in the
   same session and keeps the failed attempt and any tool results visible.
+  If a turn failed immediately after it started, resending the identical
+  input supplies one copy to the model. Any intervening assistant message,
+  tool call or user guidance preserves the full exchange.
 - **Input history** uses the current session's recorded user messages. Press
   `Up` on the first line of the composer to recall an older message. Press
   `Down` while browsing to move toward newer messages and restore your draft.
@@ -569,9 +572,16 @@ Presets use `tool_catalog_bytes = 24000` in `context-default`. When the
 serialized catalog exceeds that threshold, the request offers a name index
 in `tools.select`, any explicitly named tools and `skills.load` when mounted.
 After a successful selection, the next request includes the selected schemas.
-Each selection replaces the previous one in that turn. Tool selection and
+Each selection replaces the previous one in that turn. Older successful
+selections receive a short acknowledgement in model context. The percentage
+budget counts the offered schemas after selection. Tool selection and
 execution use the normal tool policy. Set `tool_catalog_bytes = 0` to send the
 complete catalog on tool-capable requests.
+
+Both loops keep calls from one model response together in the next request.
+Tools still run individually through policy and each result is logged before
+the next call. Older logs without batch information retain their original order.
+Plan mode keeps its active instruction outside the sliding history window.
 
 For structured paginated tool results, `context-default` keeps up to 3 KiB
 of item data per page and 8 KiB per request, prioritizing newer pages.
@@ -608,7 +618,10 @@ A busy or rate-limited model is retried by the loop (`retries`,
 These settings also govern interrupted llama.cpp and Chat Completions
 responses. The loop retains the completed tool results and discards the
 interrupted attempt's partial response. Chat Completions can retry an invalid
-tool-call response once with an instruction to use the declared function names.
+tool-call response once. The correction follows the original messages and
+stays out of the session log. If a rejected name exactly matches a deferred
+catalog tool, the correction shows how to select it using the current catalog.
+The rejected call is discarded. The model must issue a new valid call.
 
 Both built-in loops stop offering tools after three consecutive rounds that
 only repeat previously seen calls with the same results. They ask the model

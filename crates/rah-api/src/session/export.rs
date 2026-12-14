@@ -298,6 +298,7 @@ mod tests {
 
     fn call(turn: &RequestId, id: &str, tool: &str, arguments: serde_json::Value) -> SessionEntry {
         SessionEntry::ToolCall {
+            continues_batch: false,
             turn: turn.clone(),
             call_id: id.into(),
             tool_call_id: ToolCallId::new(),

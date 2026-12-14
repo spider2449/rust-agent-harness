@@ -38,7 +38,7 @@ use rah_api::{
     kernel::Spawner,
     model::MODEL,
     retry::RetryPolicy,
-    session::{SESSION, SessionLog, rebuild_context},
+    session::{SESSION, SessionLog, history_for_input},
     tools::{Invocation, ToolInvoker},
 };
 use rah_protocol::{
@@ -330,7 +330,6 @@ impl Turn {
         input: String,
         history: &[rah_protocol::SessionRecord],
     ) -> Result<Ended, Failure> {
-        let mut items = rebuild_context(history);
         let input = rah_api::undo::record_turn_start(
             &self.kernel,
             self.session.as_ref(),
@@ -342,6 +341,7 @@ impl Turn {
         )
         .await
         .map_err(|error| failure(AgentErrorCode::Session, error.to_string()))?;
+        let mut items = history_for_input(history, &input);
         items.push(ContextItem::User { text: input });
 
         let invoker = ToolInvoker::new(self.kernel.clone());
@@ -375,6 +375,7 @@ impl Turn {
                 return Ok(Ended::Completed(answer));
             }
             progress.start_round();
+            let batch_start = items.len();
             for (call_id, name, arguments) in calls {
                 if self.cancelled() {
                     return Ok(Ended::Cancelled);
@@ -383,15 +384,17 @@ impl Turn {
                     break;
                 }
                 if progress.uncertain(&name, &arguments) {
+                    progress.group_batch(batch_start, &mut items);
                     return self
                         .final_round(items, answer, Some(ToolLoopStop::UncertainEffect))
                         .await;
                 }
                 let effect = self
-                    .tool_round(&invoker, &mut items, call_id, name, arguments)
+                    .tool_round(&invoker, &mut items, call_id, name, arguments, batch_start)
                     .await?;
                 progress.record(&items, effect);
             }
+            progress.group_batch(batch_start, &mut items);
             if !self.steering.has_pending() && progress.finish_round() {
                 return self
                     .final_round(items, answer, Some(ToolLoopStop::RepeatedResults))
@@ -517,6 +520,7 @@ impl Turn {
         call_id: String,
         name: ToolName,
         arguments: serde_json::Value,
+        batch_start: usize,
     ) -> Result<rah_protocol::ToolEffect, Failure> {
         let tool_call = ToolCall {
             id: ToolCallId::new(),
@@ -524,6 +528,7 @@ impl Turn {
             input: ToolInput(arguments.clone()),
         };
         self.append(SessionEntry::ToolCall {
+            continues_batch: items.len() > batch_start,
             turn: self.id.clone(),
             call_id: call_id.clone(),
             tool_call_id: tool_call.id.clone(),
@@ -540,9 +545,10 @@ impl Turn {
             session_id: self.sid.clone(),
             tool_call: tool_call.clone(),
         });
+        let tool_call_id = tool_call.id.clone();
         let invocation = Invocation {
             session: self.sid.clone(),
-            call: tool_call.clone(),
+            call: tool_call,
             cancel: self.cancel.clone(),
         };
         // Sent when the policy has allowed the call and the tool starts, so a
@@ -551,7 +557,7 @@ impl Turn {
             .invoke(invocation, || {
                 self.emit(AgentEvent::ToolStarted {
                     session_id: self.sid.clone(),
-                    tool_call_id: tool_call.id.clone(),
+                    tool_call_id: tool_call_id.clone(),
                 });
             })
             .await;
@@ -568,7 +574,7 @@ impl Turn {
         });
         self.emit(AgentEvent::ToolFinished {
             session_id: self.sid.clone(),
-            tool_call_id: tool_call.id,
+            tool_call_id,
             output: outcome.output,
         });
         Ok(outcome.effect)

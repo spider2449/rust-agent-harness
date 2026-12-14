@@ -48,6 +48,16 @@ pub trait ModelProvider: Send + Sync {
         cancel: CancellationToken,
     ) -> Result<ModelStream, ModelError>;
 
+    /// Open one attempt while the caller retains the request for retries.
+    /// Providers that serialize directly can avoid copying the entire history.
+    async fn stream_ref(
+        &self,
+        request: &ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream, ModelError> {
+        self.stream(request.clone(), cancel).await
+    }
+
     /// A quick, side-effect free check that the model can be reached now,
     /// for status displays. It must return promptly, send no conversation
     /// and never spend tokens. Providers that cannot tell keep the default.
@@ -97,6 +107,10 @@ pub enum ModelError {
         "the model returned an unusable tool call; use a declared function name and a structured tool call"
     )]
     ToolCallRejected,
+    /// The call matched a deferred catalog entry. Guidance must be derived
+    /// exclusively from the offered definitions, without provider payloads.
+    #[error("the model tried to invoke a catalog tool before selecting it")]
+    ToolSelectionRequired { guidance: String },
     /// The provider cannot take the request now and did nothing with it:
     /// rate limited, overloaded or temporarily failing (HTTP 429, 500, 502,
     /// 503, 504 or 529). Opening the request again is safe (ADR 0051).

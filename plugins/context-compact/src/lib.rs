@@ -563,13 +563,13 @@ pub fn size(item: &ContextItem) -> usize {
         | ContextItem::User { text }
         | ContextItem::UserGuidance { text }
         | ContextItem::Assistant { text } => text.len(),
-        ContextItem::ToolCall { arguments, .. } => arguments.to_string().len(),
+        ContextItem::ToolCall { arguments, .. } => json_bytes(arguments).unwrap_or_default(),
         ContextItem::ToolResult { output, .. } => output
             .content
             .iter()
             .map(|content| match content {
                 ToolContent::Text(text) => text.len(),
-                ToolContent::Json(value) => value.to_string().len(),
+                ToolContent::Json(value) => json_bytes(value).unwrap_or_default(),
                 ToolContent::Image(_) => IMAGE_CHARS,
             })
             .sum(),

@@ -158,7 +158,8 @@ impl Plugin for ContextPlugin {
         let kernel = scope.kernel();
         let tool_catalog_bytes = config.tool_catalog_bytes.unwrap_or_default();
         if tool_catalog_bytes > 0 {
-            scope.hook_waterfall::<ModelBeforeRequest, _, _>(1, move |mut request| async move {
+            // After selector policy (15), before the compaction budget (10).
+            scope.hook_waterfall::<ModelBeforeRequest, _, _>(12, move |mut request| async move {
                 tool_selection::shape(&mut request, tool_catalog_bytes);
                 request
             });
@@ -296,13 +297,13 @@ fn size(item: &ContextItem) -> usize {
         | ContextItem::User { text }
         | ContextItem::UserGuidance { text }
         | ContextItem::Assistant { text } => text.len(),
-        ContextItem::ToolCall { arguments, .. } => arguments.to_string().len(),
+        ContextItem::ToolCall { arguments, .. } => json_bytes(arguments).unwrap_or_default(),
         ContextItem::ToolResult { output, .. } => output
             .content
             .iter()
             .map(|content| match content {
                 ToolContent::Text(text) => text.len(),
-                ToolContent::Json(value) => value.to_string().len(),
+                ToolContent::Json(value) => json_bytes(value).unwrap_or_default(),
                 ToolContent::Image(_) => IMAGE_CHARS,
             })
             .sum(),
@@ -428,13 +429,13 @@ pub fn shape(
     earlier_images_as_text(&mut history);
 
     // Walk back from the newest item while within both limits.
-    let (mut count, mut chars, mut start) = (0, 0, history.len());
-    for (index, item) in history.iter().enumerate().rev() {
-        if count + 1 > window.max_items || chars + size(item) > window.max_chars {
+    let (mut chars, mut start) = (0usize, history.len());
+    for (index, item) in history.iter().enumerate().rev().take(window.max_items) {
+        let bytes = size(item);
+        if chars.saturating_add(bytes) > window.max_chars {
             break;
         }
-        count += 1;
-        chars += size(item);
+        chars += bytes;
         start = index;
     }
     // Start at a user message, and never after the last one.

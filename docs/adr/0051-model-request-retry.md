@@ -59,11 +59,16 @@ discarding its provisional output and any buffered tool calls.
 5. **Invalid tool calls.** Chat Completions converts Strata's rejection and
    unread-markup markers and malformed or undeclared structured calls into
    `ModelError::ToolCallRejected` before handing usable calls to the loop.
-   When tools are offered and retry budget remains, the
-   loop discards the attempt and retries immediately once with a fixed
-   instruction to use the declared function names and structured calls. A
-   repeated rejection ends the request with an error. Rejected markup and
-   provider-suggested names never become tool invocations.
+   An exact match to a deferred catalog tool produces
+   `ModelError::ToolSelectionRequired` instead. The adapter builds an
+   example from the current selector and its declared aliases. It ignores
+   suggested matches, arguments and raw markup.
+   When tools are offered and retry budget remains, the loop discards the
+   entire attempt and retries immediately once. It appends a temporary
+   correction to preserve the original prompt prefix. The retry has the
+   same tool definitions and must generate a fresh valid call. A repeated
+   rejection ends the request with an error. All invocations still pass
+   through the tool policy.
    A missing finish reason on a connection that closes without `[DONE]`
    is a stream interruption. An explicit `[DONE]` without a finish reason
    is a protocol error.

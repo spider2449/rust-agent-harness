@@ -242,7 +242,7 @@ where
         if cancel.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
-        let (error, opened) = match model.stream(request.clone(), cancel.clone()).await {
+        let (error, opened) = match model.stream_ref(&request, cancel.clone()).await {
             Ok(stream) => match consume(stream).await {
                 Ok(result) => return Ok(result),
                 Err(error) => (error, true),
@@ -250,21 +250,32 @@ where
             Err(error) => (error, false),
         };
         if opened
-            && matches!(error, ModelError::ToolCallRejected)
+            && matches!(
+                error,
+                ModelError::ToolCallRejected | ModelError::ToolSelectionRequired { .. }
+            )
             && !request.tools.is_empty()
             && !corrected_tool_call
             && attempt < policy.retries
         {
             corrected_tool_call = true;
             attempt += 1;
-            request.items.insert(0, rah_protocol::ContextItem::System {
-                text: "The last tool call was rejected. Use a structured tool call with the exact function name from the available function definitions. Catalog IDs are inputs to tool selection. Use plain text for the final answer.".into(),
-            });
+            // Leave the original prompt prefix intact and put the correction
+            // next to the failed generation. It never enters the session log.
+            let (text, reason) = match error {
+                ModelError::ToolSelectionRequired { guidance } => (guidance,
+                    "a catalog tool was not selected; retrying with the selection instructions"),
+                _ => ("The last tool call was rejected. Use a structured tool call with the exact function name from the current definitions. Select catalog tools again before calling them. Use plain text for a final answer.".into(),
+                    "the provider rejected a tool call; retrying with the declared function names"),
+            };
+            request
+                .items
+                .push(rah_protocol::ContextItem::System { text });
             on_retry(Retrying {
                 attempt,
                 retries: policy.retries,
                 delay: Duration::ZERO,
-                reason: "the provider rejected a tool call; retrying with the declared function names",
+                reason,
                 discard_partial: true,
             });
             continue;
