@@ -122,7 +122,9 @@ capacity. For a custom Chat Completions endpoint that lists the selected model
 without a runtime capacity, RAH also checks the model's llama.cpp `/props`
 without requesting a model load. If neither source reports a capacity, the
 status bar shows that the automatic limit is unknown. When input usage and
-capacity are available, the bar also shows the latest request's percentage.
+capacity are available, the gauge shows the latest request's percentage.
+Hover over the gauge for exact counts and the source of the limit. The
+arrows show session input (↑) and output (↓) tokens since the page opened.
 When a request starts or retries, the display waits for its own usage. If the
 provider rejects the request without returning usage, only the limit is shown.
 The setting does not change the server's context window.
@@ -265,7 +267,7 @@ free port, and says so.
 - **Workspace**: the status line shows the workspace, its Git branch and
   changes, the model, and the tool count; it names the loop, or that no
   policy guards tool calls, only when they are not the usual ones. Click
-  the path to open another folder or add one; like a multi-root workspace in
+  the folder icon to open another folder or add one; like a multi-root workspace in
   VS Code, tools and Git work in the active folder. Desktop and `rah web` reopen
   the last active folder and its workspace on the next launch. An explicit
   `--root` takes precedence. If the saved folder is unavailable, RAH opens

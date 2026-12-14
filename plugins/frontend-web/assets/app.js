@@ -56,6 +56,11 @@ function el(tag, className, text) {
 
 // Local SVG geometry only; labels and provider content never become markup.
 const ACTION_ICONS = {
+  "folder": "M2 5h8l2 3h10v12H2Z",
+  "branch": "M6 3v13m0 0a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5Zm12-8a2.5 2.5 0 1 0 0-5 2.5 2.5 0 1 0 0 5Zm0 0c0 8-12 3-12 8",
+  "gauge": "M3 18a10 10 0 1 1 18 0H3Zm9-4 5-6",
+  "chip": "M5 5h14v14H5ZM9 9h6v6H9ZM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3",
+  "tools": "M14 4a6 6 0 0 0-3 7L3 19l2 2 8-8a6 6 0 0 0 8-7l-4 4-3-3 4-4a6 6 0 0 0-4 1Z",
   "plus": "M12 5v14M5 12h14",
   "close": "m6 6 12 12M18 6 6 18",
   "refresh": "M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 11-2l3 4M4 15l3 4a7 7 0 0 0 11-2",
@@ -74,7 +79,7 @@ const ACTION_ICONS = {
   "settings": "M4 6h7m4 0h5M4 12h3m4 0h9M4 18h10m4 0h2M11 3v6M7 9v6M14 15v6"
 };
 
-function setButtonIcon(button, name, label, keepText = false) {
+function actionIcon(name) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("class", "action-icon");
@@ -83,7 +88,11 @@ function setButtonIcon(button, name, label, keepText = false) {
   const path = document.createElementNS(svg.namespaceURI, "path");
   path.setAttribute("d", ACTION_ICONS[name]);
   svg.append(path);
-  button.replaceChildren(svg);
+  return svg;
+}
+
+function setButtonIcon(button, name, label, keepText = false) {
+  button.replaceChildren(actionIcon(name));
   if (keepText) button.append(document.createTextNode(label));
   button.classList.add("action-button");
   button.classList.toggle("icon-only", !keepText);
@@ -1472,37 +1481,48 @@ function renderUsage() {
   const hasInput = Number.isSafeInteger(input) && input >= 0;
   const hasCapacity = Number.isSafeInteger(capacity) && capacity > 0;
   const pending = state.pendingInputUsage.has(state.current);
-  context.textContent = offline ? "Context limit unavailable" : "Context limit —";
+  let summary = offline ? "Context limit unavailable" : "Context limit —";
   context.title = offline
     ? `Context limit unavailable: ${health.reason || "the provider is unreachable"}. Set it in Settings → Model.`
     : "The provider has not reported a context limit. Set it in Settings → Model.";
+  let value = offline ? "✕" : "—";
   if (hasCapacity) {
     const source = configured != null ? "manual" : "auto";
     const size = capacity.toLocaleString("en-US");
-    context.textContent = hasInput
-      ? `Context ${(100 * input / capacity).toFixed(1)}% · ${input.toLocaleString("en-US")} / ${size} tokens`
+    value = hasInput ? `${(100 * input / capacity).toFixed(1)}%` : size;
+    summary = hasInput
+      ? `Context ${value} · ${input.toLocaleString("en-US")} / ${size} tokens`
       : `Context limit ${size} tokens (${source})`;
     context.title = `Context capacity: ${size} tokens (${source}).`
       + (hasInput ? ` Latest request input: ${input.toLocaleString("en-US")} tokens.` : "");
   } else if (state.contextRetry) {
-    context.textContent = "Detecting context limit…";
+    value = "…";
+    summary = "Detecting context limit…";
     context.title = "Waiting for the provider to report its automatic context limit.";
   } else if (hasInput) {
-    context.textContent = `Context ${input.toLocaleString("en-US")} tokens${reachable ? " · limit not reported" : ""}`;
+    value = `${formatTokens(input)} / ?`;
+    summary = `Context ${input.toLocaleString("en-US")} tokens${reachable ? " · limit not reported" : ""}`;
     context.title += ` Latest request input: ${input.toLocaleString("en-US")} tokens.`;
   } else if (reachable) {
-    context.textContent = "Context limit not reported";
+    summary = "Context limit not reported";
   }
   if (pending && !hasInput) {
-    context.textContent += " · input pending";
+    value += " …";
+    summary += " · input pending";
     context.title += " Waiting for the provider to report this request's input tokens.";
   }
+  context.replaceChildren(actionIcon("gauge"), value);
+  if (hasInput && hasCapacity) {
+    context.append(el("span", "context-counts", `${formatTokens(input)}/${formatTokens(capacity)}`));
+  }
+  context.setAttribute("aria-label", summary);
   if (!total) return;
-  item.textContent = `Session total ${formatTokens(total.input)} in · ${formatTokens(total.output)} out`;
+  item.textContent = `↑${formatTokens(total.input)} ↓${formatTokens(total.output)}`;
   item.title = (hasInput && hasCapacity ? `Latest request input: ${input} of ${capacity} context tokens.\n` : "")
     + `Tokens the model reported for this session since the page was opened: `
     + `${total.input} input (${total.cached} cached), ${total.output} output, `
     + `${total.requests} model request${total.requests === 1 ? "" : "s"}`;
+  item.setAttribute("aria-label", item.title);
 }
 
 function onEvent(session, event) {
@@ -3965,9 +3985,15 @@ async function loadStatusIndicators() {
   container.hidden = statusIndicators.size === 0;
 }
 
+const statusIcons = {
+  "status-root": "folder", "status-git": "branch", "status-model": "chip",
+  "status-effort": "settings", "status-agent": "tools",
+};
+
 function statusItem(id, text, title, className) {
   const node = $(id);
-  node.textContent = text;
+  node.replaceChildren(actionIcon(statusIcons[id]), el("span", "status-value", text));
+  node.setAttribute("aria-label", title || text);
   node.title = title || text;
   node.className = `item${className ? ` ${className}` : ""}${id === "status-root" ? " path link" : id === "status-git" || id === "status-agent" ? " link" : ""}`;
   node.hidden = !text;
@@ -4012,11 +4038,11 @@ function currentRepo(repos) {
 // repository's branch, its changes and how it stands to its upstream.
 function gitText(status) {
   if (!status) return ["", "", null];
-  if (status.error) return ["no git repository", status.error, null];
+  if (status.error) return ["—", `No Git repository: ${status.error}`, null];
   const repos = status.repos || [];
   const repo = currentRepo(repos);
   if (!repo) return ["", "", null];
-  const parts = [`⎇ ${repo.detached ? "detached HEAD" : repo.branch}`];
+  const parts = [repo.detached ? "detached HEAD" : repo.branch];
   const named = repos.length > 1 || severalFolders();
   const where = repo.path ? folderName(repo.path) : files.root ? folderName(files.root) : "";
   if (named && where) parts.push(`· ${where}`);
@@ -4049,7 +4075,7 @@ function providerText(label, provider) {
   if (!provider) return [`no ${label}`, `No ${label} plugin is mounted`];
   const kind = provider.kind && provider.kind !== provider.plugin ? ` (${provider.kind})` : "";
   const model = provider.model ? ` · ${provider.model}` : "";
-  return [`${label}: ${provider.plugin}${model}`, `${label} plugin ${provider.plugin}${kind}${model}`];
+  return [provider.model || provider.plugin, `${label} plugin ${provider.plugin}${kind}${model}`];
 }
 
 // A replaced provider reconnects without any visible sign, so say so once
@@ -4108,7 +4134,7 @@ async function loadStatus() {
   const named = workspace.name ? `${workspace.name}: ` : several ? `${workspace.folders} folders: ` : "";
   statusItem(
     "status-root",
-    workspace.root ? `${named}${workspace.root}` : "Choose a workspace…",
+    workspace.root ? `${named}${folderName(workspace.root)}` : "Choose a workspace…",
     workspace.root
       ? `${several || workspace.name ? `Workspace ${workspace.name || ""} (${workspace.folders} folders)\nActive folder (tools work here): ` : "Workspace: "}${workspace.root}\nClick to change`
       : "Choose the folder tools work in",
@@ -4122,15 +4148,15 @@ async function loadStatus() {
   const reason = status.model?.health?.reason || "unreachable";
   statusItem(
     "status-model",
-    down ? `${model} ✕ ${reason}` : model,
+    down ? `✕ ${model}` : model,
     down ? `${modelTitle}\nNot reachable now: ${reason}` : modelTitle,
     status.model && !down ? "" : "bad",
   );
   const effort = status.model?.effort;
   statusItem(
     "status-effort",
-    effort == null ? "" : `Effort: ${effort}`,
-    "Change reasoning effort for the next request",
+    effort ?? "",
+    `Reasoning effort: ${effort}. Click to change for the next request.`,
     "link",
   );
   announceProvider("model", status.model);
@@ -4168,12 +4194,12 @@ async function loadStatus() {
 // title tells all three.
 function agentText(status) {
   const [loop, loopTitle] = providerText("loop", status.loop);
-  const parts = [`${status.tools} tools`];
+  const parts = [String(status.tools)];
   if (!status.loop || status.loop.kind !== "loop-react") parts.push(loop);
   // Without a policy, calls run unchecked, or are all denied when the
   // configuration expects one (it failed or is between two starts).
   const stopped = !status.guarded && status.guard_required;
-  if (!status.guarded) parts.push(stopped ? "NO POLICY: tools denied" : "UNGUARDED");
+  if (!status.guarded) parts.unshift(stopped ? "NO POLICY: tools denied" : "UNGUARDED");
   const title = [
     loopTitle,
     `${status.tools} registered tools`,

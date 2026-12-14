@@ -282,26 +282,46 @@ pre { margin: 0.285714rem 0 0; white-space: pre-wrap; word-break: break-word; fo
 button.icon { padding: 0 0.428571rem; font-size: 0.857143rem; line-height: 1.285714rem; }
 .title-input { width: 100%; font: inherit; padding: 0.142857rem 0.285714rem; border-radius: 0.285714rem; border: 1px solid var(--accent); background: var(--bg); color: var(--text); }
 
+.status-container { container: footer / inline-size; flex: none; }
 .status {
-  display: flex; flex: none; align-items: center; gap: 1rem; padding: 0.214286rem 0.857143rem; min-height: 1.714286rem;
+  display: flex; align-items: center; gap: 0.5rem; padding: 0.214286rem 0.5rem; min-height: 1.714286rem;
   border-top: 1px solid var(--line); background: var(--panel); color: var(--muted);
   font-size: 0.857143rem; white-space: nowrap; overflow: hidden;
 }
-.status .item { overflow: hidden; text-overflow: ellipsis; }
+.status .item { display: inline-flex; align-items: center; gap: 0.25rem; min-width: 1.75rem; }
+.status .action-icon { width: 1rem; height: 1rem; }
+.status-value { overflow: hidden; text-overflow: ellipsis; }
+.status #status-usage, .status #status-agent { flex: none; }
+.status #status-agent { max-width: min(24rem, 30%); }
+.status #status-effort { flex: none; }
 .status #context-usage { flex: none; font-variant-numeric: tabular-nums; }
 .status button.link {
   font: inherit; border: none; background: none; color: var(--text); padding: 0 0.285714rem;
   border-radius: 0.285714rem; cursor: pointer; white-space: nowrap;
 }
 .status button.link:hover { background: var(--tool); color: var(--accent); }
-.status-plugins { display: inline-flex; align-items: center; gap: 0.571429rem; max-width: 30%; min-width: 0; overflow: hidden; }
-.status-indicator { display: inline-flex; align-items: center; gap: 0.357143rem; min-width: 1.285714rem; }
-.status-indicator .indicator-label { overflow: hidden; text-overflow: ellipsis; }
+.status-plugins { display: inline-flex; align-items: center; gap: 0.571429rem; flex: none; }
+.status-indicator .indicator-label { max-width: 8rem; overflow: hidden; text-overflow: ellipsis; }
 .status-indicator svg { width: 1.071429rem; height: 1.071429rem; flex: none; }
 .status-indicator[data-state="ready"] svg { color: var(--good); }
 .status-indicator[data-state="error"] svg { color: var(--bad); }
 .status-indicator[data-state="warning"] svg { color: var(--warn); }
 .status-indicator[data-state="busy"] svg { color: var(--accent); animation: status-pulse 1.2s ease-in-out infinite; }
+@container footer (max-width: 88rem) {
+  .status .indicator-label, .status .context-counts { display: none; }
+  .status-plugins { gap: 0; }
+}
+@container footer (max-width: 54rem) {
+  .status { gap: 0.25rem; }
+  .status .spacer, #status-root .status-value, #status-git .status-value { display: none; }
+  .status #status-model { flex: 1; }
+}
+@container footer (max-width: 44rem) {
+  #status-effort .status-value { display: none; }
+  .status { flex-wrap: wrap; }
+  .status #status-model { min-width: 5rem; }
+  .status #status-agent { max-width: 100%; }
+}
 @keyframes status-pulse { 50% { opacity: .35; } }
 @media (prefers-reduced-motion: reduce) { .status-indicator[data-state="busy"] svg { animation: none; } }
 
@@ -450,7 +470,6 @@ details.advanced[open] > summary { margin-bottom: 0.571429rem; }
 .dirs li button:hover, .dirs li button:focus-visible { background: var(--tool); }
 .dirs .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dirs .tag { font-size: 0.785714rem; color: var(--good); border: 1px solid var(--good); border-radius: 71.357143rem; padding: 0 0.428571rem; }
-.status .path { min-width: 0; max-width: 45%; }
 .status .dirty { color: var(--warn); }
 .status .bad { color: var(--bad); }
 .status .good { color: var(--good); }
@@ -770,8 +789,9 @@ button.danger { color: var(--bad); border-color: var(--bad); }
 .approval .buttons { display: flex; gap: 0.571429rem; justify-content: flex-end; margin-top: 0.571429rem; }
 
 @media (max-width: 54.285714rem) {
-  .sidebar { position: fixed; inset: var(--header-height) auto 0 0; max-width: 85vw; z-index: 6; background: var(--panel); }
-  .side { position: fixed; inset: var(--header-height) 0 0 0; width: auto; max-width: none; min-width: 0; z-index: 5; }
+  .layout { position: relative; }
+  .sidebar { position: absolute; inset: 0 auto 0 0; max-width: 85vw; z-index: 6; background: var(--panel); }
+  .side { position: absolute; inset: 0; width: auto; max-width: none; min-width: 0; z-index: 5; }
   .tree-pane { width: 40%; min-width: 0; }
   .resizer, #sessions-splitter, #tree-splitter { display: none; }
 }

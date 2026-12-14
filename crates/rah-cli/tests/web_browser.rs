@@ -454,11 +454,46 @@ async fn footer_indicators_update_open_details_and_disappear_on_unmount() {
         "byId('status-plugins').hidden && !byId('status-plugins').children.length",
     )
     .await;
-    assert_eq!(
-        page.eval("!!byId('status-root') && !!byId('status-model')")
-            .await,
-        true
-    );
+    for (width, scale) in [(390, 100), (640, 100), (900, 100), (1440, 100), (900, 200)] {
+        page.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": width, "height": 740, "deviceScaleFactor": 1, "mobile": false }),
+        )
+        .await;
+        page.eval(&format!(
+            "state.prefs.ui_scale = {scale}; applyUiScale(); true"
+        ))
+        .await;
+        let fits = page.eval(r#"(() => {
+            const bar = byId('status');
+            const plugins = byId('status-plugins');
+            plugins.hidden = false;
+            plugins.replaceChildren();
+            for (let i = 0; i < 4; i++) {
+                const node = el('button', 'item link status-indicator');
+                paintStatusIndicator({node, title: 'Long plugin name'}, {state: 'ready'});
+                plugins.append(node);
+            }
+            statusItem('status-model', 'long-model-name-'.repeat(5), 'Model details');
+            statusItem('status-effort', 'default', 'Reasoning effort', 'link');
+            state.current = 'compact-footer';
+            state.contextStatus = {context_window_tokens: 65536};
+            state.usage.delete(state.current);
+            addUsage(state.current, {input_tokens: 8192, output_tokens: 1234});
+            renderUsage();
+            return bar.scrollWidth <= bar.clientWidth && bar.getBoundingClientRect().right <= innerWidth
+                && byId('context-usage').innerText.includes('12.5%')
+                && byId('context-usage').title.includes('65,536')
+                && [...bar.querySelectorAll('.item:not([hidden])')].every(item => {
+                    const rect = item.getBoundingClientRect();
+                    const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+                    return item.title && item.contains(hit)
+                        && (item.id === 'status-usage' || item.querySelector('svg')?.getBoundingClientRect().width > 0);
+                });
+        })()"#).await;
+        assert_eq!(fits, true, "footer at {width}px and {scale}%");
+        page.screenshot(&format!("footer-{width}-{scale}")).await;
+    }
     let errors = page.errors();
     assert!(errors.is_empty(), "page errors: {errors:#?}");
 }
@@ -1289,14 +1324,14 @@ async fn effort_slash_command_uses_model_settings_in_the_browser() {
     );
     page.wait(
         "status before a model request",
-        "byId('status-effort').textContent === 'Effort: default' &&
-         byId('context-usage').textContent === 'Context limit 1,000,000 tokens (auto)'",
+        "byId('status-effort').textContent === 'default' &&
+         byId('context-usage').ariaLabel === 'Context limit 1,000,000 tokens (auto)'",
     )
     .await;
     page.send_message("/effort high").await;
     page.wait(
         "the effort to be set",
-        "notices.includes('Model effort set to high.') && byId('status-effort').textContent === 'Effort: high'",
+        "notices.includes('Model effort set to high.') && byId('status-effort').textContent === 'high'",
     )
     .await;
     page.send_message("/effort").await;
@@ -1309,7 +1344,7 @@ async fn effort_slash_command_uses_model_settings_in_the_browser() {
         .await;
     page.wait(
         "the selected effort to be applied",
-        "!byId('effort-dialog').open && byId('status-effort').textContent === 'Effort: max'",
+        "!byId('effort-dialog').open && byId('status-effort').textContent === 'max'",
     )
     .await;
     page.eval("byId('status-effort').click(); true").await;
@@ -1333,7 +1368,7 @@ async fn effort_slash_command_uses_model_settings_in_the_browser() {
     );
     page.wait(
         "the Chat Completions status",
-        "byId('status-effort').textContent === 'Effort: default'",
+        "byId('status-effort').textContent === 'default'",
     )
     .await;
     page.eval("byId('status-effort').click(); true").await;
@@ -1386,7 +1421,7 @@ async fn the_web_ui_works_in_a_real_browser() {
     // the providers the next turn uses.
     page.wait(
         "the status line",
-        "shown(byId('status')) && byId('status-model').textContent === 'model: model-mock'",
+        "shown(byId('status')) && byId('status-model').textContent === 'model-mock'",
     )
     .await;
     let status = page
@@ -1399,13 +1434,10 @@ async fn the_web_ui_works_in_a_real_browser() {
         status[0].as_str().unwrap().ends_with("workspace"),
         "{status}"
     );
-    assert_eq!(status[1], "no git repository", "{status}");
+    assert_eq!(status[1], "—", "{status}");
     // The usual loop and a policy are not named; the title tells them.
     let agent = status[2].as_str().unwrap();
-    assert!(
-        agent.ends_with(" tools") && !agent.contains('·'),
-        "{status}"
-    );
+    assert!(agent.parse::<usize>().is_ok(), "{status}");
     let title = page.eval("byId('status-agent').title").await;
     let title = title.as_str().unwrap();
     assert!(
@@ -1421,7 +1453,7 @@ async fn the_web_ui_works_in_a_real_browser() {
         true
     );
     assert_eq!(
-        page.eval("byId('context-usage').textContent").await,
+        page.eval("byId('context-usage').ariaLabel").await,
         "Context limit —"
     );
 
@@ -1452,7 +1484,7 @@ async fn the_web_ui_works_in_a_real_browser() {
     assert!(
         usage
             .as_str()
-            .is_some_and(|text| text.ends_with(" out") && text.contains(" in · ")),
+            .is_some_and(|text| text.starts_with('↑') && text.contains(" ↓")),
         "{usage}"
     );
     let title = page.eval("byId('status-usage').title").await;
@@ -1481,7 +1513,7 @@ async fn the_web_ui_works_in_a_real_browser() {
         (json!({"output_tokens": 10}), "Context limit —"),
     ] {
         let status = page.eval(&format!(
-            "onEvent(state.current, {{type:'model_usage',usage:{usage}}}); byId('context-usage').textContent"
+            "onEvent(state.current, {{type:'model_usage',usage:{usage}}}); byId('context-usage').ariaLabel"
         )).await;
         let status = status.as_str().unwrap();
         assert_eq!(status, expected);
@@ -1489,18 +1521,18 @@ async fn the_web_ui_works_in_a_real_browser() {
     assert_eq!(
         page.eval(r#"onEvent(state.current, {type:'model_usage',usage:{input_tokens:3000000,output_tokens:91500}}); byId('status-usage').textContent"#)
             .await,
-        "Session total 3M in · 91.5K out"
+        "↑3M ↓91.5K"
     );
     for event in ["model_request_started", "model_retrying"] {
         let status = page.eval(&format!(
             "onEvent(state.current, {{type:'model_usage',usage:{{input_tokens:500}}}}); \
              onEvent(state.current, {{type:'{event}',attempt:1,retries:3,delay_ms:0,reason:'fixture'}}); \
-             byId('context-usage').textContent"
+             byId('context-usage').ariaLabel"
         )).await;
         assert_eq!(status, "Context limit — · input pending");
     }
     assert_eq!(
-        page.eval("onEvent(state.current, {type:'cancelled'}); byId('context-usage').textContent")
+        page.eval("onEvent(state.current, {type:'cancelled'}); byId('context-usage').ariaLabel")
             .await,
         "Context limit —"
     );
@@ -1712,7 +1744,7 @@ async fn the_web_ui_works_in_a_real_browser() {
     .await;
     page.wait(
         "the status line to follow the replacement",
-        "byId('status-model').textContent === 'model: model-mock-2'",
+        "byId('status-model').textContent === 'model-mock-2'",
     )
     .await;
     page.wait(
@@ -2592,7 +2624,7 @@ async fn several_repositories_get_a_section_each_in_the_browser() {
     // first; a click lists that repository's branches.
     page.wait(
         "the first repository's branch in the status line",
-        "byId('status-git').textContent === '⎇ main · api ● 1'",
+        "byId('status-git').textContent === 'main · api ● 1'",
     )
     .await;
     page.eval("byId('status-git').click(); true").await;
@@ -2668,7 +2700,7 @@ async fn several_repositories_get_a_section_each_in_the_browser() {
         .await;
     page.wait(
         "the second repository's branch in the status line",
-        "byId('status-git').textContent === '⎇ trunk · web ● 1' && byId('file-view').textContent.includes('draft')",
+        "byId('status-git').textContent === 'trunk · web ● 1' && byId('file-view').textContent.includes('draft')",
     )
     .await;
     page.wait(
@@ -2759,7 +2791,7 @@ async fn a_workspace_of_several_folders_is_shown_in_the_browser() {
     page.wait(
         "the other folder active",
         "byId('status-root').textContent.endsWith('other') && \
-         byId('status-git').textContent.startsWith('⎇ side') && \
+         byId('status-git').textContent.startsWith('side') && \
          state.workspaceInfo.folders.length === 2 && \
          state.workspaceInfo.folders[1].active",
     )
@@ -3087,7 +3119,7 @@ async fn settings_change_the_model_assistant_tools_and_loop_in_the_browser() {
     .await;
     assert_eq!(
         page.eval("byId('status-model').textContent").await,
-        "model: model-mock"
+        "model-mock"
     );
 
     // Assistant: the system prompt is saved; other options are kept.
@@ -3336,7 +3368,7 @@ async fn settings_change_the_model_assistant_tools_and_loop_in_the_browser() {
         "the new loop",
         "byId('settings-message').textContent === \
          'Loop saved. Switched to loop loop-plan. The next message uses it.' && \
-         byId('status-agent').textContent.includes('loop: loop-plan')",
+         byId('status-agent').textContent.includes('loop-plan')",
     )
     .await;
     // The switch is also shown under the conversation. The save shows it
@@ -3385,12 +3417,12 @@ async fn settings_change_the_model_assistant_tools_and_loop_in_the_browser() {
         assert!(file.contains(setting), "{file}");
     }
     assert_eq!(
-        page.eval("byId('context-usage').textContent").await,
+        page.eval("byId('context-usage').ariaLabel").await,
         "Context limit 32,768 tokens (manual)"
     );
     page.eval(r#"onEvent(state.current, {type: 'model_usage', usage: {input_tokens: 8192, context_window_tokens: 16384}}); true"#).await;
     assert_eq!(
-        page.eval("byId('context-usage').textContent").await,
+        page.eval("byId('context-usage').ariaLabel").await,
         "Context 25.0% · 8,192 / 32,768 tokens"
     );
 
@@ -3487,7 +3519,7 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
     page.call("Page.navigate", json!({ "url": web.url })).await;
     page.wait(
         "automatic capacity without sending a message",
-        "byId('context-usage').textContent === 'Context limit 32,768 tokens (auto)'",
+        "byId('context-usage').ariaLabel === 'Context limit 32,768 tokens (auto)'",
     )
     .await;
     assert_eq!(page.eval("state.current").await, Value::Null);
@@ -3507,7 +3539,7 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
             .await;
         observer.wait(
             "the second window to connect and show automatic capacity",
-            "connected() && byId('context-usage').textContent === 'Context limit 32,768 tokens (auto)'",
+            "connected() && byId('context-usage').ariaLabel === 'Context limit 32,768 tokens (auto)'",
         ).await;
         // Disable the polling and visibility fallbacks in this window.
         observer
@@ -3515,7 +3547,7 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
             .await;
 
         page.eval("newSession().then(() => true)").await;
-        let usage = "byId('context-usage').textContent";
+        let usage = "byId('context-usage').ariaLabel";
         assert_eq!(
             page.eval(&format!(
                 "onEvent(state.current, {{type:'model_usage',usage:{{input_tokens:8192}}}}); {usage}"
@@ -3534,13 +3566,13 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
         page.eval(&format!("{save}; true")).await;
         page.wait(
             "the saved manual capacity",
-            "byId('settings-message').textContent.startsWith('Model saved.') && byId('context-usage').textContent === 'Context 12.5% · 8,192 / 65,536 tokens'",
+            "byId('settings-message').textContent.startsWith('Model saved.') && byId('context-usage').ariaLabel === 'Context 12.5% · 8,192 / 65,536 tokens'",
         )
         .await;
         observer
             .wait(
                 "the server to refresh manual capacity in the second window",
-                "byId('context-usage').textContent === 'Context limit 65,536 tokens (manual)'",
+                "byId('context-usage').ariaLabel === 'Context limit 65,536 tokens (manual)'",
             )
             .await;
         assert_eq!(page.eval(&format!("{input}.value")).await, "65536");
@@ -3564,24 +3596,24 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
             .await;
         page.wait(
             "automatic detection pending after clearing the manual value",
-            "byId('settings-message').textContent.startsWith('Model saved.') && byId('context-usage').textContent === 'Detecting context limit…'",
+            "byId('settings-message').textContent.startsWith('Model saved.') && byId('context-usage').ariaLabel === 'Detecting context limit…'",
         ).await;
         observer
             .wait(
                 "automatic detection pending in the second window",
-                "byId('context-usage').textContent === 'Detecting context limit…'",
+                "byId('context-usage').ariaLabel === 'Detecting context limit…'",
             )
             .await;
         runtime_capacity.store(16_384, Ordering::Relaxed);
         page.wait(
             "automatic capacity restored by clearing the manual value",
-            "byId('settings-message').textContent.startsWith('Model saved.') && byId('context-usage').textContent === 'Context 50.0% · 8,192 / 16,384 tokens'",
+            "byId('settings-message').textContent.startsWith('Model saved.') && byId('context-usage').ariaLabel === 'Context 50.0% · 8,192 / 16,384 tokens'",
         )
         .await;
         observer
             .wait(
                 "the server to restore automatic capacity in the second window",
-                "byId('context-usage').textContent === 'Context limit 16,384 tokens (auto)'",
+                "byId('context-usage').ariaLabel === 'Context limit 16,384 tokens (auto)'",
             )
             .await;
         assert!(
@@ -3600,7 +3632,7 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
     fixture.shutdown().await;
     page.eval("loadStatus().then(() => true)").await;
     assert_eq!(
-        page.eval("byId('context-usage').textContent").await,
+        page.eval("byId('context-usage').ariaLabel").await,
         if compatible {
             "Context 8,192 tokens"
         } else {
