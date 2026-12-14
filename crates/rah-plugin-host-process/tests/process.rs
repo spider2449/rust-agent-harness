@@ -23,7 +23,6 @@ fn config(args: &[&str], plugin: Value) -> Value {
         "program": env!("CARGO_BIN_EXE_rah-process-plugin-fixture"),
         "args": args,
         "plugin": plugin,
-        "call_timeout_ms": 500,
         "hook_timeout_ms": 300,
         "view_timeout_ms": 300
     })
@@ -242,12 +241,16 @@ async fn mount_storage(kernel: &Kernel) -> Arc<MemoryStore> {
 }
 
 async fn storage_call(kernel: &Kernel, method: &str, params: Value) -> Value {
-    let (output, _) = call(
+    let (output, effect) = call(
         kernel,
         "fixture.call",
         json!({ "service": "storage", "method": method, "params": params }),
     )
     .await;
+    assert!(
+        !output.is_error,
+        "storage.{method} ({effect:?}): {output:?}"
+    );
     json_of(&output)
 }
 
@@ -256,7 +259,15 @@ async fn storage_is_kept_in_the_namespace_of_the_plugin_id() {
     let kernel = Kernel::new();
     let store = mount_storage(&kernel).await;
     store.put("other", "secret", b"\"x\"").await.unwrap();
-    let status = mount_process(&kernel, config(&["--requires", "storage"], Value::Null)).await;
+    // A nested host call can finish before the child returns the tool result.
+    let status = mount_process(
+        &kernel,
+        config(
+            &["--requires", "storage", "--mode", "slow-put-reply"],
+            Value::Null,
+        ),
+    )
+    .await;
     assert_eq!(status, PluginStatus::Active);
 
     let answer = storage_call(
@@ -309,20 +320,30 @@ async fn required_services_gate_the_plugin() {
 }
 
 #[tokio::test]
-async fn errors_timeouts_and_crashes_map_to_effects() {
+async fn a_tool_timeout_is_uncertain_and_sends_one_cancellation() {
+    let kernel = Kernel::new();
+    // Only the deliberately unanswered call needs a short deadline. Normal
+    // calls (including nested service round trips) use the host default.
+    let mut launch = config(&[], Value::Null);
+    launch["call_timeout_ms"] = json!(500);
+    assert_eq!(mount_process(&kernel, launch).await, PluginStatus::Active);
+    let (output, effect) = call(&kernel, "fixture.slow", json!({})).await;
+    assert_eq!(effect, ToolEffect::Uncertain);
+    assert!(json_of(&output).as_str().unwrap().contains("not replayed"));
+    // Cancel and the following request use the same ordered command queue.
+    let (output, _) = call(&kernel, "fixture.cancelled", json!({})).await;
+    assert_eq!(json_of(&output).as_array().unwrap().len(), 1);
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn errors_and_crashes_map_to_effects() {
     let kernel = Kernel::new();
     mount_process(&kernel, config(&[], Value::Null)).await;
 
     let (output, effect) = call(&kernel, "fixture.invalid", json!({})).await;
     assert!(output.is_error);
     assert_eq!(effect, ToolEffect::None);
-
-    let (output, effect) = call(&kernel, "fixture.slow", json!({})).await;
-    assert_eq!(effect, ToolEffect::Uncertain);
-    assert!(json_of(&output).as_str().unwrap().contains("not replayed"));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let (output, _) = call(&kernel, "fixture.cancelled", json!({})).await;
-    assert_eq!(json_of(&output).as_array().unwrap().len(), 1);
 
     let (output, effect) = call(&kernel, "fixture.exit", json!({})).await;
     assert_eq!(effect, ToolEffect::Uncertain, "{output:?}");

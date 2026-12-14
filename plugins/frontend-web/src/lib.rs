@@ -317,12 +317,15 @@ impl Plugin for WebFrontendPlugin {
         let stop = shared.stop.clone();
         let workspace = shared.clone();
         let started = scope.spawn(async move {
+            if !settings::restore(&workspace).await {
+                return;
+            }
             workspace::open_last(&workspace, config.restore_workspace.unwrap_or(true)).await;
             let _ = axum::serve(listener, app)
                 .with_graceful_shutdown(stop.cancelled_owned())
                 .await;
         });
-        if !started || !scope.spawn(settings::restore(shared.clone())) {
+        if !started {
             return Err("the plugin scope is already disposed".into());
         }
         if address != requested && requested.port() != 0 {

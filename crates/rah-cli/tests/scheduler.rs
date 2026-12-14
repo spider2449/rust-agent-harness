@@ -28,9 +28,13 @@ async fn wait_for(
         if done(&job) {
             return job;
         }
+        assert!(!matches!(job.state, JobState::Failed { .. }), "{job:?}");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("job {id} did not reach the expected state");
+    panic!(
+        "job {id} did not reach the expected state: {:?}",
+        kernel.get(SCHEDULER).unwrap().list()
+    );
 }
 
 #[tokio::test]
@@ -98,6 +102,11 @@ async fn delegation_depth_is_limited() {
 async fn jobs_run_in_the_background_and_can_be_cancelled() {
     let dir = TempDir::new("scheduler-jobs");
     let mut distribution = headless(&dir);
+    // A configured job must see the complete distribution even if the
+    // scheduler is registered before the session and loop providers.
+    distribution
+        .plugin
+        .sort_by_key(|spec| spec.kind != "scheduler-basic");
     distribution.set_config(
         "scheduler-basic",
         "jobs",
@@ -145,10 +154,18 @@ async fn jobs_run_in_the_background_and_can_be_cancelled() {
             input: "/notool tick".into(),
             session: None,
             delay: Duration::ZERO,
-            every: Some(Duration::from_secs(1)),
+            every: Some(Duration::from_secs(60)),
         })
         .unwrap();
-    let repeated = wait_for(&handle, &repeating.id, |job| job.runs >= 2).await;
+    // Cross each interval only after the previous turn has finished its I/O.
+    let next_interval = || async {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::resume();
+    };
+    wait_for(&handle, &repeating.id, |job| job.runs == 1).await;
+    next_interval().await;
+    let repeated = wait_for(&handle, &repeating.id, |job| job.runs == 2).await;
     assert_ne!(repeated.last_session, None);
     assert!(scheduler.cancel(&repeating.id));
     let runs = wait_for(&handle, &repeating.id, |job| {
@@ -156,7 +173,7 @@ async fn jobs_run_in_the_background_and_can_be_cancelled() {
     })
     .await
     .runs;
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    next_interval().await;
     let after = scheduler
         .list()
         .into_iter()

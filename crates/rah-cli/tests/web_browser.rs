@@ -445,13 +445,36 @@ async fn footer_indicators_update_open_details_and_disappear_on_unmount() {
         .await;
     page.wait(
         "Graphify details",
-        "shown(byId('plugin-page')) && byId('plugin-page').textContent.includes('Automatic graph indexing')",
+        "pluginPages.some(p => p.id === 'graph-status/status') && shown(byId('plugin-page')) && byId('plugin-page').textContent.includes('Automatic graph indexing')",
+    )
+    .await;
+    // Both the details and footer still know the view when refresh begins.
+    // Deliver their reads to the server only after the provider is gone.
+    page.eval(
+        r#"{
+        const original = window.fetch;
+        const gate = new Promise(resolve => { window.releaseReads = resolve; });
+        window.pendingReads = [];
+        window.fetch = (path, options) => {
+            if (!String(path).startsWith('/api/ui/graph-status/status')) return original(path, options);
+            const read = gate.then(() => original(path, options));
+            pendingReads.push(read);
+            return read;
+        };
+        refreshViews();
+        window.fetch = original;
+        true
+    }"#,
     )
     .await;
     web._kernel.unmount(&id).await.unwrap();
+    assert_eq!(
+        page.eval("releaseReads(); Promise.all(pendingReads).then(rs => rs.length >= 2 && rs.every(r => r.ok))").await,
+        true
+    );
     page.wait(
-        "removed footer indicator",
-        "byId('status-plugins').hidden && !byId('status-plugins').children.length",
+        "removed footer indicator and details",
+        "byId('status-plugins').hidden && !byId('status-plugins').children.length && byId('plugin-page').hidden",
     )
     .await;
     for (width, scale) in [(390, 100), (640, 100), (900, 100), (1440, 100), (900, 200)] {

@@ -24,30 +24,6 @@ without a window shift. The request hooks took milliseconds. Most of the added t
 model request and the recorded tool call. Provider-side processing and
 other GPU work have not been measured separately.
 
-## Web API group startup test intermittently times out
-
-On Windows on 2026-11-20, `tools_http_instances_are_api_groups_and_only_one_is_connected`
-timed out waiting for groups to disconnect during the full `rah-cli --test web`
-suite. An immediate isolated run passed. The test mounts its HTTP plugins
-after the frontend. The full Web integration suite passed on Windows on
-2026-12-11. The cause of the timing difference is unconfirmed.
-
-## Windows scheduler integration tests can miss expected state transitions
-
-On 2026-11-21, `jobs_run_in_the_background_and_can_be_cancelled` timed out
-waiting for a job state in both the workspace suite and an isolated run.
-`a_delegate_timeout_withdraws_the_childs_pending_approval` timed out during
-the workspace suite and passed in isolation. Both tests passed in their
-respective integration suites on Windows on 2026-12-11. The causes are
-unconfirmed.
-
-## Windows process-plugin storage test can time out
-
-`storage_is_kept_in_the_namespace_of_the_plugin_id` timed out on its first
-storage request during the workspace suite. The same test binary passed when
-run in isolation, and the process-plugin integration suite passed on Windows
-on 2026-12-11. The cause is unconfirmed.
-
 ## Bundled Rust diagnostics: detached files without a toolchain
 
 - **Seen:** 2026-11-17, Windows x64, bundled rust-analyzer 2026-11-16.
@@ -260,12 +236,6 @@ earlier turn timeouts did not recur, and their cause is unconfirmed.
   for `the_context_limit_is_visible_before_the_first_turn` on Windows on
   2026-12-10. Both context-limit tests passed on a rerun with
   `--test-threads=1`.
-- **Graphify footer browser test** reported a 404 for
-  `/api/ui/graph-status/status` during the full Edge suite on Windows on
-  2026-12-11, after the fixture unmounted the plugin. The focused rerun
-  passed. The timing of the request relative to the unmount is unconfirmed.
-  On 2026-12-14 the LSP and Graphify footer coexistence test also reported
-  a 404 in the full Edge suite and passed on a focused rerun.
 - **A running `rah` locks `target\debug\rah.exe`,** so `cargo test` fails to
   relink it ("Access is denied"). Stop `rah`, or build the tests elsewhere:
   `$env:CARGO_TARGET_DIR = "target/agent"`.

@@ -74,6 +74,13 @@ pub enum AdminError {
 
 #[async_trait]
 pub trait PluginAdmin: Send + Sync {
+    /// Wait for the distribution to finish registering its initial instances.
+    /// False means boot was abandoned. Call from a scoped task, never from
+    /// plugin apply, since boot waits for apply to return.
+    async fn wait_for_boot(&self) -> bool {
+        true
+    }
+
     /// Kinds this distribution can mount, sorted.
     fn kinds(&self) -> Vec<String>;
 

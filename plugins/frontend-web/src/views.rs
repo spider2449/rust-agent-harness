@@ -4,7 +4,8 @@
 //!   instance's views, oldest instance first. `id` is `<instance>/<view>`,
 //!   the panel id a layout uses.
 //! - `GET /api/ui/{instance}/{view}?session=`: the view's content, refused
-//!   when it is over the size bounds.
+//!   when it is over the size bounds. With `optional=true`, a view that
+//!   disappeared between listing and lookup returns JSON null.
 //! - `POST /api/ui/{instance}/{view}/actions/{action} {input, session}`:
 //!   the user pressed a button or submitted a form.
 //!
@@ -131,6 +132,8 @@ fn late() -> ApiError {
 #[derive(Deserialize)]
 pub(crate) struct RenderQuery {
     session: Option<String>,
+    #[serde(default)]
+    optional: bool,
 }
 
 pub(crate) async fn render(
@@ -138,8 +141,11 @@ pub(crate) async fn render(
     Path((instance, view)): Path<(String, String)>,
     Query(query): Query<RenderQuery>,
 ) -> ApiResult {
-    let provider = provider(&shared, &instance, &view)?;
     let cx = context(query.session.as_deref())?;
+    let provider = match provider(&shared, &instance, &view) {
+        Err(ApiError(StatusCode::NOT_FOUND, _)) if query.optional => return Ok(Json(Value::Null)),
+        result => result?,
+    };
     let content = tokio::time::timeout(ANSWER_TIMEOUT, provider.render(&view, &cx))
         .await
         .map_err(|_| late())?

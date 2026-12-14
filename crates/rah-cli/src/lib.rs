@@ -606,7 +606,8 @@ pub async fn boot(
     if !problems.is_empty() {
         return Err(BootError::InvalidConfig(problems));
     }
-    let registry = Arc::new(Registry::default());
+    let (registry, boot_complete) = Registry::booting();
+    let registry = Arc::new(registry);
     // Before any plugin is mounted: with a policy in the distribution, no
     // tool call is allowed until that policy decides it (ADR 0072).
     registry.expect_guard(
@@ -666,5 +667,7 @@ pub async fn boot(
             ));
         }
     }
-    Ok(kernel.plugins())
+    let statuses = kernel.plugins();
+    boot_complete.send_replace(true);
+    Ok(statuses)
 }

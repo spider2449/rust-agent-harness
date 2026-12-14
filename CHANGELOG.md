@@ -2,11 +2,17 @@
 
 ## Unreleased
 
+- Wait for startup to finish before running scheduled jobs so they can use
+  session and loop providers listed later in the configuration.
+- Restore the saved API group before serving the first Web or Desktop
+  request, including HTTP plugins listed after the frontend.
 - Trim older turns in groups to reduce repeated prompt processing in long
   sessions. Set `window_step_items = 1` in `context-default` to keep the
   largest history window that fits on every request.
 - Clear stale transcript actions as soon as Web or Desktop switches
   sessions, including while loading a regenerated branch.
+- Handle plugin views that disappear during a Web or Desktop refresh.
+  Pending footer and detail reads no longer report HTTP 404 on unmount.
 
 ## v0.45.55 (2026-12-14)
 

@@ -67,7 +67,11 @@ pub(crate) async fn construct(
 /// Kind and configuration of the plugins `rah` mounted, and whether the
 /// composition is meant to run with a tool policy (ADR 0072).
 #[derive(Default)]
-pub struct Registry(Mutex<BTreeMap<PluginId, Record>>, AtomicBool);
+pub struct Registry {
+    records: Mutex<BTreeMap<PluginId, Record>>,
+    guard: AtomicBool,
+    boot: Option<tokio::sync::watch::Receiver<bool>>,
+}
 
 /// How a plugin was mounted, enough to mount it again.
 #[derive(Clone)]
@@ -80,8 +84,19 @@ struct Record {
 }
 
 impl Registry {
+    pub(crate) fn booting() -> (Self, tokio::sync::watch::Sender<bool>) {
+        let (done, boot) = tokio::sync::watch::channel(false);
+        (
+            Self {
+                boot: Some(boot),
+                ..Self::default()
+            },
+            done,
+        )
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<PluginId, Record>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.records.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn record(
@@ -108,7 +123,7 @@ impl Registry {
     /// distribution with a policy are mounted, so no call is allowed before
     /// the policy is active.
     pub(crate) fn expect_guard(&self, expected: bool) {
-        self.1.store(expected, Ordering::SeqCst);
+        self.guard.store(expected, Ordering::SeqCst);
     }
 
     /// A policy is expected exactly while one is recorded. Called after the
@@ -125,7 +140,7 @@ impl Registry {
 
 impl ToolGuard for Registry {
     fn required(&self) -> bool {
-        self.1.load(Ordering::SeqCst)
+        self.guard.load(Ordering::SeqCst)
     }
 }
 
@@ -756,6 +771,13 @@ impl Admin {
 
 #[async_trait]
 impl PluginAdmin for Admin {
+    async fn wait_for_boot(&self) -> bool {
+        let Some(mut boot) = self.registry.boot.clone() else {
+            return true;
+        };
+        boot.wait_for(|ready| *ready).await.is_ok()
+    }
+
     fn kinds(&self) -> Vec<String> {
         let mut kinds: Vec<String> = catalog().keys().map(|kind| (*kind).to_owned()).collect();
         kinds.push(PROCESS_PLUGIN.to_owned());
@@ -918,5 +940,35 @@ fn plain_path(path: PathBuf) -> PathBuf {
     match text.strip_prefix(r"\\?\") {
         Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
         _ => path,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn boot_waiters_observe_completion_or_abandonment_even_when_late() {
+        for success in [true, false] {
+            let kernel = rah_api::Kernel::new();
+            let (registry, done) = Registry::booting();
+            kernel
+                .mount(
+                    Arc::new(DistributionPlugin::new(Arc::new(registry))),
+                    MountOptions::default(),
+                )
+                .await
+                .unwrap();
+            let admin = kernel.handle().get(ADMIN).unwrap();
+            let mut waiting = admin.wait_for_boot();
+            assert!(futures::poll!(&mut waiting).is_pending());
+            if success {
+                done.send_replace(true);
+            }
+            drop(done);
+            assert_eq!(waiting.await, success);
+            assert_eq!(admin.wait_for_boot().await, success);
+            kernel.shutdown().await.unwrap();
+        }
     }
 }

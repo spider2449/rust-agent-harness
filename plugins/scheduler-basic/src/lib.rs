@@ -37,6 +37,7 @@ use std::{
 use futures::StreamExt;
 use rah_api::{
     CancellationToken, KernelHandle, Plugin, PluginError, PluginId, PluginManifest, Scope,
+    admin::ADMIN,
     agent_loop::{LOOP, TurnRequest},
     async_trait,
     host::NoticeOnce,
@@ -61,7 +62,7 @@ impl SchedulerPlugin {
         Self {
             manifest: PluginManifest::new(id, env!("CARGO_PKG_VERSION"))
                 .provides(["scheduler", TOOLS_SERVICE])
-                .optional(["loop", "session"]),
+                .optional(["loop", "session", "admin"]),
         }
     }
 }
@@ -250,13 +251,27 @@ async fn drive(
     spec: JobSpec,
     cancel: CancellationToken,
 ) {
-    let mut wait = spec.delay;
+    // Configured jobs can be submitted during apply, before later providers
+    // have registered. Count the initial delay from submission as before.
+    let mut wait = tokio::time::sleep(spec.delay);
+    if let Some(admin) = kernel.get(ADMIN) {
+        let ready = tokio::select! {
+            () = cancel.cancelled() => return,
+            ready = admin.wait_for_boot() => ready,
+        };
+        if !ready {
+            update(&jobs, &id, |info| info.state = JobState::Cancelled);
+            return;
+        }
+    }
     loop {
         tokio::select! {
+            biased;
             () = cancel.cancelled() => return,
-            () = tokio::time::sleep(wait) => {}
+            () = wait => {}
         }
         let _permit = tokio::select! {
+            biased;
             () = cancel.cancelled() => return,
             permit = permits.clone().acquire_owned() => match permit {
                 Ok(permit) => permit,
@@ -287,7 +302,7 @@ async fn drive(
             }
         });
         match spec.every {
-            Some(every) => wait = every,
+            Some(every) => wait = tokio::time::sleep(every),
             None => return,
         }
     }

@@ -11,7 +11,7 @@
 //! one source. Settings an earlier version stored there are reported once
 //! (`rah config migrate` moves them into the file).
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::collections::BTreeMap;
 
 use axum::{
     Json,
@@ -207,31 +207,20 @@ pub(crate) fn remembered(reply: &mut Value, result: Result<(), String>) {
     }
 }
 
-/// Runs once this plugin is active: reports settings an earlier version
-/// stored, then restores the UI state that is not configuration (the
-/// connected API group).
-pub(crate) async fn restore(shared: Arc<Shared>) {
-    // Mounting from inside this plugin's own start would race the boot.
-    let mut active = false;
-    for _ in 0..200 {
-        active = shared
-            .kernel
-            .plugins()
-            .into_iter()
-            .any(|(plugin, status)| plugin == shared.id && status == PluginStatus::Active);
-        if active {
-            break;
-        }
-        tokio::select! {
-            () = shared.stop.cancelled() => return,
-            () = tokio::time::sleep(Duration::from_millis(50)) => {}
-        }
-    }
-    let (true, Some(admin)) = (active, shared.kernel.get(ADMIN)) else {
-        return;
+/// Restore the connected API group before accepting requests. Return false
+/// if startup was cancelled or the distribution failed to boot.
+pub(crate) async fn restore(shared: &Shared) -> bool {
+    let Some(admin) = shared.kernel.get(ADMIN) else {
+        return true;
     };
-    report_legacy(&shared).await;
-    groups::restore(&shared, admin.as_ref()).await;
+    // Later entries in the distribution may still add API groups or storage.
+    tokio::select! {
+        () = shared.stop.cancelled() => return false,
+        ready = admin.wait_for_boot() => if !ready { return false; }
+    }
+    report_legacy(shared).await;
+    groups::restore(shared, admin.as_ref()).await;
+    true
 }
 
 /// Tells the user, once per start, that settings an earlier version kept in

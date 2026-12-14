@@ -1878,15 +1878,20 @@ function viewPath(entry) {
   return `/ui/${encodeURIComponent(entry.instance)}/${encodeURIComponent(entry.view)}`;
 }
 
+// The layout notification may arrive after a listed view has been unmounted.
+function readListedView(entry, current) {
+  const session = current ? `&session=${encodeURIComponent(current)}` : "";
+  return api(`${viewPath(entry)}?optional=true${session}`);
+}
+
 async function renderView(id) {
   const entry = views.get(id);
   if (!entry) return;
   const current = state.current;
-  const session = current ? `?session=${encodeURIComponent(current)}` : "";
   try {
-    const content = await api(`${viewPath(entry)}${session}`);
+    const content = await readListedView(entry, current);
     // Another session was opened meanwhile; its own render shows it.
-    if (current !== state.current) return;
+    if (content === null || current !== state.current) return;
     entry.body.replaceChildren(...viewNodes(entry, content.nodes));
   } catch (error) {
     if (current !== state.current) return;
@@ -3356,9 +3361,13 @@ async function showPluginPage(page, message = "") {
   pluginMessage(message);
   const entry = { ...page, body, message: $("plugin-message"), workspace: true };
   try {
-    const session = state.current ? `?session=${encodeURIComponent(state.current)}` : "";
-    const content = await api(`${viewPath(entry)}${session}`);
+    const content = await readListedView(entry, state.current);
     if (request !== pluginPageRequest) return;
+    if (content === null) {
+      body.replaceChildren(el("p", "hint", "This plugin page is no longer available."));
+      await loadPlugins();
+      return;
+    }
     body.replaceChildren(...viewNodes(entry, content.nodes));
   } catch (error) {
     if (request === pluginPageRequest) pluginMessage(error.message, true);
@@ -3959,8 +3968,8 @@ async function refreshStatusIndicator(entry) {
   const current = state.current;
   const workspace = state.workspace;
   try {
-    const session = current ? `?session=${encodeURIComponent(current)}` : "";
-    const content = await api(`${viewPath(entry)}${session}`);
+    const content = await readListedView(entry, current);
+    if (content === null) return;
     if (statusIndicators.get(entry.id) !== entry || request !== entry.request || !statusIndicatorsConnected
       || current !== state.current || (workspace !== undefined && workspace !== state.workspace)) return;
     const item = (content.nodes || []).find((node) => node.type === "status");

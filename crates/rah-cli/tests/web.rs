@@ -2617,12 +2617,9 @@ config = {{ bind = "127.0.0.1:0", {key} }}
     }
 }
 
-#[tokio::test]
-async fn tools_http_instances_are_api_groups_and_only_one_is_connected() {
-    use reqwest::Method;
-    let web = start("api-groups", |distribution| {
-        for id in ["http-ddt", "http-crm"] {
-            distribution.plugin.push(toml_spec(&format!(
+fn add_api_groups(distribution: &mut Distribution) {
+    for id in ["http-ddt", "http-crm"] {
+        distribution.plugin.push(toml_spec(&format!(
                 r#"
 [[plugin]]
 id = "{id}"
@@ -2635,9 +2632,31 @@ tools = [
 ]
 "#
             )));
-        }
-    })
-    .await;
+    }
+}
+
+#[tokio::test]
+async fn the_first_group_list_restores_the_saved_choice_even_for_late_plugins() {
+    let dir = TempDir::new("saved-api-groups");
+    let stored = dir.storage().join("frontend-web");
+    std::fs::create_dir_all(&stored).unwrap();
+    std::fs::write(stored.join("groups"), r#"["http-ddt"]"#).unwrap();
+    let web = start_in(dir, add_api_groups).await;
+    let groups = web.json(web.get("/api/groups")).await;
+    assert_eq!(
+        groups["groups"],
+        json!([
+            {"id":"http-crm","label":"crm","active":false},
+            {"id":"http-ddt","label":"ddt","active":true}
+        ])
+    );
+    web.kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tools_http_instances_are_api_groups_and_only_one_is_connected() {
+    use reqwest::Method;
+    let web = start("api-groups", add_api_groups).await;
     let press = |id: &str, on: bool| {
         web.request(Method::PUT, "/api/group")
             .json(&json!({ "id": id, "on": on }))
@@ -2658,13 +2677,9 @@ tools = [
     assert_eq!(groups["groups"][0]["label"], "crm", "{groups}");
     assert_eq!(groups["groups"][1]["label"], "ddt", "{groups}");
 
-    // Groups start disconnected, once the start-up restore has run.
-    let mut waited = 0;
-    while !active().await.is_empty() {
-        assert!(waited < 100, "groups were not stopped at start");
-        waited += 1;
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    // The first response already reflects the disconnected default.
+    assert_eq!(groups["groups"][0]["active"], false, "{groups}");
+    assert_eq!(groups["groups"][1]["active"], false, "{groups}");
 
     // Pressing one connects it; pressing another replaces it.
     let (status, reply) = web.status(press("http-ddt", true)).await;
@@ -2876,6 +2891,10 @@ async fn a_plugin_view_is_listed_placed_rendered_and_acted_on() {
 
     let missing = web.get("/api/ui/telemetry-log/nope").send().await.unwrap();
     assert_eq!(missing.status(), 404);
+    let gone = web
+        .json(web.get("/api/ui/removed/usage?optional=true"))
+        .await;
+    assert!(gone.is_null());
     let action = web
         .post("/api/ui/telemetry-log/usage/actions/nope")
         .json(&json!({}))

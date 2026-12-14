@@ -4,7 +4,8 @@
 //! Arguments: `--requires <service>`, `--hook <name>[:<priority>]`,
 //! `--event <name>` and `--view <id>` (all repeatable), and `--mode <mode>`,
 //! where mode is `normal`, `v2` (answers protocol 2), `v3` (answers protocol
-//! 3 even with views), `old-protocol` or `provides-model`.
+//! 3 even with views), `old-protocol`, `provides-model` or `slow-put-reply`
+//! (delays the tool response after the host answers a storage put).
 //! With `initialize.config.flip_file`, the first start creates that file and
 //! the next start reports a different manifest.
 //!
@@ -186,6 +187,12 @@ fn main() {
                             &arguments["method"],
                             arguments["params"].clone(),
                         );
+                        if mode == "slow-put-reply"
+                            && arguments["service"] == "storage"
+                            && arguments["method"] == "put"
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(650));
+                        }
                         json!({ "content": [{ "type": "json", "json": answer }] })
                     }
                     "fixture.invalid" => {

@@ -799,7 +799,7 @@ async fn a_delegate_timeout_withdraws_the_childs_pending_approval() {
     use std::time::Duration;
     let dir = TempDir::new("delegate-deadline");
     let mut distribution = headless(&dir);
-    distribution.set_config("scheduler-basic", "delegate_timeout_secs", json!(2));
+    distribution.set_config("scheduler-basic", "delegate_timeout_secs", json!(60));
     distribution.set_config(
         "policy-authority",
         "decisions",
@@ -821,17 +821,24 @@ async fn a_delegate_timeout_withdraws_the_childs_pending_approval() {
     let parent = new_session(&handle).await;
     let nested = json!({"task": r#"/call repo.create-file {"path":"late.txt","content":"late"}"#});
     let input = format!("/call agent.delegate {nested}");
-    let run = turn(&handle, &parent, &input);
-    let observe = async {
-        let (_, mut reply) = requests.recv().await.unwrap();
-        reply.closed().await;
-        assert!(reply.send(true).is_err());
+    let mut run = Box::pin(turn(&handle, &parent, &input));
+    let (_, mut answer) = tokio::select! {
+        events = &mut run => panic!("turn ended before approval: {events:?}"),
+        prompt = tokio::time::timeout(Duration::from_secs(15), requests.recv()) =>
+            prompt.expect("child did not request approval").unwrap(),
     };
-    let (events, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(run, observe)
+    // Advance only after the child is blocked on approval. Keep real time
+    // for the filesystem work on either side of the deadline.
+    assert!(!answer.is_closed());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    let (events, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(run, answer.closed())
     })
     .await
-    .unwrap();
+    .expect("turn or approval was still pending after the delegate deadline");
+    assert!(answer.send(true).is_err());
     assert!(reply(&events).contains("timed out"), "{events:?}");
     assert!(!dir.workspace().join("late.txt").exists());
 }
