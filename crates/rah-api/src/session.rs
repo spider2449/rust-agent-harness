@@ -3,12 +3,16 @@
 use async_trait::async_trait;
 use rah_kernel::ServiceKey;
 use rah_protocol::{
-    ContextItem, SessionEntry, SessionId, SessionInfo, SessionRecord, ToolContent, ToolOutput,
+    ContextItem, SessionEntry, SessionId, SessionInfo, SessionRecord, ToolContent, ToolEffect,
+    ToolOutput,
 };
 
 pub mod export;
 
 pub const SESSION: ServiceKey<dyn SessionLog> = ServiceKey::new("session");
+
+/// Provider-owned reservation. Dropping it releases the session.
+pub type SessionLease = Box<dyn Send + Sync>;
 
 #[async_trait]
 pub trait SessionLog: Send + Sync {
@@ -19,6 +23,13 @@ pub trait SessionLog: Send + Sync {
 
     /// All records visible in a session, including a fork's parent prefix.
     async fn read(&self, session: &SessionId) -> Result<Vec<SessionRecord>, SessionError>;
+
+    /// Reserve the session before loading a writable turn. Providers with
+    /// shared storage should also require this lease when archiving a log.
+    /// The default relies on the distribution's local RunningTurns guard.
+    async fn reserve_turn(&self, _session: &SessionId) -> Result<SessionLease, SessionError> {
+        Ok(Box::new(()))
+    }
 
     /// History and recorded workspace for a turn. Older sessions can have no workspace.
     async fn turn_history(
@@ -94,7 +105,7 @@ pub struct SessionAppended {
 pub enum SessionError {
     #[error("session `{0}` does not exist")]
     NotFound(SessionId),
-    #[error("session `{0}` is in use; wait for the current operation before deleting it")]
+    #[error("session `{0}` is in use; wait for the current operation to finish")]
     Busy(SessionId),
     #[error("cannot fork session `{session}` at {at}; it has {last} records")]
     InvalidFork {
@@ -122,6 +133,19 @@ pub enum SessionError {
 /// Text recorded for a tool call whose result was never logged.
 pub const UNRECORDED_RESULT: &str =
     "no result was recorded; the call may or may not have taken effect and is not replayed";
+
+/// Preserve the original output for audit. Put the warning first so a
+/// shortened result can still tell the model why repeating it is unsafe.
+pub fn model_tool_output(output: &ToolOutput, effect: ToolEffect) -> ToolOutput {
+    let mut result = output.clone();
+    if effect == ToolEffect::Uncertain {
+        result.content.insert(0, ToolContent::Text(
+            "Effect uncertain. This action may already have happened. Verify the outcome before repeating it.".into()
+        ));
+        result.is_error = true;
+    }
+    result
+}
 
 /// Rebuilds model context from session records. Tool calls are never
 /// re-executed: a call without a recorded result gets a synthetic error
@@ -180,14 +204,14 @@ fn context_before(records: &[SessionRecord], next_input: Option<&str>) -> Vec<Co
                 call_id,
                 output,
                 turn,
-                ..
+                effect,
             } => {
                 result_turn = Some(turn);
                 batch_results += 1;
                 open.retain(|id| id != call_id);
                 items.push(ContextItem::ToolResult {
                     call_id: call_id.clone(),
-                    output: output.clone(),
+                    output: model_tool_output(output, *effect),
                 });
             }
             SessionEntry::TurnStarted { input, turn } => {
@@ -310,6 +334,39 @@ mod tests {
             ContextItem::ToolResult { call_id, output } if call_id == "c1" && output.is_error
         ));
         assert!(matches!(&items[3], ContextItem::User { text } if text == "again"));
+    }
+
+    #[test]
+    fn uncertain_results_warn_in_live_and_rebuilt_context_without_changing_the_log() {
+        let output = ToolOutput {
+            content: vec![ToolContent::Text("timeout".into())],
+            is_error: true,
+        };
+        let records = [record(
+            1,
+            SessionEntry::ToolResult {
+                turn: RequestId::new(),
+                call_id: "write".into(),
+                output: output.clone(),
+                effect: ToolEffect::Uncertain,
+            },
+        )];
+        let live = model_tool_output(&output, ToolEffect::Uncertain);
+        assert!(
+            matches!(&live.content[..], [ToolContent::Text(note), ToolContent::Text(message)]
+            if note.contains("Verify") && message == "timeout")
+        );
+        assert_eq!(
+            history_for_input(&records, "continue"),
+            vec![ContextItem::ToolResult {
+                call_id: "write".into(),
+                output: live
+            }]
+        );
+        assert_eq!(model_tool_output(&output, ToolEffect::Completed), output);
+        assert!(
+            matches!(&records[0].entry, SessionEntry::ToolResult {output: saved,..} if saved == &output)
+        );
     }
 
     #[test]

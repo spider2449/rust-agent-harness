@@ -2067,6 +2067,53 @@ async fn retry_keeps_the_failed_turn_in_the_same_session() {
     assert_eq!(page.eval("state.current").await, session.to_string());
     assert_eq!(sessions.list().await.unwrap().len(), 1);
     assert_eq!(page.eval("metaAction('retry').length").await, 0);
+
+    let turn = RequestId::new();
+    for entry in [
+        SessionEntry::TurnStarted {
+            turn: turn.clone(),
+            input: "/notool verified retry".into(),
+        },
+        SessionEntry::ToolCall {
+            turn: turn.clone(),
+            continues_batch: false,
+            call_id: "a".into(),
+            tool_call_id: rah_protocol::ToolCallId::new(),
+            name: rah_protocol::ToolName::new("test.write"),
+            arguments: json!({}),
+        },
+        SessionEntry::ToolResult {
+            turn: turn.clone(),
+            call_id: "a".into(),
+            effect: rah_protocol::ToolEffect::Uncertain,
+            output: rah_protocol::ToolOutput {
+                content: vec![],
+                is_error: true,
+            },
+        },
+        SessionEntry::TurnFailed {
+            turn,
+            message: "lost response".into(),
+        },
+    ] {
+        sessions.append(&session, entry).await.unwrap();
+    }
+    page.eval("loadTranscript().then(() => true)").await;
+    let before = sessions.read(&session).await.unwrap();
+    assert_eq!(page.eval("window.warned = false; window.confirm = () => { window.warned = true; return false; }; metaAction('retry')[0].click(); Promise.resolve().then(() => window.warned && !state.starting)").await, true);
+    assert_eq!(sessions.read(&session).await.unwrap(), before);
+    assert_eq!(
+        page.eval("retryMayRepeatAction([{entry:{turn:1,kind:'tool_call',call_id:'x'}}],1)")
+            .await,
+        true
+    );
+    page.eval("window.confirm = () => true; metaAction('retry')[0].click(); true")
+        .await;
+    page.wait(
+        "confirmed retry",
+        "idle() && transcript().includes('you said: verified retry')",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

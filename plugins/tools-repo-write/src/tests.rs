@@ -736,6 +736,81 @@ async fn commit_commits_only_the_named_files_as_the_configured_identity() {
 }
 
 #[tokio::test]
+async fn commit_preserves_conflicting_index_content() {
+    let repo = Repo::new("commit-staged");
+    let tools = repo.tools(author()).await;
+    let commit = &tools["repo.commit"];
+    let input = json!({"message":"fixture","paths":["src/lib.rs"]});
+    commit.call(input.clone(), cx()).await.unwrap();
+    let original = repo.read("src/lib.rs");
+    let path = repo.0.join("src/lib.rs");
+    std::fs::write(&path, "staged content").unwrap();
+    git(&repo, &["add", "--", "src/lib.rs"]);
+    for text in [original.as_str(), "partial change"] {
+        std::fs::write(&path, text).unwrap();
+        assert!(invalid(commit.call(input.clone(), cx()).await));
+        assert_eq!(git(&repo, &["show", ":src/lib.rs"]), "staged content");
+        assert_eq!(git(&repo, &["rev-list", "--count", "HEAD"]), "1");
+    }
+    std::fs::write(&path, "staged content").unwrap();
+    commit.call(input, cx()).await.unwrap();
+    assert_eq!(git(&repo, &["show", "HEAD:src/lib.rs"]), "staged content");
+    // Staged deletion with a replacement at the same path is reported as
+    // two status entries. Neither may overwrite the other.
+    git(&repo, &["rm", "--cached", "--", "src/lib.rs"]);
+    let before = git(&repo, &["write-tree"]);
+    let replacement = json!({"message":"replacement","paths":["src/lib.rs","crlf.txt"]});
+    assert!(invalid(commit.call(replacement, cx()).await));
+    assert_eq!(git(&repo, &["write-tree"]), before);
+    assert_eq!(repo.read("src/lib.rs"), "staged content");
+}
+
+#[tokio::test]
+async fn commit_rejects_missing_directory_before_staging_any_path() {
+    let repo = Repo::new("commit-deleted-dir");
+    let tools = repo.tools(author()).await;
+    let commit = &tools["repo.commit"];
+    std::fs::write(repo.0.join("src/b.txt"), "other").unwrap();
+    commit
+        .call(
+            json!({"message":"fixture","paths":["src/lib.rs","src/b.txt"]}),
+            cx(),
+        )
+        .await
+        .unwrap();
+    std::fs::rename(repo.0.join("src"), repo.0.join("other")).unwrap();
+    for paths in [json!(["src"]), json!(["crlf.txt", "src"])] {
+        assert!(invalid(
+            commit
+                .call(json!({"message":"widen","paths":paths}), cx())
+                .await
+        ));
+        assert!(git(&repo, &["diff", "--cached", "--name-only"]).is_empty());
+        assert_eq!(git(&repo, &["rev-list", "--count", "HEAD"]), "1");
+    }
+    git(&repo, &["add", "--", "src"]);
+    let tree = git(&repo, &["write-tree"]);
+    assert!(invalid(
+        commit
+            .call(json!({"message":"widen","paths":["src"]}), cx())
+            .await
+    ));
+    assert_eq!(git(&repo, &["write-tree"]), tree);
+    commit
+        .call(json!({"message":"one","paths":["src/lib.rs"]}), cx())
+        .await
+        .unwrap();
+    assert_eq!(
+        git(&repo, &["show", "--name-only", "--format=", "HEAD"]),
+        "src/lib.rs"
+    );
+    assert_eq!(
+        git(&repo, &["diff", "--cached", "--name-only"]),
+        "src/b.txt"
+    );
+}
+
+#[tokio::test]
 async fn commit_refuses_patterns_directories_and_unsafe_input() {
     let repo = Repo::new("commit-input");
     let tools = repo.tools(author()).await;
@@ -754,7 +829,10 @@ async fn commit_refuses_patterns_directories_and_unsafe_input() {
         json!({ "message": "x", "paths": ["a.txt"], "amend": true }),
     ] {
         let result = commit.call(input.clone(), cx()).await;
-        assert!(invalid(result), "{input}");
+        assert!(
+            matches!(result, Err(ToolError::InvalidInput(_))),
+            "{input} {result:?}"
+        );
     }
     assert!(
         git(&repo, &["status", "--porcelain"]).contains("?? a.txt"),

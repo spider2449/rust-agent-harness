@@ -100,6 +100,31 @@ fn run_is_guarded_and_resumes_its_session() {
     assert_eq!(jsonl_files(&dir.sessions()), 1);
 }
 
+#[tokio::test]
+async fn a_second_process_cannot_resume_an_active_session() {
+    use rah_api::session::SessionLog;
+    let dir = TempDir::new("bin-turn-lock");
+    let output = run_mock(&dir, "hello", &[]);
+    let session = session_of(&text(&output.stdout));
+    let log = rah_plugin_session_jsonl::JsonlSessions::new(dir.sessions());
+    let id = session.parse().unwrap();
+    let before = log.read(&id).await.unwrap();
+    let lease = log.reserve_turn(&id).await.unwrap();
+    let denied = run_mock(&dir, "/notool blocked", &["--session", &session]);
+    assert!(!denied.status.success(), "{denied:?}");
+    assert!(
+        format!("{}{}", text(&denied.stderr), text(&denied.stdout)).contains("in use"),
+        "{denied:?}"
+    );
+    assert_eq!(log.read(&id).await.unwrap(), before);
+    drop(lease);
+    assert!(
+        run_mock(&dir, "/notool resumed", &["--session", &session])
+            .status
+            .success()
+    );
+}
+
 #[test]
 fn sessions_list_and_export_need_no_model_and_run_no_turn() {
     let dir = TempDir::new("bin-export");

@@ -29,7 +29,7 @@ use rah_api::{
     agent_loop::{RUNNING_TURNS, RunningTurns},
     async_trait,
     sandbox::SANDBOX,
-    session::{SESSION, SessionAppended, SessionError, SessionLog},
+    session::{SESSION, SessionAppended, SessionError, SessionLease, SessionLog},
 };
 use rah_protocol::{
     ForkPoint, SessionEntry, SessionId, SessionInfo, SessionRecord, normalize_title,
@@ -182,6 +182,27 @@ impl JsonlSessions {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// A broken body must not hide a child's dependency. Only decode the
+    /// first complete nonblank line, applying the same header checks as read.
+    async fn parent(&self, session: &SessionId) -> Result<Option<ForkPoint>, SessionError> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let file = tokio::fs::File::open(self.path(session))
+            .await
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let bytes = reader
+                .read_until(b'\n', &mut line)
+                .await
+                .map_err(|e| SessionError::Io(e.to_string()))?;
+            if bytes == 0 || !std::str::from_utf8(&line).is_ok_and(|text| text.trim().is_empty()) {
+                return Ok(decode(session, &line, None)?.info.parent);
+            }
+        }
+    }
+
     async fn parse(&self, session: &SessionId) -> Result<Parsed, SessionError> {
         let path = self.path(session);
         let bytes = match tokio::fs::read(&path).await {
@@ -198,19 +219,23 @@ impl JsonlSessions {
         decode(session, &bytes, modified)
     }
 
-    /// All writers sharing a directory serialize against this permanent sidecar.
-    /// Locking the sidecar leaves session files readable on Windows.
-    async fn writer_lock(&self) -> Result<std::fs::File, SessionError> {
-        let file = tokio::fs::OpenOptions::new()
+    /// Sidecars leave the logs readable on Windows. Never unlink a lock
+    /// file while another process could be opening the same path.
+    async fn sidecar(&self, name: &str) -> Result<std::fs::File, SessionError> {
+        Ok(tokio::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(self.dir.join(".writer.lock"))
+            .open(self.dir.join(name))
             .await
             .map_err(|e| SessionError::Io(e.to_string()))?
             .into_std()
-            .await;
+            .await)
+    }
+
+    async fn writer_lock(&self) -> Result<std::fs::File, SessionError> {
+        let file = self.sidecar(".writer.lock").await?;
         loop {
             match file.try_lock() {
                 Ok(()) => return Ok(file),
@@ -550,11 +575,23 @@ impl SessionLog for JsonlSessions {
         Ok(self.history(session).await?.records)
     }
 
+    async fn reserve_turn(&self, session: &SessionId) -> Result<SessionLease, SessionError> {
+        let file = self.sidecar(&format!(".turn-{session}.lock")).await?;
+        match file.try_lock() {
+            Ok(()) => Ok(Box::new(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Err(SessionError::Busy(session.clone())),
+            Err(std::fs::TryLockError::Error(error)) => Err(SessionError::Io(error.to_string())),
+        }
+    }
+
     async fn turn_history(
         &self,
         session: &SessionId,
     ) -> Result<(Vec<SessionRecord>, Option<String>), SessionError> {
         let _guard = self.next_seq.lock().await;
+        // A cancelled owner can leave a blocking append finishing under
+        // the writer lock. Read the completed prefix after that append.
+        let _writer = self.writer_lock().await?;
         let history = self.history(session).await?;
         Ok((history.records, history.info.workspace))
     }
@@ -682,6 +719,7 @@ impl SessionLog for JsonlSessions {
                     .ok_or_else(|| SessionError::Busy(session.clone()))
             })
             .transpose()?;
+        let lease = self.reserve_turn(session).await?;
         let mut next = self.next_seq.clone().lock_owned().await;
         let writer = self.writer_lock().await?;
         let path = self.path(session);
@@ -693,10 +731,10 @@ impl SessionLog for JsonlSessions {
         }
         let mut forks = Vec::new();
         for id in self.ids().await? {
-            if let Ok(parsed) = self.parse(&id).await
-                && parsed
-                    .info
-                    .parent
+            if id != *session
+                && self
+                    .parent(&id)
+                    .await?
                     .is_some_and(|parent| parent.session == *session)
             {
                 forks.push(id);
@@ -716,7 +754,7 @@ impl SessionLog for JsonlSessions {
         // The rename can finish after the caller goes away. Keep the writer
         // locks and turn exclusion until the archive move and cache update finish.
         tokio::task::spawn_blocking(move || {
-            let (_writer, _reservation) = (writer, reservation);
+            let (_writer, _reservation, _lease) = (writer, reservation, lease);
             std::fs::rename(path, path_in(&deleted, &session))
                 .map_err(|error| SessionError::Io(error.to_string()))?;
             next.remove(&session);
@@ -796,6 +834,30 @@ mod tests {
             (&info.id, Some("a"))
         );
         assert!(listed[0].updated >= info.created);
+    }
+
+    #[tokio::test]
+    async fn independent_turn_leases_exclude_archive_and_release_on_drop() {
+        let dir = TempDir::new("turn-lease");
+        let first = JsonlSessions::new(dir.0.clone());
+        let second = JsonlSessions::new(dir.0.clone());
+        let id = first.create().await.unwrap().id;
+        let other = first.create().await.unwrap().id;
+        let lease = first.reserve_turn(&id).await.unwrap();
+        assert!(matches!(
+            second.reserve_turn(&id).await,
+            Err(SessionError::Busy(_))
+        ));
+        assert!(matches!(
+            second.delete(&id).await,
+            Err(SessionError::Busy(_))
+        ));
+        let _other = second.reserve_turn(&other).await.unwrap();
+        first.append(&id, started("busy")).await.unwrap();
+        assert_eq!(second.read(&id).await.unwrap().len(), 1);
+        drop(lease);
+        drop(second.reserve_turn(&id).await.unwrap());
+        second.delete(&id).await.unwrap();
     }
 
     #[tokio::test]
@@ -1160,6 +1222,36 @@ mod tests {
         // Without a sandbox or a fixed workspace, none is recorded.
         let unknown = JsonlSessions::new(dir.0.clone()).create().await.unwrap();
         assert_eq!(unknown.workspace, None);
+    }
+
+    #[tokio::test]
+    async fn archive_checks_fork_headers_even_when_records_are_corrupt() {
+        let dir = TempDir::new("archive-corrupt");
+        let log = JsonlSessions::new(dir.0.clone());
+        let parent = log.create().await.unwrap().id;
+        log.append(&parent, started("keep")).await.unwrap();
+        let child = log.fork(&parent, 1).await.unwrap().id;
+        let unrelated = log.create().await.unwrap().id;
+        let path = log.path(&child);
+        let header = std::fs::read(&path).unwrap();
+        let mut broken = header.clone();
+        broken.extend_from_slice(b"\xff\n");
+        std::fs::write(&path, broken).unwrap();
+        assert!(matches!(
+            log.delete(&parent).await,
+            Err(SessionError::HasForks { .. })
+        ));
+        log.delete(&unrelated).await.unwrap();
+        std::fs::write(&path, b"bad header\n").unwrap();
+        assert!(matches!(
+            log.delete(&parent).await,
+            Err(SessionError::Corrupt { .. })
+        ));
+        std::fs::write(&path, header).unwrap();
+        assert_eq!(
+            inputs(&log.read(&child).await.unwrap()),
+            [(1, "keep".into())]
+        );
     }
 
     #[tokio::test]

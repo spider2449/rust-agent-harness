@@ -4,6 +4,21 @@ Open problems that are not fixed yet, with what is known about them, so work
 can continue on another machine. Remove an entry when it is fixed, and say
 in the commit which entry it closes.
 
+## Long local sessions can slow down when history starts sliding
+
+On 2026-12-14, the 0.45.55 Windows build completed 64 consecutive read-only
+turns with Qwen4-35B-A3B-Compact on local Strata. Each turn made exactly
+one correct file read and returned the expected code. Median elapsed time
+was 1.52 s for turns 1-50 and 10.48 s for turns 51-64. Four context items
+per turn reach the default 200-item window at this boundary. There were
+also isolated slow requests before the boundary. Compilation, packaging
+and browser tests overlapped this run. The measurement does not establish
+how much time came from request assembly, model processing or system load.
+
+See the [reproduction instructions](plans/2026-12-14-review-reliability.md#sustained-validation).
+Compare isolated runs at different history limits and measure time to the
+first token separately before changing the trimming policy.
+
 ## Web API group startup test intermittently times out
 
 On Windows on 2026-11-20, `tools_http_instances_are_api_groups_and_only_one_is_connected`

@@ -72,6 +72,26 @@ async fn delegation_depth_is_limited() {
     let nested = r#"/call agent.delegate {"task":"/call agent.delegate {\"task\":\"x\"}"}"#;
     let text = reply(&turn(&handle, &session, nested).await);
     assert!(text.contains("at most 1 levels deep"), "{text}");
+    // A later, independently started turn in the child is a new root.
+    let child = handle
+        .get(rah_api::session::SESSION)
+        .unwrap()
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|info| info.id != session)
+        .unwrap()
+        .id;
+    let resumed = reply(
+        &turn(
+            &handle,
+            &child,
+            r#"/call agent.delegate {"task":"resumed"}"#,
+        )
+        .await,
+    );
+    assert!(resumed.contains("echo returned: resumed"), "{resumed}");
 }
 
 #[tokio::test]

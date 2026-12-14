@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## v0.45.55 (2026-12-14)
+
+- Stop repeated uncertain tool calls even when input repair makes two
+  different requests identical. Show uncertainty in model history and ask
+  for confirmation before retrying a failed turn with uncertain or missing
+  tool results in Web and Desktop.
+- Preserve conflicting staged changes and reject deleted directory prefixes
+  before committing named files.
+- Prevent simultaneous turns and archival across cooperating JSONL clients.
+  Protect parent sessions even when a fork has damaged records.
+- Release delegation depth tracking when a subagent finishes or is cancelled.
+- Keep earlier tool selections within the catalog budget and preload matching
+  read-only Blender and Maya tools. Compact the Web and Desktop status bar.
+
 ## v0.45.54 (2026-12-14)
 
 - Retry failed turns in the same session. Send one copy of the input when

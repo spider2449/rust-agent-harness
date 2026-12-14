@@ -359,10 +359,35 @@ struct Delegate {
     kernel: KernelHandle,
     /// The named subagents, sorted by name.
     agents: Vec<agents::Agent>,
-    /// Delegation depth of the sessions this tool created.
+    /// Only active child turns count toward the delegation depth.
     depths: Mutex<HashMap<SessionId, usize>>,
     max_depth: usize,
     timeout: Duration,
+}
+
+/// Own the entry across the await, including timeout and dropped futures.
+struct ActiveChild<'a> {
+    depths: &'a Mutex<HashMap<SessionId, usize>>,
+    id: SessionId,
+}
+
+impl<'a> ActiveChild<'a> {
+    fn register(depths: &'a Mutex<HashMap<SessionId, usize>>, id: SessionId, depth: usize) -> Self {
+        depths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone(), depth);
+        Self { depths, id }
+    }
+}
+
+impl Drop for ActiveChild<'_> {
+    fn drop(&mut self) {
+        self.depths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+    }
 }
 
 #[async_trait]
@@ -459,10 +484,7 @@ impl Tool for Delegate {
             .await
             .map_err(|error| ToolError::NotStarted(error.to_string()))?
             .id;
-        self.depths
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(child.clone(), depth + 1);
+        let _active = ActiveChild::register(&self.depths, child.clone(), depth + 1);
         let cancel = cx.cancel.child_token();
         let _cancel_on_exit = cancel.clone().drop_guard();
         let run = run_turn(&self.kernel, Some(child.clone()), task, cancel);
@@ -507,4 +529,23 @@ impl SchedulerPlugin {
 fn the_config_example_is_a_valid_configuration() {
     let parsed: Result<Config, _> = serde_json::from_str(SchedulerPlugin::CONFIG_EXAMPLE);
     assert!(parsed.is_ok(), "{:?}", parsed.err());
+}
+
+#[tokio::test]
+async fn dropping_a_delegation_future_releases_only_its_child() {
+    let depths = Mutex::new(HashMap::new());
+    let outer = ActiveChild::register(&depths, SessionId::new(), 1);
+    let mut pending = Box::pin(async {
+        let _child = ActiveChild::register(&depths, SessionId::new(), 2);
+        std::future::pending::<()>().await;
+    });
+    assert!(futures::poll!(&mut pending).is_pending());
+    assert_eq!(depths.lock().unwrap().len(), 2);
+    drop(pending);
+    assert_eq!(
+        *depths.lock().unwrap(),
+        HashMap::from([(outer.id.clone(), 1)])
+    );
+    drop(outer);
+    assert!(depths.lock().unwrap().is_empty());
 }

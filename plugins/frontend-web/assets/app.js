@@ -867,6 +867,22 @@ function updateMessageNavigation(preferred = null) {
   else if (active.right > bounds.right) host.scrollLeft += active.right - bounds.right;
 }
 
+function retryMayRepeatAction(records, turn) {
+  const pending = new Map();
+  for (const { entry } of records) {
+    if (entry.turn !== turn) continue;
+    if (entry.kind === "tool_call") {
+      pending.set(entry.call_id, (pending.get(entry.call_id) || 0) + 1);
+    } else if (entry.kind === "tool_result") {
+      if (entry.effect === "uncertain") return true;
+      const count = pending.get(entry.call_id);
+      if (count > 1) pending.set(entry.call_id, count - 1);
+      else pending.delete(entry.call_id);
+    }
+  }
+  return pending.size > 0;
+}
+
 async function loadTranscript() {
   if (!state.current) return;
   const session = state.current;
@@ -884,7 +900,10 @@ async function loadTranscript() {
   if (last && answer && Number(answer.dataset.seq) > last.seq) {
     const button = answer.classList.contains("failed")
       ? metaButton("retry", "Send the failed message again in this session", () => {
-          if (session === state.current) return startTurn(last.entry.input);
+          if (session !== state.current) return;
+          if (retryMayRepeatAction(records, last.entry.turn) &&
+              !window.confirm("A tool may already have changed something. Check the result before retrying. Send this message again?")) return;
+          return startTurn(last.entry.input);
         })
       : metaButton("regenerate", "Answer the last message again in a new branch; this session is kept", () => resend(last.seq, last.entry.input));
     answer.querySelector(".meta").insertBefore(button, answer.querySelector(".meta .fork"));

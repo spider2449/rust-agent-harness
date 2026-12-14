@@ -9,7 +9,7 @@ use rah_protocol::{ContextItem, ModelEvent, ModelRequest, ModelRequestId, Sessio
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    agent_loop::{OpenTurnError, open_turn_history},
+    agent_loop::{OpenTurnError, open_history_snapshot},
     hooks::ModelBeforeRequest,
     retry::{self, RetryPolicy},
     session::{SESSION, SessionError, rebuild_context},
@@ -198,7 +198,7 @@ pub async fn answer_side_question(
     let request_cancel = cancel.child_token();
     let _cancel_on_drop = request_cancel.clone().drop_guard();
     let answer = async {
-        let history = open_turn_history(kernel, sessions.as_ref(), session)
+        let history = open_history_snapshot(kernel, sessions.as_ref(), session)
             .await
             .map_err(|error| match error {
                 OpenTurnError::Session(error) => SideQuestionError::Session(error),

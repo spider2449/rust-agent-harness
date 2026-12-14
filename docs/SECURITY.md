@@ -306,6 +306,12 @@ tool name, call id and definition it found, and a handler that fails leaves
 the input as the model sent it. The plugin converts, unwraps or drops
 values; it never adds one, and only where the tool's input schema makes the
 fix certain. The session log records the call as the model requested it.
+The built-in loops check both the original and repaired inputs against
+uncertain calls in the current turn. The prepared call retains its provider
+and passes through the usual policy and admission checks before execution.
+A later explicit turn receives a warning with any uncertain result retained
+in model context. This comparison cannot identify all equivalent operations
+expressed with different inputs.
 
 ## `format-on-write`
 
@@ -578,7 +584,9 @@ Background jobs and subagents run ordinary turns: every tool call they make
 passes through `ToolInvoker` and the policy, and an `Ask` reaches the
 frontend's approver (without one it is denied). `agent.delegate` declares
 `read`; the subagent's tool effects are recorded in the subagent's session,
-not in the parent's. Delegation depth is limited (`max_depth`, 2), job
+not in the parent's. The depth limit (`max_depth`, 2) applies to active
+delegations. Completion, failure, timeout or cancellation releases each
+entry. A later independent turn in a child session starts at depth zero. Job
 concurrency is limited (`max_concurrent`, 2), repeating jobs run at most once
 per second, and unmounting the plugin cancels every job.
 
@@ -613,8 +621,13 @@ never overwrites.
 `commit = { name, email }` is configured. It stages the named files and
 commits only them, as that identity, with no amend, no hook skipping and no
 push. Git reads no system or global configuration, and paths are literal (a
-directory or a pattern is refused), so a name cannot widen the commit. The
-repository's hooks run, through the `sandbox` service; that is code the
+directory or a pattern is refused). Before staging, RAH inspects Git's
+NUL-delimited status with rename detection disabled. It refuses paths with
+conflicting staged and working changes and matches outside the requested
+file list, including descendants of removed directories. It adds only new
+files before committing the explicit paths. A failed commit can leave new
+files staged. External writers can still race this check. The repository's
+hooks run, through the `sandbox` service; that is code the
 repository defines, which is why the call asks at `execute`. The path tools
 refuse anything under `.git`, so they cannot plant a hook: `.git` and `.rah`
 are checked both as written (also with trailing dots or spaces) and where the

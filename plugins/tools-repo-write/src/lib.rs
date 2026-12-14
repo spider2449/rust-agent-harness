@@ -464,6 +464,7 @@ impl Git {
         extra_env: BTreeMap<String, String>,
         cx: &ToolContext,
     ) -> Result<(i32, String, String), ToolError> {
+        let nul_delimited = args.iter().any(|arg| arg == "-z");
         let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let mut spec = ProgramSpec::new(self.program.clone(), args, self.timeout);
         spec.cwd = self.cwd.clone();
@@ -494,7 +495,12 @@ impl Git {
         }
         Ok((
             output.exit_code.unwrap_or(-1),
-            String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+            if nul_delimited {
+                String::from_utf8(output.stdout)
+                    .map_err(|_| ToolError::NotStarted("Git returned a non-UTF-8 path".into()))?
+            } else {
+                String::from_utf8_lossy(&output.stdout).trim().to_owned()
+            },
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         ))
     }
@@ -645,6 +651,46 @@ fn patch_paths(listing: &str) -> Vec<String> {
 
 pub struct Commit(Arc<Git>);
 
+/// Parse porcelain v1 with -z and rename detection disabled. Keep the two
+/// status columns and every byte of each path, including leading whitespace.
+fn commit_changes<'a>(status: &'a str, paths: &[String]) -> Result<Vec<&'a str>, ToolError> {
+    if !status.is_empty() && !status.ends_with('\0') {
+        return Err(ToolError::NotStarted("incomplete Git status output".into()));
+    }
+    let mut changed = Vec::new();
+    for entry in status.split_terminator('\0') {
+        let invalid = || ToolError::NotStarted("unexpected Git status output".into());
+        let (columns, path) = entry.split_at_checked(3).ok_or_else(invalid)?;
+        let [index, worktree, b' '] = columns.as_bytes() else {
+            return Err(invalid());
+        };
+        if !paths.iter().any(|requested| requested == path) {
+            return Err(ToolError::InvalidInput(format!(
+                "the request also matches `{path}`; name individual files"
+            )));
+        }
+        if columns == "!! " {
+            return Err(ToolError::InvalidInput(format!(
+                "`{path}` is ignored by Git"
+            )));
+        }
+        // A staged deletion followed by a new file at the same path can
+        // produce separate D and ?? records.
+        if changed.contains(&path) || (columns != "?? " && *index != b' ' && *worktree != b' ') {
+            return Err(ToolError::InvalidInput(format!(
+                "`{path}` has conflicting staged and working changes; resolve them before committing"
+            )));
+        }
+        changed.push(path);
+    }
+    if changed.is_empty() {
+        return Err(ToolError::InvalidInput(
+            "nothing to commit for these paths".into(),
+        ));
+    }
+    Ok(changed)
+}
+
 #[async_trait]
 impl Tool for Commit {
     fn definition(&self) -> ToolDefinition {
@@ -692,17 +738,34 @@ impl Tool for Commit {
             )));
         }
         let git = &self.0;
+        let _exclusive = git.root.locks.all().await;
         let mut paths: Vec<String> = Vec::new();
+        let mut missing = Vec::new();
         for path in input.paths {
             fsops::validate(&path)?;
+            #[cfg(windows)]
+            if path.contains(['*', '?']) {
+                return Err(ToolError::InvalidInput(
+                    "use a literal Windows file name".into(),
+                ));
+            }
             let target = git.root.path.join(&path);
             git.root.check_parents(&target, &path).await?;
             // Files only: a directory would commit everything under it.
-            let on_disk = tokio::fs::symlink_metadata(&target).await;
-            if on_disk.is_ok_and(|metadata| metadata.is_dir()) {
-                return Err(ToolError::InvalidInput(format!(
-                    "`{path}` is a directory; name the files to commit"
-                )));
+            match tokio::fs::symlink_metadata(&target).await {
+                Ok(metadata) if metadata.is_dir() => {
+                    return Err(ToolError::InvalidInput(format!(
+                        "`{path}` is a directory; name the files to commit"
+                    )));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    missing.push(path.clone())
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                    return Err(ToolError::InvalidInput(error.to_string()));
+                }
+                Err(error) => return Err(ToolError::NotStarted(error.to_string())),
             }
             if !paths.contains(&path) {
                 paths.push(path);
@@ -719,8 +782,6 @@ impl Tool for Commit {
             ("GIT_COMMITTER_NAME".to_owned(), author.name.clone()),
             ("GIT_COMMITTER_EMAIL".to_owned(), author.email.clone()),
         ]);
-        // The index and the files change together: no other write runs.
-        let _exclusive = git.root.locks.all().await;
         git.check_root(&cx).await?;
         // Literal paths: `*` or `?` in a name is not a pattern.
         let named = |mut args: Vec<String>| {
@@ -729,25 +790,50 @@ impl Tool for Commit {
             args.extend(paths.iter().cloned());
             args
         };
-        let (code, _, stderr) = git.run(named(vec!["add".into()]), &cx).await?;
-        if code != 0 {
-            return Err(ToolError::InvalidInput(format!("cannot stage: {stderr}")));
-        }
-        // 0: nothing staged for these paths.
-        let (code, _, stderr) = git
+        // Inspect HEAD, the index and the worktree together before any
+        // staging. Literal Git pathspecs can still match a deleted subtree.
+        let (code, status, stderr) = git
             .run(
-                named(vec!["diff".into(), "--cached".into(), "--quiet".into()]),
+                named(vec![
+                    "--no-optional-locks".into(),
+                    "status".into(),
+                    "--porcelain=v1".into(),
+                    "-z".into(),
+                    "--no-renames".into(),
+                    "--untracked-files=all".into(),
+                    "--ignored=matching".into(),
+                ]),
                 &cx,
             )
             .await?;
-        match code {
-            0 => {
-                return Err(ToolError::InvalidInput(
-                    "nothing to commit for these paths".into(),
-                ));
+        if code != 0 {
+            return Err(ToolError::NotStarted(format!(
+                "cannot inspect changes: {stderr}"
+            )));
+        }
+        let changed = commit_changes(&status, &paths)?;
+        for path in missing {
+            if !changed.contains(&path.as_str()) {
+                return Err(ToolError::InvalidInput(format!(
+                    "no tracked deletion for `{path}`"
+                )));
             }
-            1 => {}
-            _ => return Err(ToolError::Execution(format!("cannot compare: {stderr}"))),
+        }
+        // --only takes tracked files directly from the working tree. Only
+        // untracked files need adding first. Never re-stage an existing entry.
+        let new_files: Vec<_> = status
+            .split_terminator('\0')
+            .filter_map(|entry| entry.strip_prefix("?? "))
+            .map(str::to_owned)
+            .collect();
+        let staged = !new_files.is_empty();
+        if staged {
+            let mut args = vec!["--literal-pathspecs".into(), "add".into(), "--".into()];
+            args.extend(new_files);
+            let (code, _, stderr) = git.run(args, &cx).await?;
+            if code != 0 {
+                return Err(ToolError::Execution(format!("cannot stage: {stderr}")));
+            }
         }
         let (code, stdout, stderr) = git
             .run_with(
@@ -759,9 +845,15 @@ impl Tool for Commit {
                 identity,
                 &cx,
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if staged {
+                    ToolError::Execution(error.to_string())
+                } else {
+                    error
+                }
+            })?;
         if code != 0 {
-            // The paths are staged by now, so this is not a refusal.
             return Err(ToolError::Execution(format!(
                 "git commit failed ({code}): {}",
                 if stderr.is_empty() { stdout } else { stderr }

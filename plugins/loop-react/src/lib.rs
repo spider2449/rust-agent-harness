@@ -39,12 +39,11 @@ use rah_api::{
     model::MODEL,
     retry::RetryPolicy,
     session::{SESSION, SessionLog, history_for_input},
-    tools::{Invocation, ToolInvoker},
+    tools::{PreparedInvocation, ToolInvoker},
 };
 use rah_protocol::{
     AgentErrorCode, AgentEvent, AgentOutput, ContextItem, Message, MessageRole, ModelRequest,
-    ModelRequestId, RequestId, SessionEntry, SessionId, ToolCall, ToolCallId, ToolDefinition,
-    ToolInput, ToolName,
+    ModelRequestId, RequestId, SessionEntry, SessionId, ToolDefinition,
 };
 use serde::Deserialize;
 
@@ -321,6 +320,7 @@ impl Turn {
             }
         };
         self.steering.close();
+        drop(history);
         drop(running);
         self.emit(terminal);
     }
@@ -383,16 +383,20 @@ impl Turn {
                 if self.steering.has_pending() {
                     break;
                 }
-                if progress.uncertain(&name, &arguments) {
+                let Some(prepared) = progress
+                    .prepare(&invoker, &self.sid, &self.cancel, name, arguments)
+                    .await
+                else {
                     progress.group_batch(batch_start, &mut items);
                     return self
                         .final_round(items, answer, Some(ToolLoopStop::UncertainEffect))
                         .await;
-                }
+                };
+                let repaired = prepared.repaired_input().cloned();
                 let effect = self
-                    .tool_round(&invoker, &mut items, call_id, name, arguments, batch_start)
+                    .tool_round(prepared, &mut items, call_id, batch_start)
                     .await?;
-                progress.record(&items, effect);
+                progress.record_effective(&items, effect, repaired);
             }
             progress.group_batch(batch_start, &mut items);
             if !self.steering.has_pending() && progress.finish_round() {
@@ -515,18 +519,14 @@ impl Turn {
 
     async fn tool_round(
         &self,
-        invoker: &ToolInvoker,
+        prepared: PreparedInvocation<'_>,
         items: &mut Vec<ContextItem>,
         call_id: String,
-        name: ToolName,
-        arguments: serde_json::Value,
         batch_start: usize,
     ) -> Result<rah_protocol::ToolEffect, Failure> {
-        let tool_call = ToolCall {
-            id: ToolCallId::new(),
-            name: name.clone(),
-            input: ToolInput(arguments.clone()),
-        };
+        let tool_call = prepared.original();
+        let name = tool_call.name.clone();
+        let arguments = tool_call.input.0.clone();
         self.append(SessionEntry::ToolCall {
             continues_batch: items.len() > batch_start,
             turn: self.id.clone(),
@@ -546,15 +546,10 @@ impl Turn {
             tool_call: tool_call.clone(),
         });
         let tool_call_id = tool_call.id.clone();
-        let invocation = Invocation {
-            session: self.sid.clone(),
-            call: tool_call,
-            cancel: self.cancel.clone(),
-        };
         // Sent when the policy has allowed the call and the tool starts, so a
         // frontend can show it running (and not while it waits for approval).
-        let outcome = invoker
-            .invoke(invocation, || {
+        let outcome = prepared
+            .invoke(|| {
                 self.emit(AgentEvent::ToolStarted {
                     session_id: self.sid.clone(),
                     tool_call_id: tool_call_id.clone(),
@@ -570,7 +565,7 @@ impl Turn {
         .await?;
         items.push(ContextItem::ToolResult {
             call_id,
-            output: outcome.output.clone(),
+            output: rah_api::session::model_tool_output(&outcome.output, outcome.effect),
         });
         self.emit(AgentEvent::ToolFinished {
             session_id: self.sid.clone(),

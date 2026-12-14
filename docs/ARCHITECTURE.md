@@ -78,8 +78,14 @@ frontend --TurnRequest--> loop
 
 The distribution provides `running-turns` to both standard loops. Admission
 holds a shared lease for each turn and allows one active turn per session.
-The JSONL provider uses the same session reservation while archiving a log,
-so deletion and a turn cannot overlap within one distribution.
+The JSONL provider uses the same session reservation while archiving a log.
+Both loops also acquire a provider lease through `SessionLog::reserve_turn`
+before reading history. They hold it through the terminal append and release
+it before publishing the terminal event. The default implementation relies on
+local admission. JSONL uses an exclusive, nonblocking OS lock on a permanent
+`.turn-{session-id}.lock` sidecar for both turns and archival. Cooperating
+processes sharing a directory can run turns in different sessions. Read-only
+side questions take a workspace snapshot without claiming the session.
 Admin operations that reconfigure, restart, stop, unmount or replace a
 mounted loop take the exclusive lease through the registry update. This
 also covers CLI, scheduled and delegated turns.
@@ -109,7 +115,8 @@ A session also has metadata: a title (`rename`, stored as an appended
 metadata line, last one wins; records are never rewritten), its last change
 (`updated`) and a preview of its first message. `delete` removes a session
 from the list (`session-jsonl` moves the file to `deleted/`) and is refused
-while forks of it exist. The provider emits `SessionAppended` after every
+while forks of it exist. Archival checks each other log's header independently
+of its body and stops if any ancestry cannot be determined. The provider emits `SessionAppended` after every
 append; `session-titles` uses it to name a session after its first turn.
 
 ## Current state (after phase P5)

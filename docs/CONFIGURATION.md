@@ -242,6 +242,10 @@ free port, and says so.
   answer can be regenerated and an earlier message edited, both in a new
   branch. On a failed turn, Retry sends the original message again in the
   same session and keeps the failed attempt and any tool results visible.
+  If a tool result is uncertain or missing, Retry asks for confirmation.
+  Check the external state before continuing. A second RAH instance sharing
+  the JSONL directory must wait until the active turn finishes to start a
+  turn in that session or archive it.
   If a turn failed immediately after it started, resending the identical
   input supplies one copy to the model. Any intervening assistant message,
   tool call or user guidance preserves the full exchange.
@@ -659,6 +663,9 @@ only repeat previously seen calls with the same results. They ask the model
 to answer from the work already done. Changed arguments or results count as
 progress. If a call may have changed external state, a repeat of that
 uncertain call within the turn is skipped and the loop asks for a final answer.
+The check includes arguments after input repair. When a result has an
+uncertain effect, the model sees a warning with the result both during the
+turn and when the history is rebuilt. The saved tool output stays intact.
 
 The `instructions` feature (`context-instructions`, ADR 0061) gives the model
 the workspace root's `AGENTS.md` on every request. `names` changes the file

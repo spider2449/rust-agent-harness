@@ -234,6 +234,8 @@ async fn both_loops_stop_repeated_tool_results_and_allow_progress() {
         ChangedArguments,
         ChangedOutput,
         Uncertain,
+        RepairedUncertain,
+        RepairedBatch,
     }
 
     struct Probe {
@@ -247,8 +249,11 @@ async fn both_loops_stop_repeated_tool_results_and_allow_progress() {
             ToolDefinition {
                 name: ToolName::new("test.loop_probe"),
                 description: "A deterministic loop test tool".into(),
-                input_schema: json!({"type":"object"}),
-                permission: if matches!(self.pattern, Pattern::Uncertain) {
+                input_schema: json!({"type":"object","properties":{"variant":{"type":"integer"}}}),
+                permission: if matches!(
+                    self.pattern,
+                    Pattern::Uncertain | Pattern::RepairedUncertain | Pattern::RepairedBatch
+                ) {
                     PermissionLevel::Write
                 } else {
                     PermissionLevel::None
@@ -259,7 +264,12 @@ async fn both_loops_stop_repeated_tool_results_and_allow_progress() {
         async fn call(&self, args: Value, _: ToolContext) -> Result<ToolOutput, ToolError> {
             let runs = self.executions.fetch_add(1, Ordering::SeqCst) + 1;
             let output = match self.pattern {
-                Pattern::Uncertain => return Err(ToolError::Execution("unknown effect".into())),
+                Pattern::Uncertain | Pattern::RepairedUncertain | Pattern::RepairedBatch => {
+                    if args["variant"] != 0 {
+                        return Err(ToolError::InvalidInput("expected repaired integer".into()));
+                    }
+                    return Err(ToolError::Execution("unknown effect".into()));
+                }
                 Pattern::Error | Pattern::Alternating => {
                     return Err(ToolError::InvalidInput("same failure".into()));
                 }
@@ -305,6 +315,20 @@ async fn both_loops_stop_repeated_tool_results_and_allow_progress() {
                 )
             };
             let runs = self.executions.load(Ordering::SeqCst);
+            if matches!(self.pattern, Pattern::RepairedBatch) && !request.tools.is_empty() {
+                let calls = [json!(0), json!("0")]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, variant)| {
+                        Ok(ModelEvent::ToolCall {
+                            call_id: format!("batch-{i}"),
+                            name: ToolName::new("test.loop_probe"),
+                            arguments: json!({"variant":variant}),
+                        })
+                    })
+                    .chain([Ok(ModelEvent::Completed)]);
+                return Ok(Box::pin(futures::stream::iter(calls)));
+            }
             if matches!(self.pattern, Pattern::Batch) && !request.tools.is_empty() {
                 if runs > 0 {
                     assert!(matches!(
@@ -333,6 +357,11 @@ async fn both_loops_stop_repeated_tool_results_and_allow_progress() {
                 let text = if has_note("Before acting, write a short numbered plan") {
                     "1. Run the probe\n2. Report the result"
                 } else if has_note("may have taken effect") {
+                    assert!(
+                        request.items.iter().any(|item| matches!(item,
+                        ContextItem::ToolResult { output, .. } if matches!(output.content.first(),
+                        Some(ToolContent::Text(message)) if message.contains("Effect uncertain"))))
+                    );
                     "stopped after uncertain effect"
                 } else {
                     assert!(has_note("returned the same results for three rounds"));
@@ -354,7 +383,11 @@ async fn both_loops_stop_repeated_tool_results_and_allow_progress() {
                 ModelEvent::ToolCall {
                     call_id: format!("probe-{runs}"),
                     name: ToolName::new("test.loop_probe"),
-                    arguments: json!({"variant": variant}),
+                    arguments: if matches!(self.pattern, Pattern::RepairedUncertain) && runs == 0 {
+                        json!({"variant": "0"})
+                    } else {
+                        json!({"variant": variant})
+                    },
                 }
             };
             Ok(Box::pin(futures::stream::iter([
@@ -373,9 +406,19 @@ async fn both_loops_stop_repeated_tool_results_and_allow_progress() {
             (Pattern::ChangedArguments, 4, "finished with progress"),
             (Pattern::ChangedOutput, 6, "finished with progress"),
             (Pattern::Uncertain, 1, "stopped after uncertain effect"),
+            (Pattern::RepairedBatch, 1, "stopped after uncertain effect"),
+            (
+                Pattern::RepairedUncertain,
+                1,
+                "stopped after uncertain effect",
+            ),
         ] {
             let dir = TempDir::new(&format!("tool-progress-{loop_kind}-{pattern:?}"));
             let mut distribution = headless(&dir);
+            // Keep background title generation out of the scripted model.
+            distribution
+                .plugin
+                .retain(|spec| spec.kind != "session-titles");
             for spec in &mut distribution.plugin {
                 if spec.kind == "loop-react" {
                     spec.kind = loop_kind.into();
@@ -407,6 +450,11 @@ async fn both_loops_stop_repeated_tool_results_and_allow_progress() {
             let events = turn(&handle, &session, "Run the tool and report.").await;
             assert_eq!(answer(&events), expected_answer, "{loop_kind} {pattern:?}");
             assert_eq!(probe.executions.load(Ordering::SeqCst), expected_calls);
+            if matches!(pattern, Pattern::RepairedUncertain) {
+                let records = handle.get(SESSION).unwrap().read(&session).await.unwrap();
+                assert!(records.iter().any(|record| matches!(&record.entry,
+                    SessionEntry::ToolCall { arguments, .. } if arguments["variant"] == "0")));
+            }
             if matches!(pattern, Pattern::Batch) {
                 let records = handle
                     .get(rah_api::session::SESSION)
@@ -627,6 +675,7 @@ async fn both_loops_pin_the_workspace_and_accept_steering_while_a_tool_runs() {
             }
         }
         distribution.set_config("policy-authority", "decisions", json!({"gate": "allow"}));
+        let peer = kernel(&distribution).await;
         let kernel = kernel(&distribution).await;
         let open = std::sync::Arc::new(tokio::sync::Notify::new());
         let gate = GateTool {
@@ -656,6 +705,15 @@ async fn both_loops_pin_the_workspace_and_accept_steering_while_a_tool_runs() {
                 match &event {
                     AgentEvent::ToolStarted { .. } => {
                         assert!(admin.set_workspace(&other).await.is_err());
+                        let peer = peer.handle();
+                        let denied = turn(&peer, &session, "/notool competing").await;
+                        assert!(
+                            matches!(&denied[..], [AgentEvent::Failed { message, .. }] if message.contains("in use"))
+                        );
+                        assert!(matches!(
+                            peer.get(SESSION).unwrap().delete(&session).await,
+                            Err(SessionError::Busy(_))
+                        ));
                         let mut pending = steering.send("/notool revised direction").unwrap();
                         assert_eq!(
                             pending.try_recv(),
@@ -698,6 +756,8 @@ async fn both_loops_pin_the_workspace_and_accept_steering_while_a_tool_runs() {
             steering.send("too late"),
             Err(rah_api::agent_loop::SteeringError::Closed)
         ));
+        let resumed = turn(&peer.handle(), &session, "/notool resumed").await;
+        assert!(matches!(resumed.last(), Some(AgentEvent::Completed { .. })));
         admin.set_workspace(&other).await.unwrap();
         let before = entries(&handle, &session).await;
         let refused = turn(&handle, &session, "/call fs.read {}").await;

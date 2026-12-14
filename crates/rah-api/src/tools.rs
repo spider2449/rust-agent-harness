@@ -151,6 +151,37 @@ pub struct ToolInvoker {
     kernel: KernelHandle,
 }
 
+/// One resolved tool and its repaired arguments. Only ToolInvoker can run it.
+/// Keeping the provider private prevents a second lookup or repair after
+/// the loop has checked the effective input.
+pub struct PreparedInvocation<'a> {
+    invoker: &'a ToolInvoker,
+    invocation: Invocation,
+    resolved: Option<(Arc<dyn Tool>, ToolRequestContext)>,
+}
+
+impl PreparedInvocation<'_> {
+    pub fn original(&self) -> &ToolCall {
+        &self.invocation.call
+    }
+
+    pub(crate) fn effective(&self) -> &ToolCall {
+        self.resolved
+            .as_ref()
+            .map_or(self.original(), |(_, request)| &request.call)
+    }
+
+    /// Only repaired calls need a second identity for uncertain effects.
+    pub fn repaired_input(&self) -> Option<&Value> {
+        let input = &self.effective().input;
+        (input != &self.original().input).then_some(&input.0)
+    }
+
+    pub async fn invoke(self, on_authorized: impl FnOnce() + Send) -> InvocationOutcome {
+        self.invoker.run_prepared(self, on_authorized).await
+    }
+}
+
 impl ToolInvoker {
     pub fn new(kernel: KernelHandle) -> Self {
         Self { kernel }
@@ -248,27 +279,49 @@ impl ToolInvoker {
         invocation: Invocation,
         on_authorized: impl FnOnce() + Send,
     ) -> InvocationOutcome {
+        self.prepare(invocation).await.invoke(on_authorized).await
+    }
+
+    /// Resolve and repair once, without authorizing or starting the call.
+    pub(crate) async fn prepare(&self, invocation: Invocation) -> PreparedInvocation<'_> {
+        let resolved = if let Some((tool, definition)) = self.find(&invocation.call.name) {
+            let mut request = ToolRequestContext {
+                session: invocation.session.clone(),
+                call: invocation.call.clone(),
+                definition,
+            };
+            // Only the input may change. A failed repair leaves it as sent.
+            if let Ok(repaired) = self
+                .kernel
+                .waterfall::<ToolInputRepair>(request.clone())
+                .await
+            {
+                request.call.input = repaired.call.input;
+            }
+            Some((tool, request))
+        } else {
+            None
+        };
+        PreparedInvocation {
+            invoker: self,
+            invocation,
+            resolved,
+        }
+    }
+
+    async fn run_prepared(
+        &self,
+        prepared: PreparedInvocation<'_>,
+        on_authorized: impl FnOnce() + Send,
+    ) -> InvocationOutcome {
         let Invocation {
             session,
             call,
             cancel,
-        } = invocation;
-        let Some((tool, definition)) = self.find(&call.name) else {
+        } = prepared.invocation;
+        let Some((tool, request)) = prepared.resolved else {
             return rejected(format!("unknown tool `{}`", call.name));
         };
-        let mut request = ToolRequestContext {
-            session: session.clone(),
-            call: call.clone(),
-            definition: definition.clone(),
-        };
-        // Only the input may change; a failing repair leaves it as sent.
-        if let Ok(repaired) = self
-            .kernel
-            .waterfall::<ToolInputRepair>(request.clone())
-            .await
-        {
-            request.call.input = repaired.call.input;
-        }
         let call = request.call.clone();
         // Cancellation while the policy or an approver decides (an approval
         // can wait for minutes) ends the call; nothing has started yet.
@@ -294,7 +347,7 @@ impl ToolInvoker {
         on_authorized();
 
         let mutating = matches!(
-            definition.permission,
+            request.definition.permission,
             PermissionLevel::Write | PermissionLevel::Execute
         );
         let cx = ToolContext {

@@ -8,8 +8,8 @@ use std::{
 use futures::stream::BoxStream;
 use rah_kernel::{KernelHandle, ServiceKey};
 use rah_protocol::{
-    AgentEvent, ContextItem, RequestId, SessionEntry, SessionId, SessionRecord, ToolEffect,
-    ToolName,
+    AgentEvent, ContextItem, RequestId, SessionEntry, SessionId, SessionRecord, ToolCall,
+    ToolCallId, ToolEffect, ToolInput, ToolName,
 };
 use serde_json::Value;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, oneshot};
@@ -23,6 +23,7 @@ pub const LOOP: ServiceKey<dyn AgentLoop> = ServiceKey::new("loop");
 #[derive(Default)]
 pub struct ToolProgress {
     observations: HashMap<ToolName, HashMap<Value, ToolObservation>>,
+    repaired_uncertain: HashMap<ToolName, HashSet<Value>>,
     stagnant_rounds: u8,
     progressed: bool,
 }
@@ -60,10 +61,69 @@ impl ToolProgress {
     }
 
     pub fn uncertain(&self, name: &ToolName, arguments: &Value) -> bool {
-        self.observations
+        self.repaired_uncertain
             .get(name)
-            .and_then(|calls| calls.get(arguments))
-            .is_some_and(|seen| seen.effect == ToolEffect::Uncertain)
+            .is_some_and(|inputs| inputs.contains(arguments))
+            || self
+                .observations
+                .get(name)
+                .and_then(|calls| calls.get(arguments))
+                .is_some_and(|seen| seen.effect == ToolEffect::Uncertain)
+    }
+
+    /// Both loops compare the original request and what the tool would
+    /// receive. Never run repair twice or authorize a different input.
+    pub async fn prepare<'a>(
+        &self,
+        invoker: &'a crate::tools::ToolInvoker,
+        session: &SessionId,
+        cancel: &CancellationToken,
+        name: ToolName,
+        arguments: Value,
+    ) -> Option<crate::tools::PreparedInvocation<'a>> {
+        if self.uncertain(&name, &arguments) {
+            return None;
+        }
+        let prepared = invoker
+            .prepare(crate::tools::Invocation {
+                session: session.clone(),
+                call: ToolCall {
+                    id: ToolCallId::new(),
+                    name,
+                    input: ToolInput(arguments),
+                },
+                cancel: cancel.clone(),
+            })
+            .await;
+        if let Some(input) = prepared.repaired_input()
+            && self.uncertain(&prepared.original().name, input)
+        {
+            return None;
+        }
+        Some(prepared)
+    }
+
+    /// Remember a repaired alias without changing the original audit record.
+    pub fn record_effective(
+        &mut self,
+        items: &[ContextItem],
+        effect: ToolEffect,
+        repaired: Option<Value>,
+    ) {
+        if effect == ToolEffect::Uncertain
+            && let Some(effective) = repaired
+            && let [
+                ..,
+                ContextItem::ToolCall { name, .. },
+                ContextItem::ToolResult { .. },
+            ] = items
+        {
+            self.repaired_uncertain
+                .entry(name.clone())
+                .or_default()
+                .insert(effective);
+        }
+        self.record(items, effect);
     }
 
     /// Records the call and result just appended by an invocation.
@@ -139,10 +199,11 @@ impl WorkspaceTurns {
     }
 }
 
-/// Keep this history alive until the turn ends to pin the workspace.
+/// Keep this history alive until the turn ends to pin the workspace and session.
 pub struct TurnHistory {
     pub records: Vec<SessionRecord>,
     _lease: Option<OwnedRwLockReadGuard<bool>>,
+    _session: Option<crate::session::SessionLease>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -158,6 +219,18 @@ pub enum OpenTurnError {
 }
 
 pub async fn open_turn_history(
+    kernel: &KernelHandle,
+    sessions: &dyn crate::session::SessionLog,
+    id: &SessionId,
+) -> Result<TurnHistory, OpenTurnError> {
+    let session = sessions.reserve_turn(id).await?;
+    let mut history = open_history_snapshot(kernel, sessions, id).await?;
+    history._session = Some(session);
+    Ok(history)
+}
+
+/// Read-only side questions may overlap the main turn.
+pub(crate) async fn open_history_snapshot(
     kernel: &KernelHandle,
     sessions: &dyn crate::session::SessionLog,
     id: &SessionId,
@@ -182,6 +255,7 @@ pub async fn open_turn_history(
     Ok(TurnHistory {
         records,
         _lease: lease,
+        _session: None,
     })
 }
 
