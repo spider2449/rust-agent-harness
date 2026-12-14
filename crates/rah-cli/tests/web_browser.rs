@@ -1993,6 +1993,51 @@ async fn the_web_ui_works_in_a_real_browser() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn retry_keeps_the_failed_turn_in_the_same_session() {
+    use rah_protocol::{RequestId, SessionEntry};
+
+    let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
+        eprintln!("skipped: set RAH_TEST_BROWSER to run this test");
+        return;
+    };
+    let _one = ONE_BROWSER.lock().await;
+    let web = start("web-browser-retry").await;
+    let handle = web._kernel.handle();
+    let sessions = handle.get(rah_api::session::SESSION).unwrap();
+    let session = common::new_session(&handle).await;
+    let turn = RequestId::new();
+    for entry in [
+        SessionEntry::TurnStarted {
+            turn: turn.clone(),
+            input: "/notool try again".into(),
+        },
+        SessionEntry::TurnFailed {
+            turn,
+            message: "provider unavailable".into(),
+        },
+    ] {
+        sessions.append(&session, entry).await.unwrap();
+    }
+    let browser = Browser::launch(PathBuf::from(program), "web-browser-retry");
+    let mut page = browser.page().await;
+    page.call("Page.navigate", json!({ "url": web.url })).await;
+    page.wait(
+        "retry action",
+        "connected() && metaAction('retry').length === 1",
+    )
+    .await;
+    page.eval("metaAction('retry')[0].click(); true").await;
+    page.wait(
+        "the retry reply",
+        "idle() && transcript().includes('you said: try again') && transcript().includes('provider unavailable')",
+    )
+    .await;
+    assert_eq!(page.eval("state.current").await, session.to_string());
+    assert_eq!(sessions.list().await.unwrap().len(), 1);
+    assert_eq!(page.eval("metaAction('retry').length").await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn sessions_are_named_renamed_branched_exported_and_deleted_in_the_browser() {
     let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
         eprintln!("skipped: set RAH_TEST_BROWSER to a Chromium-based browser to run this test");

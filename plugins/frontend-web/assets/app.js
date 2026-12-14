@@ -711,7 +711,7 @@ function metaButton(label, title, handler) {
   const button = el("button", "ghost fork", label);
   button.type = "button";
   button.dataset.action = label;
-  setButtonIcon(button, { edit: "edit", "fork here": "fork", regenerate: "refresh" }[label], title);
+  setButtonIcon(button, { edit: "edit", "fork here": "fork", regenerate: "refresh", retry: "refresh" }[label], title);
   button.addEventListener("click", () => {
     Promise.resolve()
       .then(handler)
@@ -869,11 +869,15 @@ async function loadTranscript() {
   const list = $("transcript");
   list.replaceChildren(...records.map(entryNode).filter(Boolean));
   seedActivity(records);
-  // Regenerate the last turn: send its message again in a new branch.
+  // Keep failed attempts and any tool results visible when the user retries.
   const last = [...records].reverse().find((record) => record.entry.kind === "turn_started");
   const answer = [...list.querySelectorAll(".entry.assistant, .entry.failed")].pop();
   if (last && answer && Number(answer.dataset.seq) > last.seq) {
-    const button = metaButton("regenerate", "Answer the last message again in a new branch; this session is kept", () => resend(last.seq, last.entry.input));
+    const button = answer.classList.contains("failed")
+      ? metaButton("retry", "Send the failed message again in this session", () => {
+          if (session === state.current) return startTurn(last.entry.input);
+        })
+      : metaButton("regenerate", "Answer the last message again in a new branch; this session is kept", () => resend(last.seq, last.entry.input));
     answer.querySelector(".meta").insertBefore(button, answer.querySelector(".meta .fork"));
   }
   list.scrollTop = list.scrollHeight;

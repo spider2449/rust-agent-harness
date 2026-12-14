@@ -238,7 +238,8 @@ free port, and says so.
   `~/.rah/sessions/deleted/`; `scripts\sessions.ps1` restores them). After
   a running turn ends or is cancelled, retry the deletion. The last
   answer can be regenerated and an earlier message edited, both in a new
-  branch.
+  branch. On a failed turn, Retry sends the original message again in the
+  same session and keeps the failed attempt and any tool results visible.
 - **Input history** uses the current session's recorded user messages. Press
   `Up` on the first line of the composer to recall an older message. Press
   `Down` while browsing to move toward newer messages and restore your draft.
