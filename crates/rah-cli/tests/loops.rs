@@ -444,7 +444,7 @@ async fn both_loops_stop_repeated_tool_results_and_allow_progress() {
 }
 
 #[tokio::test]
-async fn a_large_catalog_sends_only_selected_tool_schemas() {
+async fn a_large_catalog_keeps_earlier_selected_schemas_in_the_same_turn() {
     use std::sync::{Arc, Mutex};
 
     use rah_api::{
@@ -502,6 +502,11 @@ async fn a_large_catalog_sends_only_selected_tool_schemas() {
                     }
                 }
                 1 => ModelEvent::ToolCall {
+                    call_id: "select-list".into(),
+                    name: ToolName::new("tools.select"),
+                    arguments: json!({"names": ["repo.list"]}),
+                },
+                2 => ModelEvent::ToolCall {
                     call_id: "echo".into(),
                     name: ToolName::new("echo"),
                     arguments: json!({"text": "selected"}),
@@ -531,7 +536,7 @@ async fn a_large_catalog_sends_only_selected_tool_schemas() {
         .iter_mut()
         .find(|spec| spec.kind == "context-default")
         .unwrap();
-    context.config["tool_catalog_bytes"] = json!(1);
+    context.config["tool_catalog_bytes"] = json!(4096);
     let kernel = kernel(&distribution).await;
     kernel.unmount(&PluginId::new("model-mock")).await.unwrap();
     let offered = Arc::new(Mutex::new(Vec::new()));
@@ -554,7 +559,8 @@ async fn a_large_catalog_sends_only_selected_tool_schemas() {
         [
             vec!["tools.select", "skills.load"],
             vec!["tools.select", "echo", "skills.load"],
-            vec!["tools.select", "echo", "skills.load"]
+            vec!["tools.select", "echo", "repo.list", "skills.load"],
+            vec!["tools.select", "echo", "repo.list", "skills.load"]
         ]
     );
     assert!(events.iter().any(|event| matches!(event, AgentEvent::ToolFinished { output, .. } if output.content == vec![rah_protocol::ToolContent::Text("selected".into())])));

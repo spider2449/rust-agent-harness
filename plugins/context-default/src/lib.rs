@@ -163,6 +163,10 @@ impl Plugin for ContextPlugin {
                 tool_selection::shape(&mut request, tool_catalog_bytes);
                 request
             });
+            scope.hook_waterfall::<ModelOverflow, _, _>(12, move |mut request| async move {
+                tool_selection::drop_earlier(&mut request);
+                request
+            });
         }
         if let Some(reader) = memory.clone() {
             scope.hook_waterfall::<ModelBeforeRequest, _, _>(

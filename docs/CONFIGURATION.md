@@ -574,9 +574,11 @@ Presets use `tool_catalog_bytes = 24000` in `context-default`. When the
 serialized catalog exceeds that threshold, the request offers a name index
 in `tools.select`, any explicitly named tools and `skills.load` when mounted.
 After a successful selection, the next request includes the selected schemas.
-Each selection replaces the previous one in that turn. Older successful
-selections receive a short acknowledgement in model context. The percentage
-budget counts the offered schemas after selection. Tool selection and
+The latest selection is always included, even if it exceeds the threshold.
+Earlier selections from the same turn stay available, newest first, while
+the offered schemas and name index fit within `tool_catalog_bytes`. Overflow
+recovery drops these extra schemas. A new user turn clears the selections.
+The percentage budget counts the offered schemas after selection. Tool selection and
 execution use the normal tool policy. Set `tool_catalog_bytes = 0` to send the
 complete catalog on tool-capable requests.
 

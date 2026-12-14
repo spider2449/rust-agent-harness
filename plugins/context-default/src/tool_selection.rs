@@ -1,6 +1,6 @@
 //! Keep full tool schemas out of large requests until the model selects them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rah_api::{
     KernelHandle, async_trait,
@@ -22,7 +22,7 @@ impl Tool for SelectTools {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: ToolName::new(TOOL_SELECTION_NAME),
-            description: "Call this function first to load tools by catalog ID. Only the function definitions in this request are callable. Selections replace earlier selections and expire on the next user turn.".into(),
+            description: "Call this function first to load tools by catalog ID. Only the function definitions in this request are callable. Earlier selections may remain available until the next user turn. Select missing tools again and wait for their definitions.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -81,6 +81,44 @@ pub(super) fn shape(request: &mut ModelRequest, budget: usize) {
         return;
     }
 
+    selector.input_schema["properties"]["names"]["items"]["enum"] = json!(
+        request
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    request.tools.insert(0, selector);
+    retain_selected(request, turn, selected, budget);
+}
+
+/// Drop optional schemas before overflow recovery shortens the history.
+/// Keep the full name index so omitted tools can still be selected.
+pub(super) fn drop_earlier(request: &mut ModelRequest) {
+    if !request
+        .tools
+        .iter()
+        .any(|tool| tool.name.as_str() == TOOL_SELECTION_NAME)
+    {
+        return;
+    }
+    let turn = request
+        .items
+        .iter()
+        .rposition(|item| matches!(item, ContextItem::User { .. }));
+    let selected = selection_history(&mut request.items, turn);
+    if !selected.is_empty() {
+        retain_selected(request, turn, selected, 0);
+    }
+}
+
+fn retain_selected(
+    request: &mut ModelRequest,
+    turn: Option<usize>,
+    mut selected: Vec<Vec<String>>,
+    budget: usize,
+) {
     let current = turn.map_or(&[][..], |start| &request.items[start..]);
     let names = current
         .iter()
@@ -91,34 +129,57 @@ pub(super) fn shape(request: &mut ModelRequest, budget: usize) {
         .flat_map(|text| {
             text.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '.' | '_' | '-'))
         });
-    let available: HashSet<&str> = request
+    let available: HashMap<_, _> = request
         .tools
         .iter()
-        .map(|tool| tool.name.as_str())
+        .map(|tool| (tool.name.as_str(), tool))
         .collect();
-    let named: HashSet<_> = names
-        .filter(|name| available.contains(name))
+    let mut keep: HashSet<String> = names
+        .filter(|name| *name != TOOL_SELECTION_NAME && available.contains_key(name))
         .take(MAX_SELECTED)
+        .map(str::to_owned)
         .collect();
-    selector.input_schema["properties"]["names"]["items"]["enum"] = json!(
-        request
+    keep.insert(TOOL_SELECTION_NAME.into());
+    keep.insert(EAGER_TOOL.into());
+    keep.extend(selected.pop().unwrap_or_default());
+
+    // The latest batch is guaranteed even if it exceeds the catalog threshold.
+    // Charge the exact JSON array size, including the selector and separators.
+    if budget > 0 && !selected.is_empty() {
+        let required: Vec<_> = request
             .tools
             .iter()
-            .map(|tool| tool.name.as_str())
-            .collect::<Vec<_>>()
-    );
-
-    request.tools.retain(|tool| {
-        let name = tool.name.as_str();
-        name == EAGER_TOOL || named.contains(name) || selected.contains(name)
-    });
-    request.tools.insert(0, selector);
+            .filter(|tool| keep.contains(tool.name.as_str()))
+            .collect();
+        let mut remaining = budget.saturating_sub(json_bytes(&required).unwrap_or(usize::MAX));
+        for name in selected.into_iter().rev().flatten() {
+            if remaining == 0 {
+                break;
+            }
+            if keep.contains(&name) {
+                continue;
+            }
+            let Some(tool) = available.get(name.as_str()) else {
+                continue;
+            };
+            let Ok(bytes) = json_bytes(tool) else {
+                continue;
+            };
+            if bytes < remaining {
+                remaining -= bytes + 1;
+                keep.insert(name);
+            }
+        }
+    }
+    request
+        .tools
+        .retain(|tool| keep.contains(tool.name.as_str()));
 }
 
-/// Match by ID even when a response contains several calls before its
-/// results. Only the last successful selection in this turn enables tools.
-/// Older acknowledgements need not repeat the names in their arguments.
-fn selection_history(items: &mut [ContextItem], turn: Option<usize>) -> HashSet<String> {
+/// Match successful selections by call ID, including batched responses.
+/// Keep only the newest acknowledgement detailed in the model context.
+fn selection_history(items: &mut [ContextItem], turn: Option<usize>) -> Vec<Vec<String>> {
+    let mut selections = Vec::new();
     let mut pending = HashSet::new();
     let mut latest = None;
     for (index, item) in items.iter_mut().enumerate() {
@@ -129,14 +190,21 @@ fn selection_history(items: &mut [ContextItem], turn: Option<usize>) -> HashSet<
             ContextItem::ToolResult { call_id, output }
                 if pending.remove(call_id.as_str()) && !output.is_error =>
             {
-                if selected_names(output).is_some() {
-                    let outdated = if turn.is_some_and(|start| index > start) {
-                        latest.replace(output)
+                if let Some(names) = selected_names(output) {
+                    if turn.is_some_and(|start| index > start) {
+                        selections.push(
+                            names
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .take(MAX_SELECTED)
+                                .map(str::to_owned)
+                                .collect(),
+                        );
+                        if let Some(old) = latest.replace(output) {
+                            old.content[0] = ToolContent::Text("Selected.".into());
+                        }
                     } else {
-                        Some(output)
-                    };
-                    if let Some(old) = outdated {
-                        old.content[0] = ToolContent::Text("Selection expired.".into());
+                        output.content[0] = ToolContent::Text("Selection expired.".into());
                     }
                 }
             }
@@ -144,14 +212,7 @@ fn selection_history(items: &mut [ContextItem], turn: Option<usize>) -> HashSet<
             _ => pending.clear(),
         }
     }
-    latest
-        .and_then(|output| selected_names(output))
-        .unwrap_or_default()
-        .iter()
-        .filter_map(Value::as_str)
-        .take(MAX_SELECTED)
-        .map(str::to_owned)
-        .collect()
+    selections
 }
 
 fn selected_names(output: &ToolOutput) -> Option<&[Value]> {
@@ -279,7 +340,104 @@ mod tests {
         assert_eq!(request.items[5..], latest);
         assert!(
             matches!(&request.items[2], ContextItem::ToolResult { output, .. }
-            if output.content == [ToolContent::Text("Selection expired.".into())])
+            if output.content == [ToolContent::Text("Selected.".into())])
+        );
+    }
+
+    fn selected_catalog() -> ModelRequest {
+        let mut request = catalog();
+        for name in ["scene.rig", "scene.render", "scene.unused"] {
+            let mut tool = request.tools[2].clone();
+            tool.name = ToolName::new(name);
+            request.tools.push(tool);
+        }
+        request.items.push(ContextItem::User {
+            text: "Use scene.render".into(),
+        });
+        for (id, name, failed) in [
+            ("1", "scene.read", false),
+            ("2", "scene.edit", false),
+            ("3", "scene.edit", false),
+            ("4", "scene.rig", false),
+            ("5", "scene.unused", true),
+        ] {
+            request.items.push(ContextItem::ToolCall {
+                call_id: id.into(),
+                name: ToolName::new(TOOL_SELECTION_NAME),
+                arguments: json!({"names":[name]}),
+            });
+            request.items.push(ContextItem::ToolResult {
+                call_id: id.into(),
+                output: ToolOutput {
+                    content: vec![ToolContent::Json(json!({"selected_tools":[name]}))],
+                    is_error: failed,
+                },
+            });
+        }
+        request
+    }
+
+    #[test]
+    fn earlier_selections_fit_newest_first_and_are_optional_on_overflow() {
+        let mut request = selected_catalog();
+        let mut mandatory = request.clone();
+        shape(&mut mandatory, 1);
+        assert_eq!(
+            names(&mandatory),
+            [TOOL_SELECTION_NAME, EAGER_TOOL, "scene.rig", "scene.render"]
+        );
+        let budget =
+            json_bytes(&mandatory.tools).unwrap() + 1 + json_bytes(&request.tools[3]).unwrap();
+        let mut tight = request.clone();
+        shape(&mut tight, budget - 1);
+        assert_eq!(tight, mandatory);
+        shape(&mut request, budget);
+        assert_eq!(json_bytes(&request.tools).unwrap(), budget);
+        assert_eq!(
+            names(&request),
+            [
+                TOOL_SELECTION_NAME,
+                EAGER_TOOL,
+                "scene.edit",
+                "scene.rig",
+                "scene.render"
+            ]
+        );
+        drop_earlier(&mut request);
+        assert_eq!(request, mandatory);
+    }
+
+    #[test]
+    fn same_turn_selections_accumulate_but_never_restore_filtered_tools() {
+        let mut request = selected_catalog();
+        let mut filtered = request.clone();
+        filtered
+            .tools
+            .retain(|tool| tool.name.as_str() != "scene.edit");
+        let budget = json_bytes(&request.tools[1..]).unwrap() - 1;
+        shape(&mut request, budget);
+        assert_eq!(
+            names(&request),
+            [
+                TOOL_SELECTION_NAME,
+                EAGER_TOOL,
+                "scene.read",
+                "scene.edit",
+                "scene.rig",
+                "scene.render"
+            ]
+        );
+        let budget = json_bytes(&filtered.tools[1..]).unwrap() - 1;
+        shape(&mut filtered, budget);
+        assert_eq!(
+            names(&filtered),
+            [
+                TOOL_SELECTION_NAME,
+                EAGER_TOOL,
+                "scene.read",
+                "scene.rig",
+                "scene.render"
+            ]
         );
     }
 
