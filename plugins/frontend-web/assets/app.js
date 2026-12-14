@@ -594,6 +594,9 @@ async function openSession(id) {
     state.liveModelStart = null;
     $("live").replaceChildren();
     $("live").hidden = true;
+    // The new header can render before its transcript arrives. Retire the
+    // old session's edit and fork actions before changing the session ID.
+    $("transcript").replaceChildren();
     collapsedEntries.clear();
     messageNavigationEntries = [];
     $("message-anchors").replaceChildren();

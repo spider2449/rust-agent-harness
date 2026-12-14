@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Trim older turns in groups to reduce repeated prompt processing in long
+  sessions. Set `window_step_items = 1` in `context-default` to keep the
+  largest history window that fits on every request.
+- Clear stale transcript actions as soon as Web or Desktop switches
+  sessions, including while loading a regenerated branch.
+
 ## v0.45.55 (2026-12-14)
 
 - Stop repeated uncertain tool calls even when input repair makes two

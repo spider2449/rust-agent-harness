@@ -54,7 +54,14 @@ pub fn fallback(kind: &str) -> Help {
                 "system_file",
                 "File holding the system prompt, instead of `system` (relative to the data directory; read at start).",
             ),
-            ("max_items", "Newest history items sent to the model (200)."),
+            (
+                "max_items",
+                "Limit on recent history items (200). The current turn is always kept.",
+            ),
+            (
+                "window_step_items",
+                "Group older items when trimming history to keep the prompt prefix stable (20). Set to 1 to retain every complete turn that fits.",
+            ),
             (
                 "tool_catalog_bytes",
                 "Offer tool schemas on demand above this JSON size. Presets use 24000; zero disables selection.",

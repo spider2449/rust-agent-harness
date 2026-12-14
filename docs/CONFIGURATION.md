@@ -539,6 +539,25 @@ date and how `shell.exec` runs programs
 ([ADR 0065](adr/0065-built-in-agent-prompt-and-environment.md));
 `system = ""` sends none and `environment = false` leaves the facts out.
 
+### History window
+
+`context-default` keeps up to `max_items` (200) and `max_chars` (200,000
+estimated bytes) of recent history. It always keeps the current turn, even
+when that turn alone exceeds a limit. The complete session stays on disk.
+
+Once history needs trimming, `window_step_items` (default 20) groups the
+oldest items so consecutive requests can reuse the same beginning. For
+example, with four items per turn the default window drops five complete
+turns together, then grows again for four turns. A provider that reuses
+prompt prefixes can spend less time processing those requests.
+
+The step is capped at a quarter of `max_items`. Cuts fall on user messages.
+RAH skips the extra cut if it would remove the last preceding turn that
+fits, more than a quarter of the retained items, or more than 10% of the
+byte budget. Set `window_step_items = 1` in the plugin configuration to
+keep every complete turn that fits. Zero also disables grouping. Retries
+after a provider context overflow use the exact smaller window.
+
 ### Memory
 
 Ask the agent to remember, list, or forget a note. Specify whether it belongs

@@ -1,7 +1,10 @@
 //! Opt-in sustained turn checks. All files and logs belong to temporary homes.
 mod common;
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use common::{TempDir, headless, kernel, new_session, turn_with};
 use futures::future::join_all;
@@ -123,8 +126,61 @@ async fn concurrent_mock_turns() {
     }
 }
 
+// One live session, no background turns. Timestamp events at the source
+// rather than at the receiver, which may drain several queued events at once.
+#[derive(Default)]
+struct Timing {
+    hooks: Option<Instant>,
+    model: Option<Instant>,
+    assembly_us: u128,
+    tool_response_ms: Option<u128>,
+    first_text_ms: Option<u128>,
+    items: usize,
+}
+
+struct Probe(rah_api::PluginManifest, Arc<Mutex<Timing>>);
+
+#[rah_api::async_trait]
+impl rah_api::Plugin for Probe {
+    fn manifest(&self) -> &rah_api::PluginManifest {
+        &self.0
+    }
+
+    async fn apply(&self, scope: &mut rah_api::Scope) -> Result<(), rah_api::PluginError> {
+        let timing = self.1.clone();
+        scope.hook_waterfall::<rah_api::hooks::ModelBeforeRequest, _, _>(1000, move |request| {
+            timing.lock().unwrap().hooks = Some(Instant::now());
+            std::future::ready(request)
+        });
+        let timing = self.1.clone();
+        scope.hook_waterfall::<rah_api::hooks::ModelBeforeRequest, _, _>(-1000, move |request| {
+            let mut t = timing.lock().unwrap();
+            t.assembly_us += t.hooks.take().unwrap().elapsed().as_micros();
+            t.items = request.items.len();
+            std::future::ready(request)
+        });
+        let timing = self.1.clone();
+        scope.on::<rah_api::agent_loop::TurnEvent>(move |event| {
+            let mut t = timing.lock().unwrap();
+            match event.event {
+                AgentEvent::ModelRequestStarted { .. } => t.model = Some(Instant::now()),
+                // Tool arguments are only available once the provider finishes
+                // parsing the response and the loop persists the call.
+                AgentEvent::ToolRequested { .. } => {
+                    t.tool_response_ms = t.model.map(|start| start.elapsed().as_millis());
+                }
+                AgentEvent::ModelDelta { .. } if t.first_text_ms.is_none() => {
+                    t.first_text_ms = t.model.map(|start| start.elapsed().as_millis());
+                }
+                _ => {}
+            }
+        });
+        Ok(())
+    }
+}
+
 #[tokio::test]
-#[ignore = "64 live read-only turns, requires RAH_SMALL_MODEL and RAH_SMALL_MODEL_PORT on loopback"]
+#[ignore = "live read-only turns, requires RAH_SMALL_MODEL and RAH_SMALL_MODEL_PORT on loopback"]
 async fn live_sustained_reads() {
     let port: u16 = std::env::var("RAH_SMALL_MODEL_PORT")
         .unwrap()
@@ -146,7 +202,31 @@ async fn live_sustained_reads() {
         .unwrap();
     assert!(distribution.set_config("loop-react", "max_rounds", json!(4)));
     assert!(distribution.set_config("loop-react", "retries", json!(0)));
+    if let Ok(items) = std::env::var("RAH_SOAK_MAX_ITEMS") {
+        assert!(distribution.set_config(
+            "context-default",
+            "max_items",
+            json!(items.parse::<usize>().unwrap())
+        ));
+    }
+    if let Ok(step) = std::env::var("RAH_SOAK_WINDOW_STEP") {
+        assert!(distribution.set_config(
+            "context-default",
+            "window_step_items",
+            json!(step.parse::<usize>().unwrap())
+        ));
+    }
     let host = kernel(&distribution).await;
+    let timing = Arc::new(Mutex::new(Timing::default()));
+    host.mount(
+        Arc::new(Probe(
+            rah_api::PluginManifest::new("soak-timing", "1"),
+            timing.clone(),
+        )),
+        rah_api::MountOptions::default(),
+    )
+    .await
+    .unwrap();
     let handle = host.handle();
     let id = new_session(&handle).await;
     let mut timings = Vec::new();
@@ -155,8 +235,9 @@ async fn live_sustained_reads() {
     let mut exact = 0;
     let started = Instant::now();
     // Four model context items per round cross the default 200-item window.
-    const TURNS: usize = 64;
-    for index in 0..TURNS {
+    let turns = std::env::var("RAH_SOAK_TURNS").map_or(64, |v| v.parse::<usize>().unwrap());
+    assert!((2..=256).contains(&turns));
+    for index in 0..turns {
         let file = format!("record-{index:02}.txt");
         let code = format!("R{:08X}", (index as u32 + 1).wrapping_mul(2654435761));
         std::fs::write(
@@ -167,6 +248,7 @@ async fn live_sustained_reads() {
         let prompt = format!(
             "Use fs.read exactly once on {file}. Reply only with the verification code from that file. Do not call other tools."
         );
+        *timing.lock().unwrap() = Timing::default();
         let now = Instant::now();
         let events = checked_turn(&handle, &id, &prompt).await;
         timings.push(now.elapsed().as_millis());
@@ -183,22 +265,27 @@ async fn live_sustained_reads() {
             if output.message.content.trim() == code);
         correct += usize::from(answer);
         exact += usize::from(matched);
+        let t = timing.lock().unwrap();
         eprintln!(
-            "round={} elapsed_ms={} correct={answer} exact_call={matched} calls={}",
+            "round={} elapsed_ms={} correct={answer} exact_call={matched} calls={} items={} assembly_us={} tool_response_ms={:?} first_text_ms={:?}",
             index + 1,
             timings[index],
-            tools.len()
+            tools.len(),
+            t.items,
+            t.assembly_us,
+            t.tool_response_ms,
+            t.first_text_ms
         );
     }
-    check_log(&handle, &id, TURNS, calls).await;
+    check_log(&handle, &id, turns, calls).await;
     host.shutdown().await.unwrap();
     timings.sort_unstable();
     eprintln!(
-        "model={model} turns={TURNS} correct={correct} exact_calls={exact} calls={calls} total={:?} p50_ms={} p95_ms={} max_ms={}",
+        "model={model} turns={turns} correct={correct} exact_calls={exact} calls={calls} total={:?} p50_ms={} p95_ms={} max_ms={}",
         started.elapsed(),
-        timings[TURNS / 2 - 1],
-        timings[(TURNS * 95).div_ceil(100) - 1],
-        timings[TURNS - 1]
+        timings[turns.div_ceil(2) - 1],
+        timings[(turns * 95).div_ceil(100) - 1],
+        timings[turns - 1]
     );
-    assert_eq!((correct, exact), (TURNS, TURNS));
+    assert_eq!((correct, exact), (turns, turns));
 }

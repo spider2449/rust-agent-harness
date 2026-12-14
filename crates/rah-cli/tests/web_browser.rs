@@ -2177,7 +2177,33 @@ async fn sessions_are_named_renamed_branched_exported_and_deleted_in_the_browser
 
     // Regenerate the last answer: a new branch with the same title.
     assert_eq!(page.eval("metaAction('regenerate').length").await, 1);
-    page.eval("metaAction('regenerate')[0].click(); true").await;
+    // Hold the new transcript while its header and session list are already
+    // visible. The previous branch must not expose actions in that interval.
+    page.eval(
+        r#"{
+        const old = state.current;
+        const originalFetch = window.fetch;
+        window.fetch = (path, options) => {
+            if (state.current !== old && path === '/api/sessions/' + state.current) {
+                window.fetch = originalFetch;
+                return new Promise(resolve => {
+                    window.releaseBranch = () => resolve(originalFetch(path, options));
+                });
+            }
+            return originalFetch(path, options);
+        };
+        metaAction('regenerate')[0].click();
+        true
+    }"#,
+    )
+    .await;
+    page.wait(
+        "pending branch transcript",
+        "typeof window.releaseBranch === 'function'",
+    )
+    .await;
+    assert_eq!(page.eval("entries().length").await, 0);
+    page.eval("window.releaseBranch(); true").await;
     page.wait(
         "the regenerated answer",
         "idle() && sessionItems().length === 2 && entries().length === 6 && \

@@ -196,6 +196,146 @@ fn the_window_starts_at_a_user_message_and_marks_the_omission() {
 }
 
 #[test]
+fn full_windows_keep_the_same_prefix_until_the_next_group() {
+    let window = Window {
+        max_items: 200,
+        max_chars: 200_000,
+    };
+    let mut items = Vec::new();
+    let mut previous = Vec::new();
+    for turn in 1..=61 {
+        let id = turn.to_string();
+        items.push(user(&id));
+        for after_call in [false, true] {
+            if after_call {
+                items.extend([call(&id), result(&id)]);
+            }
+            let shaped = shape_with_step(
+                request(items.clone()),
+                Some("system"),
+                None,
+                window,
+                DEFAULT_WINDOW_STEP,
+            )
+            .items;
+            let omitted = match turn {
+                1..=50 => 0,
+                51..=55 => 20,
+                56..=60 => 40,
+                _ => 60,
+            };
+            assert_eq!(
+                shaped[0],
+                ContextItem::System {
+                    text: "system".into()
+                }
+            );
+            if omitted > 0 {
+                assert_eq!(
+                    shaped[1],
+                    ContextItem::System {
+                        text: format!("[{omitted} earlier conversation items are omitted.]")
+                    }
+                );
+            }
+            assert_eq!(&shaped[1 + usize::from(omitted > 0)..], &items[omitted..]);
+            assert!(items.len() - omitted <= window.max_items);
+            if after_call || !matches!(turn, 51 | 56 | 61) {
+                assert!(shaped.starts_with(&previous), "turn {turn}");
+            }
+            previous = shaped;
+        }
+        items.push(assistant("done"));
+    }
+}
+
+#[test]
+fn stepped_windows_keep_large_results_and_the_last_complete_turn() {
+    let window = Window {
+        max_items: 32,
+        max_chars: 1000,
+    };
+    let mut history = vec![user("old"), assistant("a"), user("keep"), assistant("b")];
+    history.extend((0..15).flat_map(|_| [user("next"), assistant("c")]));
+    let exact = shape(request(history.clone()), None, None, window);
+    for step in [0, 1] {
+        assert_eq!(
+            shape_with_step(request(history.clone()), None, None, window, step).items,
+            exact.items
+        );
+    }
+    let stepped = shape_with_step(request(history.clone()), None, None, window, usize::MAX);
+    assert_eq!(&stepped.items[1..], &history[8..]);
+    history[3] = assistant(&"x".repeat(120));
+    let heavy = shape_with_step(
+        request(history.clone()),
+        None,
+        None,
+        window,
+        DEFAULT_WINDOW_STEP,
+    );
+    assert_eq!(&heavy.items[1..], &history[2..]);
+
+    // A long ongoing turn must not displace the only preceding turn for alignment.
+    history.truncate(5);
+    history[3] = assistant("small");
+    history.extend((0..29).map(|_| assistant("more")));
+    let shaped = shape_with_step(
+        request(history.clone()),
+        None,
+        None,
+        window,
+        DEFAULT_WINDOW_STEP,
+    );
+    assert_eq!(&shaped.items[1..], &history[2..]);
+}
+
+#[test]
+fn uneven_turns_never_split_a_batch_or_steering_message() {
+    let mut history = Vec::new();
+    for index in 0..24 {
+        history.push(user(&format!("task {index}")));
+        if index % 3 == 0 {
+            history.extend([call("a"), call("b"), result("a"), result("b")]);
+        }
+        if index % 2 == 0 {
+            history.push(ContextItem::UserGuidance {
+                text: "guide".into(),
+            });
+        }
+        history.push(assistant("done"));
+    }
+    let current = history.len();
+    history.extend([user("current"), call("x"), result("x")]);
+    for max_items in [1, 5, 16, 32, 64, 200] {
+        for max_chars in [1, 35, 1000] {
+            let window = Window {
+                max_items,
+                max_chars,
+            };
+            let shaped = shape_with_step(
+                request(history.clone()),
+                None,
+                None,
+                window,
+                DEFAULT_WINDOW_STEP,
+            );
+            let retained = shaped
+                .items
+                .iter()
+                .position(|item| matches!(item, ContextItem::User { .. }))
+                .unwrap();
+            let suffix = &shaped.items[retained..];
+            assert!(history.ends_with(suffix));
+            assert!(suffix.ends_with(&history[current..]));
+            if suffix.len() > max_items || suffix.iter().map(size).sum::<usize>() > max_chars {
+                assert_eq!(suffix, &history[current..]);
+            }
+        }
+    }
+}
+
+#[test]
 fn the_current_turn_is_kept_even_when_it_exceeds_the_limits() {
     let items = vec![
         user("old"),

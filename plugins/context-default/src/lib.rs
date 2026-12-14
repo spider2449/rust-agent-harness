@@ -10,8 +10,9 @@
 //!   workspace root (the `sandbox` service's), today's date and, when
 //!   `shell.exec` is offered, how it runs programs, to the system prompt on
 //!   every request. The text is facts only; it grants nothing.
-//! - A sliding window over the history: the newest items within `max_items`
-//!   and `max_chars` are kept. The window only starts at a user message, so
+//! - A sliding window keeps recent history within `max_items` and `max_chars`.
+//!   After trimming, `window_step_items` groups omissions to keep the prompt
+//!   prefix stable for longer. The window only starts at a user message, so
 //!   a tool call is never separated from its result, and the current turn is
 //!   always kept whole. Omitted items are replaced by one short note. The
 //!   session log itself is unchanged.
@@ -63,6 +64,7 @@ mod tool_selection;
 pub use memory::workspace_file_name;
 
 const DEFAULT_MAX_ITEMS: usize = 200;
+const DEFAULT_WINDOW_STEP: usize = 20;
 const DEFAULT_MAX_CHARS: usize = 200_000;
 const PAGE_ITEMS_BYTES: usize = 3 * 1024;
 const ALL_PAGE_ITEMS_BYTES: usize = 8 * 1024;
@@ -110,6 +112,7 @@ pub struct ContextConfig {
     pub system_file: Option<PathBuf>,
     pub environment: Option<bool>,
     pub max_items: Option<usize>,
+    pub window_step_items: Option<usize>,
     pub max_chars: Option<usize>,
     pub memory_file: Option<PathBuf>,
     pub memory_dir: Option<PathBuf>,
@@ -141,6 +144,7 @@ impl Plugin for ContextPlugin {
             max_items: config.max_items.unwrap_or(DEFAULT_MAX_ITEMS).max(1),
             max_chars: config.max_chars.unwrap_or(DEFAULT_MAX_CHARS).max(1),
         };
+        let step = config.window_step_items.unwrap_or(DEFAULT_WINDOW_STEP);
         let memory = memory::Memory::new(
             config.memory_file,
             config.memory_dir,
@@ -204,7 +208,7 @@ impl Plugin for ContextPlugin {
             } else {
                 system.clone()
             };
-            async move { shape(request, system.as_deref(), None, window) }
+            async move { shape_with_step(request, system.as_deref(), None, window, step) }
         });
         scope.hook_waterfall::<ModelOverflow, _, _>(0, move |request| async move {
             shrink_for_overflow(request, window)
@@ -420,12 +424,56 @@ fn limit_page_items(page: &mut serde_json::Map<String, Value>, mut remaining: us
     budget - remaining
 }
 
-/// Applies the system prompt, memory notes and the history window.
+/// Apply an exact window, including when shrinking an already shaped request.
 pub fn shape(
+    request: ModelRequest,
+    system: Option<&str>,
+    notes: Option<&str>,
+    window: Window,
+) -> ModelRequest {
+    shape_with_step(request, system, notes, window, 1)
+}
+
+/// Changing the first retained turn and omission note on every request
+/// invalidates the common prompt prefix. Align the cut to fixed groups of
+/// original history items, independent of which session ran most recently.
+fn stepped_start(
+    history: &[ContextItem],
+    start: usize,
+    last_user: usize,
+    window: Window,
+    step: usize,
+) -> usize {
+    let step = step.min(window.max_items / 4);
+    if start == 0 || start >= last_user || step < 2 {
+        return start;
+    }
+    // Keep at least the preceding turn when it fits. Never split a turn
+    // just to hit the group boundary. Cap extra omissions on byte-heavy
+    // histories, where even a few items can account for most of the window.
+    let boundary = start.next_multiple_of(step).min(last_user - 1);
+    let offset = history[start..=boundary]
+        .iter()
+        .rposition(|item| matches!(item, ContextItem::User { .. }))
+        .unwrap_or(0);
+    if offset > (history.len() - start) / 4
+        || history[start..start + offset]
+            .iter()
+            .map(size)
+            .sum::<usize>()
+            > window.max_chars / 10
+    {
+        return start;
+    }
+    start + offset
+}
+
+fn shape_with_step(
     mut request: ModelRequest,
     system: Option<&str>,
     notes: Option<&str>,
     window: Window,
+    step: usize,
 ) -> ModelRequest {
     let split = request
         .items
@@ -457,7 +505,7 @@ pub fn shape(
         .or(last_user)
         .unwrap_or(start);
     if let Some(last_user) = last_user {
-        start = start.min(last_user);
+        start = stepped_start(&history, start.min(last_user), last_user, window, step);
     }
     limit_paginated_items(&mut history[start..]);
 
@@ -558,6 +606,7 @@ impl ContextPlugin {
   "system": "<system prompt>",
   "environment": true,
   "max_items": 200,
+  "window_step_items": 20,
   "max_chars": 200000,
   "tool_catalog_bytes": 24000,
   "tool_preload": {},

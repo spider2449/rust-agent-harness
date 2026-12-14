@@ -15,9 +15,14 @@ also isolated slow requests before the boundary. Compilation, packaging
 and browser tests overlapped this run. The measurement does not establish
 how much time came from request assembly, model processing or system load.
 
-See the [reproduction instructions](plans/2026-12-14-review-reliability.md#sustained-validation).
-Compare isolated runs at different history limits and measure time to the
-first token separately before changing the trimming policy.
+The follow-up [window comparison](plans/2026-12-14-review-reliability.md#history-window-comparison)
+reproduced the slowdown at turn 9 with a 32-item window. Grouping cuts
+reduced how often the first retained message changed. Some requests
+were still slow even when the retained prefix did not move. In both
+64-turn reruns, turns 52, 55, 58 and 64 took at least nine seconds
+without a window shift. The request hooks took milliseconds. Most of the added time elapsed between the first
+model request and the recorded tool call. Provider-side processing and
+other GPU work have not been measured separately.
 
 ## Web API group startup test intermittently times out
 
@@ -232,57 +237,6 @@ earlier turn timeouts did not recur, and their cause is unconfirmed.
 - **Symptom:** Windows returns error 87 while setting up the low-integrity
   token. The sandbox plugin fails to start, leaving the shell tool unavailable.
 - **Open:** Whether the failure reproduces in a regular Windows terminal.
-
-## Intermittent: "edit and resend" times out in the session browser test
-
-- **Test:** `crates/rah-cli/tests/web_browser.rs`,
-  `sessions_are_named_renamed_branched_exported_and_deleted_in_the_browser`,
-  step `the edited branch`.
-- **Seen:** 2026-10-12, three times locally on Windows 11 with Edge, in about
-  20 full runs (`scripts\check.ps1` or `cargo test --workspace`). Never on CI
-  (Ubuntu, Chrome) so far. Running the test alone has not reproduced it.
-- **Symptom:** the test clicks `edit` on the first user message, sets the
-  text and clicks `Send`. The UI should fork before that message, open the
-  fork and run the turn (2 entries in a third session). Instead, 30 seconds
-  later the page still shows the previous branch (6 entries), no notice was
-  shown (`notices: []`) and no turn is running.
-- **Ruled out:**
-  - Load: it also happened after the browser tests were serialized
-    (`ONE_BROWSER` lock), with only one browser running.
-  - An error reported by the UI: `resend` reports failures through
-    `showNotice`, and no notice appeared.
-  - The editor being re-rendered away: the step's `eval` would then have
-    thrown (`editor` is null) instead of timing out.
-- **Suspects, unconfirmed:** `resend()` in `plugins/frontend-web/assets/app.js`
-  returning early (`state.running` still true, or `startTurn` refusing
-  because `state.starting` is stuck), or one of its requests (fork, title,
-  `/sessions`) never completing. The second fits the symptom better: a
-  pending promise shows no notice and changes nothing. `idle()` reads the
-  DOM that `setRunning` changes together with `state.running`, so a stuck
-  `state.running` would also have failed the previous wait.
-- **Diagnostics in place:** a timed-out wait now prints `session`
-  (`current`, `running`, `starting`, `workspace`, header title), the session
-  list, every page error (uncaught exceptions, console errors, failed
-  loads) and `requests`: the page's last 30 requests with their status and
-  time, or how long they have been pending. The next failure's output
-  should show which of the suspects it is.
-- **Not reproduced on 2026-10-13** (Windows 10, Edge): 30 full
-  `cargo test --workspace` runs and 10 rounds of three parallel runs of the
-  test alone, 60 passes in all. The UI is not changed until a failure shows
-  the cause.
-- **Not reproduced on 2026-10-14** (Windows 11, Edge, standard user): 11
-  full `cargo test --workspace` runs with the browser tests. Those runs did
-  find two other intermittent failures, fixed the same day: a `sandbox-os`
-  pipe name collision and a refused `storage-fs` rename.
-- **Seen again on 2026-11-09** (Windows 10, Edge, v0.45.7 full run), this
-  time in `the_web_ui_works_in_a_real_browser`: a wait timed out with the
-  page showing "turn failed", the "fork here" control and "cancelled". The
-  change under test did not touch `frontend-web`; the test passed three
-  times in a row alone right after. The full output was not kept.
-- **To reproduce:** run the full suite repeatedly and keep the output, for
-  example
-  `cargo test --workspace --no-fail-fast 2>&1 | Out-File run.txt`
-  with `RAH_TEST_BROWSER` set, then search `run.txt` for `timed out waiting`.
 
 ## Setting up another development machine
 
