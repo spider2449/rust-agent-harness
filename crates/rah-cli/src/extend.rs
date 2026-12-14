@@ -381,7 +381,14 @@ use = "context-default"
         .unwrap();
         assert_eq!(
             spec(&distribution, "context-default").config,
-            json!({ "memory_dir": "memory", "tool_catalog_bytes": 24000 })
+            json!({
+                "memory_dir": "memory",
+                "tool_catalog_bytes": 24000,
+                "tool_preload": {
+                    "blender": ["blender.scene_info", "blender.scene_objects", "blender.session", "blender.stage_info"],
+                    "maya": ["maya.scene_info", "maya.scene_nodes", "maya.session", "maya.mesh_info"]
+                }
+            })
         );
     }
 

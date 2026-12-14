@@ -25,6 +25,7 @@
 //!   paired, and the complete results stay in the session log.
 //! - `tool_catalog_bytes`: Above this catalog size, the model selects full
 //!   tool schemas with `tools.select`. Zero disables selection.
+//! - `tool_preload`: User keywords mapped to optional read-only tool schemas.
 //! - Global and project memory, injected after the system prompt within
 //!   `max_memory_bytes`. A new conversation starts with the project's notes;
 //!   later turns receive project notes matching the current user input.
@@ -39,6 +40,7 @@
 //! "max_memory_bytes": 16384 }`.
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -113,6 +115,8 @@ pub struct ContextConfig {
     pub memory_dir: Option<PathBuf>,
     pub max_memory_bytes: Option<u64>,
     pub tool_catalog_bytes: Option<usize>,
+    #[serde(default)]
+    pub tool_preload: BTreeMap<String, Vec<String>>,
 }
 
 const BOTH_SYSTEM_PROMPTS: &str = "set either `system` or `system_file`, not both";
@@ -158,13 +162,14 @@ impl Plugin for ContextPlugin {
         let kernel = scope.kernel();
         let tool_catalog_bytes = config.tool_catalog_bytes.unwrap_or_default();
         if tool_catalog_bytes > 0 {
+            let preload = config.tool_preload;
             // After selector policy (15), before the compaction budget (10).
-            scope.hook_waterfall::<ModelBeforeRequest, _, _>(12, move |mut request| async move {
-                tool_selection::shape(&mut request, tool_catalog_bytes);
-                request
+            scope.hook_waterfall::<ModelBeforeRequest, _, _>(12, move |mut request| {
+                tool_selection::shape(&mut request, tool_catalog_bytes, &preload);
+                std::future::ready(request)
             });
             scope.hook_waterfall::<ModelOverflow, _, _>(12, move |mut request| async move {
-                tool_selection::drop_earlier(&mut request);
+                tool_selection::drop_optional(&mut request);
                 request
             });
         }
@@ -555,6 +560,7 @@ impl ContextPlugin {
   "max_items": 200,
   "max_chars": 200000,
   "tool_catalog_bytes": 24000,
+  "tool_preload": {},
   "memory_dir": "memory",
   "max_memory_bytes": 16384
 }"#;

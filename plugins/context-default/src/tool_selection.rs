@@ -1,6 +1,6 @@
 //! Keep full tool schemas out of large requests until the model selects them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rah_api::{
     KernelHandle, async_trait,
@@ -63,7 +63,9 @@ impl Tool for SelectTools {
     }
 }
 
-pub(super) fn shape(request: &mut ModelRequest, budget: usize) {
+type Preloads = BTreeMap<String, Vec<String>>;
+
+pub(super) fn shape(request: &mut ModelRequest, budget: usize, rules: &Preloads) {
     let turn = request
         .items
         .iter()
@@ -90,12 +92,12 @@ pub(super) fn shape(request: &mut ModelRequest, budget: usize) {
     );
 
     request.tools.insert(0, selector);
-    retain_selected(request, turn, selected, budget);
+    retain_selected(request, turn, selected, budget, rules);
 }
 
 /// Drop optional schemas before overflow recovery shortens the history.
 /// Keep the full name index so omitted tools can still be selected.
-pub(super) fn drop_earlier(request: &mut ModelRequest) {
+pub(super) fn drop_optional(request: &mut ModelRequest) {
     if !request
         .tools
         .iter()
@@ -108,9 +110,17 @@ pub(super) fn drop_earlier(request: &mut ModelRequest) {
         .iter()
         .rposition(|item| matches!(item, ContextItem::User { .. }));
     let selected = selection_history(&mut request.items, turn);
-    if !selected.is_empty() {
-        retain_selected(request, turn, selected, 0);
-    }
+    retain_selected(request, turn, selected, 0, &Preloads::new());
+}
+
+// Accept a release year attached to a product name, e.g. Maya2025.
+fn matches_keyword(word: &str, keyword: &str) -> bool {
+    let Some((prefix, suffix)) = word.split_at_checked(keyword.len()) else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case(keyword)
+        && (suffix.is_empty()
+            || (suffix.len() == 4 && matches!(suffix.parse::<u16>(), Ok(2000..=2099))))
 }
 
 fn retain_selected(
@@ -118,17 +128,16 @@ fn retain_selected(
     turn: Option<usize>,
     mut selected: Vec<Vec<String>>,
     budget: usize,
+    rules: &Preloads,
 ) {
     let current = turn.map_or(&[][..], |start| &request.items[start..]);
-    let names = current
-        .iter()
-        .filter_map(|item| match item {
-            ContextItem::User { text } | ContextItem::UserGuidance { text } => Some(text),
-            _ => None,
-        })
-        .flat_map(|text| {
-            text.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '.' | '_' | '-'))
-        });
+    let messages = current.iter().filter_map(|item| match item {
+        ContextItem::User { text } | ContextItem::UserGuidance { text } => Some(text),
+        _ => None,
+    });
+    let names = messages.clone().flat_map(|text| {
+        text.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '.' | '_' | '-'))
+    });
     let available: HashMap<_, _> = request
         .tools
         .iter()
@@ -143,16 +152,44 @@ fn retain_selected(
     keep.insert(EAGER_TOOL.into());
     keep.extend(selected.pop().unwrap_or_default());
 
+    // Match ASCII identifiers even next to CJK text. A mention can only
+    // expose an already offered schema, never authorize or run a tool.
+    let preload = rules
+        .iter()
+        .filter(|(keyword, _)| {
+            !keyword.is_empty()
+                && messages.clone().any(|text| {
+                    text.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                        .any(|word| matches_keyword(word, keyword))
+                })
+        })
+        .flat_map(|(_, names)| names)
+        .filter(|name| {
+            available.get(name.as_str()).is_some_and(|tool| {
+                matches!(
+                    tool.permission,
+                    PermissionLevel::Read | PermissionLevel::None
+                )
+            })
+        })
+        .cloned();
+    let mut optional = selected
+        .into_iter()
+        .rev()
+        .flatten()
+        .chain(preload)
+        .peekable();
+
     // The latest batch is guaranteed even if it exceeds the catalog threshold.
     // Charge the exact JSON array size, including the selector and separators.
-    if budget > 0 && !selected.is_empty() {
+    if budget > 0 && optional.peek().is_some() {
         let required: Vec<_> = request
             .tools
             .iter()
             .filter(|tool| keep.contains(tool.name.as_str()))
             .collect();
         let mut remaining = budget.saturating_sub(json_bytes(&required).unwrap_or(usize::MAX));
-        for name in selected.into_iter().rev().flatten() {
+        for name in optional {
             if remaining == 0 {
                 break;
             }
@@ -256,13 +293,91 @@ mod tests {
     }
 
     #[test]
+    fn keyword_accepts_an_attached_release_year_but_not_partial_identifiers() {
+        for word in ["Maya", "MAYA2025", "maya2023"] {
+            assert!(matches_keyword(word, "maya"));
+        }
+        for word in [
+            "MyMaya",
+            "maya2",
+            "maya2025tools",
+            "maya_utils",
+            "maya02025",
+        ] {
+            assert!(!matches_keyword(word, "maya"));
+        }
+    }
+
+    #[test]
+    fn preload_only_matches_current_user_keywords_and_read_only_definitions() {
+        let rules = Preloads::from([(
+            "blender".into(),
+            vec!["scene.read".into(), "scene.edit".into(), "missing".into()],
+        )]);
+        let mut request = catalog();
+        request.tools[3].permission = PermissionLevel::Write;
+        // Leave room for both schemas so the permission check decides.
+        let mut extra = request.tools[2].clone();
+        extra.name = ToolName::new("other");
+        request.tools.push(extra);
+        let budget = json_bytes(&request.tools[1..]).unwrap() - 1;
+        request.items = vec![
+            ContextItem::User {
+                text: "Blender".into(),
+            },
+            ContextItem::User {
+                text: "myblender blender2 blender_utils".into(),
+            },
+            ContextItem::Assistant {
+                text: "Blender".into(),
+            },
+        ];
+        let mut unrelated = request.clone();
+        shape(&mut unrelated, budget, &rules);
+        assert_eq!(names(&unrelated), [TOOL_SELECTION_NAME, EAGER_TOOL]);
+        request.items.push(ContextItem::UserGuidance {
+            text: "查看BLENDER場景".into(),
+        });
+        shape(&mut request, budget, &rules);
+        assert_eq!(
+            names(&request),
+            [TOOL_SELECTION_NAME, EAGER_TOOL, "scene.read"]
+        );
+        assert_eq!(request.tools[0], unrelated.tools[0]);
+        drop_optional(&mut request);
+        assert_eq!(request.tools, unrelated.tools);
+    }
+
+    #[test]
+    fn preloads_yield_to_selected_tools_and_the_catalog_budget() {
+        let rules = Preloads::from([("use".into(), vec!["scene.read".into()])]);
+        let mut request = selected_catalog();
+        let mut required = request.clone();
+        shape(&mut required, 1, &rules);
+        let budget =
+            json_bytes(&required.tools).unwrap() + json_bytes(&request.tools[3]).unwrap() + 1;
+        shape(&mut request, budget, &rules);
+        assert_eq!(
+            names(&request),
+            [
+                TOOL_SELECTION_NAME,
+                EAGER_TOOL,
+                "scene.edit",
+                "scene.rig",
+                "scene.render"
+            ]
+        );
+        assert_eq!(json_bytes(&request.tools).unwrap(), budget);
+    }
+
+    #[test]
     fn abbreviated_catalog_preserves_explicit_tools_and_skills() {
         let mut request = catalog();
         request.items.push(ContextItem::User {
             text: "Use `scene.read`".into(),
         });
         let before = json_bytes(&request).unwrap();
-        shape(&mut request, 1);
+        shape(&mut request, 1, &Preloads::new());
         assert_eq!(
             names(&request),
             [TOOL_SELECTION_NAME, "skills.load", "scene.read"]
@@ -301,7 +416,7 @@ mod tests {
             },
             result("new"),
         ];
-        shape(&mut request, 1);
+        shape(&mut request, 1, &Preloads::new());
         assert_eq!(names(&request), [TOOL_SELECTION_NAME, "skills.load"]);
     }
 
@@ -332,7 +447,7 @@ mod tests {
             result("3", "scene.read"),
         ];
         let latest = request.items[5..].to_vec();
-        shape(&mut request, 1);
+        shape(&mut request, 1, &Preloads::new());
         assert_eq!(
             names(&request),
             [TOOL_SELECTION_NAME, "skills.load", "scene.edit"]
@@ -381,7 +496,7 @@ mod tests {
     fn earlier_selections_fit_newest_first_and_are_optional_on_overflow() {
         let mut request = selected_catalog();
         let mut mandatory = request.clone();
-        shape(&mut mandatory, 1);
+        shape(&mut mandatory, 1, &Preloads::new());
         assert_eq!(
             names(&mandatory),
             [TOOL_SELECTION_NAME, EAGER_TOOL, "scene.rig", "scene.render"]
@@ -389,9 +504,9 @@ mod tests {
         let budget =
             json_bytes(&mandatory.tools).unwrap() + 1 + json_bytes(&request.tools[3]).unwrap();
         let mut tight = request.clone();
-        shape(&mut tight, budget - 1);
+        shape(&mut tight, budget - 1, &Preloads::new());
         assert_eq!(tight, mandatory);
-        shape(&mut request, budget);
+        shape(&mut request, budget, &Preloads::new());
         assert_eq!(json_bytes(&request.tools).unwrap(), budget);
         assert_eq!(
             names(&request),
@@ -403,7 +518,7 @@ mod tests {
                 "scene.render"
             ]
         );
-        drop_earlier(&mut request);
+        drop_optional(&mut request);
         assert_eq!(request, mandatory);
     }
 
@@ -415,7 +530,7 @@ mod tests {
             .tools
             .retain(|tool| tool.name.as_str() != "scene.edit");
         let budget = json_bytes(&request.tools[1..]).unwrap() - 1;
-        shape(&mut request, budget);
+        shape(&mut request, budget, &Preloads::new());
         assert_eq!(
             names(&request),
             [
@@ -428,7 +543,7 @@ mod tests {
             ]
         );
         let budget = json_bytes(&filtered.tools[1..]).unwrap() - 1;
-        shape(&mut filtered, budget);
+        shape(&mut filtered, budget, &Preloads::new());
         assert_eq!(
             names(&filtered),
             [
@@ -444,13 +559,13 @@ mod tests {
     #[test]
     fn small_tool_free_and_policy_filtered_requests_keep_their_offer() {
         let mut small = catalog();
-        shape(&mut small, usize::MAX);
+        shape(&mut small, usize::MAX, &Preloads::new());
         assert_eq!(names(&small), ["skills.load", "scene.read", "scene.edit"]);
         let copy = small.clone();
-        shape(&mut small, 1);
+        shape(&mut small, 1, &Preloads::new());
         assert_eq!(small, copy);
         small.tools.clear();
-        shape(&mut small, 1);
+        shape(&mut small, 1, &Preloads::new());
         assert!(small.tools.is_empty());
     }
 }

@@ -60,6 +60,10 @@ pub fn fallback(kind: &str) -> Help {
                 "Offer tool schemas on demand above this JSON size. Presets use 24000; zero disables selection.",
             ),
             (
+                "tool_preload",
+                "Map keywords in the current user turn to read-only tools that fit the catalog budget.",
+            ),
+            (
                 "max_chars",
                 "Newest history characters sent to the model (200000).",
             ),

@@ -582,6 +582,33 @@ The percentage budget counts the offered schemas after selection. Tool selection
 execution use the normal tool policy. Set `tool_catalog_bytes = 0` to send the
 complete catalog on tool-capable requests.
 
+For large catalogs, `context-default` can also offer read-only tools before
+the model selects them. The presets look for these keywords in the current
+user message or follow-up guidance and offer the available tools.
+
+| Keyword | Tools |
+| --- | --- |
+| Blender | `blender.scene_info`, `blender.scene_objects`, `blender.session`, `blender.stage_info` |
+| Maya | `maya.scene_info`, `maya.scene_nodes`, `maya.session`, `maya.mesh_info` |
+
+Matching ignores ASCII case and treats ASCII letters, digits and underscores
+as word characters. An attached release year from 2000 through 2099 also
+matches, so `Maya2025` and `Maya 2025` both work. Tool results and earlier
+turns do not trigger a match. The keyword controls which schemas are offered.
+It does not choose the installed application version.
+
+The `tool_preload` table maps each keyword to an ordered list of tool names.
+Only available definitions marked `read` or `none` qualify. Selected tools
+take priority, and optional schemas must fit the catalog budget. Preloading
+does not run a tool or grant permission. To disable the Blender rule in a
+preset, override its list in the existing context configuration.
+
+```toml
+[[plugin]]
+use = "context-default"
+config = { tool_preload = { blender = [] } }
+```
+
 Both loops keep calls from one model response together in the next request.
 Tools still run individually through policy and each result is logged before
 the next call. Older logs without batch information retain their original order.

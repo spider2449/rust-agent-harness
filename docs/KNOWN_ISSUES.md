@@ -283,6 +283,10 @@ earlier turn timeouts did not recur, and their cause is unconfirmed.
   checkout without a bundled runtime, make `python.exe` available on the test
   process's PATH. The Maya and Blender feature test passed with Python 3.11.15
   on 2026-12-11.
+- **Maya 2025 standalone tests** emitted a socket `ResourceWarning` from
+  Autodesk's `CommandPort.py` during teardown on Windows on 2026-12-14.
+  Both `test_session` and `test_typed_scene_workflow` passed. The separate
+  live comparison using a loopback-only fixture exited without this warning.
 - **Chrome DevTools startup** intermittently refused the loopback connection
   for `the_context_limit_is_visible_before_the_first_turn` on Windows on
   2026-12-10. Both context-limit tests passed on a rerun with

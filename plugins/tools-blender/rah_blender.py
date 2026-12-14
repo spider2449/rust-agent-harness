@@ -173,7 +173,7 @@ TOOLS = [
          scope={"type": "string", "enum": ["scene", "selection"]}),
     tool("inspect", "Read an object's type, world transform, local scale and parent.", "read", name=NAME),
     tool("scene_info", "Read the active Blender scene, file, units, selection and playback settings.", "read"),
-    tool("stage_info", "List cameras and lights, including the active render camera and output dimensions.", "read",
+    tool("stage_info", "Read the render engine, active camera and output dimensions. List cameras and lights.", "read",
          optional=PAGE, **PAGE),
     tool("create_camera", "Create an undoable perspective or orthographic camera aimed at a world-space target.",
          "write", optional=("projection", "lens_mm", "ortho_scale", "make_active"),
