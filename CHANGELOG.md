@@ -2,11 +2,14 @@
 
 ## Unreleased
 
+## v0.45.56 (2026-12-15)
+
 - The optional `todo` feature now asks the model to maintain the session
   goal, current decisions and progress, including cancelled steps. Set
   `auto_update = false` to omit this instruction. Short continuation commands
   remind the model to read the saved list if one exists.
-
+- Enable `sequence_reminder` in `todo` with `auto_update` on to limit short
+  follow-ups to advancing the first unfinished item in a saved list.
 - Add an experimental reminder for short continuation requests such as
   `next`. Set `continuation_hint = true` in `context-default` to enable it.
   The session keeps the original message.
