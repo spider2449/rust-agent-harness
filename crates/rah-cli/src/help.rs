@@ -10,10 +10,16 @@ type Help = &'static [(&'static str, &'static str)];
 /// Help for `kind`, as `(key, help)` pairs in display order.
 pub fn fallback(kind: &str) -> Help {
     match kind {
-        "todo" => &[(
-            "auto_update",
-            "Ask the model to maintain the task list on multi-step work, corrections and confirmed progress (true). Disable for manual tracking.",
-        )],
+        "todo" => &[
+            (
+                "auto_update",
+                "Ask the model to maintain the task list on multi-step work, corrections and confirmed progress (true). Disable for manual tracking.",
+            ),
+            (
+                "sequence_reminder",
+                "Experimental (off by default). With auto_update enabled, limit next and continue to the first unfinished item. Save progress only after the turn completes with a reply.",
+            ),
+        ],
         "context-compact" => &[
             (
                 "trigger_percent",
