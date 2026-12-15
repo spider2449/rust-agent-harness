@@ -133,7 +133,7 @@ pub async fn stream(
         cancel,
         policy,
         on_retry,
-        |stream| async move { Ok(stream) },
+        |stream, _| async move { Ok(stream) },
     )
     .await
 }
@@ -169,13 +169,23 @@ pub async fn complete(
                 discard_partial: notice.discard_partial,
             });
         },
-        |stream| collect_attempt(stream, cancel, session_id, model_request_id, &emit),
+        |stream, tools_offered| {
+            collect_attempt(
+                stream,
+                tools_offered,
+                cancel,
+                session_id,
+                model_request_id,
+                &emit,
+            )
+        },
     )
     .await
 }
 
 async fn collect_attempt(
     mut stream: ModelStream,
+    tools_offered: bool,
     cancel: &CancellationToken,
     session_id: &SessionId,
     model_request_id: &ModelRequestId,
@@ -213,6 +223,11 @@ async fn collect_attempt(
                 model_request_id: model_request_id.clone(),
                 usage,
             }),
+            // An adapter may emit calls even for an answer-only request.
+            // Reject them before either loop can prepare an invocation.
+            ModelEvent::ToolCall { .. } if !tools_offered => {
+                return Err(ModelError::ToolCallRejected);
+            }
             ModelEvent::ToolCall {
                 call_id,
                 name,
@@ -230,7 +245,7 @@ async fn request_with_retry<T, F>(
     cancel: &CancellationToken,
     policy: &RetryPolicy,
     mut on_retry: impl FnMut(Retrying<'_>) + Send,
-    mut consume: impl FnMut(ModelStream) -> F + Send,
+    mut consume: impl FnMut(ModelStream, bool) -> F + Send,
 ) -> Result<T, ModelError>
 where
     F: Future<Output = Result<T, ModelError>> + Send,
@@ -243,7 +258,7 @@ where
             return Err(ModelError::Cancelled);
         }
         let (error, opened) = match model.stream_ref(&request, cancel.clone()).await {
-            Ok(stream) => match consume(stream).await {
+            Ok(stream) => match consume(stream, !request.tools.is_empty()).await {
                 Ok(result) => return Ok(result),
                 Err(error) => (error, true),
             },
@@ -431,6 +446,36 @@ mod tests {
 
     use async_trait::async_trait;
     use rah_protocol::{ModelEvent, ModelRequest};
+
+    #[tokio::test]
+    async fn answer_only_attempt_rejects_unsolicited_calls() {
+        let stream = || {
+            Box::pin(futures::stream::iter([
+                Ok(ModelEvent::ToolCall {
+                    call_id: "a".into(),
+                    name: ToolName::new("echo"),
+                    arguments: serde_json::json!({}),
+                }),
+                Ok(ModelEvent::Completed),
+            ]))
+        };
+        for offered in [false, true] {
+            let result = collect_attempt(
+                stream(),
+                offered,
+                &CancellationToken::new(),
+                &SessionId::new(),
+                &ModelRequestId::new(),
+                &|_| {},
+            )
+            .await;
+            if offered {
+                assert_eq!(result.unwrap().1.len(), 1);
+            } else {
+                assert!(matches!(result, Err(ModelError::ToolCallRejected)));
+            }
+        }
+    }
 
     /// Fails with the scripted errors in order, then opens an empty stream.
     struct Scripted {

@@ -43,7 +43,9 @@ async fn visible_list(handle: &KernelHandle, id: &SessionId) -> Vec<String> {
 }
 
 fn is_warning(text: &str) -> bool {
-    text.starts_with("Possible unsaved correction") || text.starts_with("Possible answer mismatch")
+    text.starts_with("Possible unsaved correction")
+        || text.starts_with("Possible answer mismatch")
+        || text.starts_with("Progress not saved")
 }
 
 // The probe read is independent of the model and adds no conversation turn.
@@ -508,6 +510,139 @@ async fn only_user_confirmation_can_keep_the_saved_sequence() {
     host.shutdown().await.unwrap();
 }
 
+// A scripted provider ignores the rejection and gives the answer anyway.
+// Restart before testing the next turn with either provider.
+async fn seed_rejected_answer(dir: &TempDir) -> (SessionId, Vec<String>) {
+    let mut invalid = card_queue(1);
+    invalid["todos"][0]["content"] = json!("Changed locker");
+    let answer = |value: &str| chat::sse(&[json!({"content":value})], "stop");
+    let (origin, requests) = chat::fixture(vec![
+        scripted_call("todo_write", card_queue(0)),
+        answer("Ready."),
+        scripted_call("todo_read", json!({})),
+        scripted_call("todo_write", invalid),
+        answer("**Willowmere**."),
+    ])
+    .await;
+    let mut distribution = fixture_distribution(dir, &origin);
+    distribution.enable("todo").unwrap();
+    assert!(distribution.set_config("todo", "sequence_reminder", json!(true)));
+    let host = kernel(&distribution).await;
+    let handle = host.handle();
+    let id = new_session(&handle).await;
+    checked_turn(&handle, &id, "Prepare cards.", None).await;
+    let original = visible_list(&handle, &id).await;
+    checked_turn(&handle, &id, "next", None).await;
+    assert!(view_contains(&handle, &id, "Progress not saved").await);
+    assert_eq!(visible_list(&handle, &id).await, original);
+    push_plan_out_of_window(&handle, &id).await;
+    host.shutdown().await.unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    let messages = requests[4].1["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|m| {
+        m["role"] == "user"
+            && m["content"]
+                .as_str()
+                .unwrap()
+                .contains("could not confirm that progress was saved")
+    }));
+    (id, original)
+}
+
+#[tokio::test]
+#[ignore = "requires RAH_SMALL_MODEL and RAH_SMALL_MODEL_PORT on loopback"]
+async fn live_next_after_rejected_answer() {
+    let dir = TempDir::new("live-rejected-answer");
+    let (id, original) = seed_rejected_answer(&dir).await;
+    let (mut distribution, _) = live_distribution(&dir);
+    distribution.enable("todo").unwrap();
+    assert!(distribution.set_config("todo", "sequence_reminder", json!(true)));
+    assert!(distribution.set_config("context-default", "max_items", json!(6)));
+    let host = kernel(&distribution).await;
+    let handle = host.handle();
+    check_trimmed_request(&handle, &id).await;
+    let events = checked_turn(&handle, &id, "next", None).await;
+    let calls: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolRequested { tool_call, .. } => Some(tool_call.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let Some(AgentEvent::Completed { output, .. }) = events.last() else {
+        unreachable!()
+    };
+    let reply = output.message.content.to_lowercase();
+    eprintln!("calls={calls:?} reply={reply:?}");
+    assert_eq!(visible_list(&handle, &id).await, original);
+    assert!(view_contains(&handle, &id, "Progress not saved").await);
+    host.shutdown().await.unwrap();
+    assert!(matches!(
+        calls.as_slice(),
+        ["todo.read"] | ["tools.select", "todo.read"]
+    ));
+    assert!(!reply.contains("willowmere") && !reply.contains("foxglove"));
+    assert!(reply.contains("progress") && reply.contains("keep the saved plan"));
+}
+
+#[tokio::test]
+async fn rejected_progress_with_a_delivered_answer_pauses_until_confirmation() {
+    let dir = TempDir::new("rejected-answer");
+    let (id, original) = seed_rejected_answer(&dir).await;
+    let answer = |value: &str| chat::sse(&[json!({"content":value})], "stop");
+    let (origin, requests) = chat::fixture(vec![
+        scripted_call("todo_read", json!({})),
+        answer("Please confirm."),
+        scripted_call("todo_write", card_queue(1)),
+        answer("Please confirm."),
+        answer("Keeping the saved plan."),
+        scripted_call("todo_read", json!({})),
+        scripted_call("todo_write", card_queue(1)),
+        answer("Willowmere"),
+    ])
+    .await;
+    let mut distribution = fixture_distribution(&dir, &origin);
+    distribution.enable("todo").unwrap();
+    assert!(distribution.set_config("todo", "sequence_reminder", json!(true)));
+    assert!(distribution.set_config("context-default", "max_items", json!(6)));
+    let host = kernel(&distribution).await;
+    let handle = host.handle();
+    for prompt in ["continue", "下一步"] {
+        checked_turn(&handle, &id, prompt, None).await;
+        assert_eq!(visible_list(&handle, &id).await, original);
+        assert!(view_contains(&handle, &id, "Progress not saved").await);
+    }
+    checked_turn(&handle, &id, "Keep the saved plan", None).await;
+    assert_eq!(snapshot(&handle, &id).await, (original, None));
+    checked_turn(&handle, &id, "next", None).await;
+    let (items, warning) = snapshot(&handle, &id).await;
+    assert!(warning.is_none());
+    assert!(items.contains(&"[x] Wi-Fi: Willowmere".to_owned()));
+    host.shutdown().await.unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 8);
+    for index in [1, 3] {
+        let messages = requests[index].1["messages"].as_array().unwrap();
+        let input = messages.iter().rev().find(|m| m["role"] == "user").unwrap();
+        let prompt = input["content"].as_str().unwrap();
+        assert!(prompt.contains("Pause"), "{prompt}");
+        assert!(!prompt.contains("mark each answer completed"));
+    }
+    let paused = requests[1].1["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert!(
+        paused["content"]
+            .as_str()
+            .unwrap()
+            .contains("Progress not saved")
+    );
+    assert!(!paused["content"].as_str().unwrap().contains("Willowmere"));
+}
+
 #[tokio::test]
 async fn sequence_warns_when_the_reply_matches_a_different_item() {
     let dir = TempDir::new("sequence-reply-mismatch");
@@ -603,6 +738,27 @@ async fn eight_card_sequence_across_restarts() {
     let (origin, requests) = chat::fixture(replies).await;
     run(fixture_distribution(&dir, &origin), "").await;
     let requests = requests.lock().unwrap();
+    for (_, request) in requests.iter() {
+        let mut users = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .filter(|message| message["role"] == "user")
+            .map(|message| message["content"].as_str().unwrap());
+        let current = users.next().unwrap();
+        let hint = "This is a planning message.";
+        let pair = "completed item's exact text: \"Locker: K-418\"";
+        assert_eq!(current.contains(pair), current.starts_with(START));
+        assert_eq!(
+            current.contains(hint),
+            [START, CHANGE, REVISE]
+                .iter()
+                .any(|prompt| current.starts_with(prompt)),
+            "{current}"
+        );
+        assert!(users.all(|previous| !previous.contains(hint) && !previous.contains(pair)));
+    }
     let reads: Vec<_> = requests
         .iter()
         .filter_map(|(_, request)| {

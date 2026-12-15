@@ -17,7 +17,7 @@ pub fn fallback(kind: &str) -> Help {
             ),
             (
                 "sequence_reminder",
-                "Experimental (off by default). With auto_update enabled, limit next and continue to the first unfinished item. Save progress only after the turn completes with a reply.",
+                "Experimental (off by default). With auto_update enabled, next, go on and continue can advance only the first unfinished item. Save progress after a completed reply. Use a separate request to replace or reorder the list.",
             ),
         ],
         "context-compact" => &[
@@ -70,7 +70,7 @@ pub fn fallback(kind: &str) -> Help {
             ),
             (
                 "continuation_hint",
-                "Remind the model to follow the latest changes on short requests such as next or continue. Experimental, off by default. May reduce prompt cache reuse.",
+                "Experimental (off by default). Help next, go on and continue follow an ordered conversation. Also reinforce plain-text replies and hide tools for recognized no-tools instructions. May reduce prompt cache reuse.",
             ),
             (
                 "window_step_items",

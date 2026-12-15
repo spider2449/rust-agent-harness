@@ -560,6 +560,21 @@ the exact window. Set `window_step_items = 1` in the plugin configuration to
 keep every complete turn that fits. Zero also disables grouping. Retries
 after a provider context overflow use the exact smaller window.
 
+### Choosing continuation settings
+
+| Use case | Setting | Default |
+| --- | --- | --- |
+| General chat, coding or open-ended work | Leave both experimental reminders off. | Both off |
+| Track a goal and tasks across sessions | Enable the optional To-do feature. | `auto_update = true` when mounted |
+| Advance one saved item per short follow-up | In To-do, enable `sequence_reminder` and keep `auto_update` on. | Off |
+| Follow a conversational list without saving tasks | In context-default, enable `continuation_hint`. | Off |
+
+The two reminders work independently. Enabling the conversational
+reminder also affects recognized plain-text and no-tools instructions,
+including on the first turn. If both reminders are on, a saved task
+can take precedence when the task tools are available. A recognized
+no-tools instruction can prevent those tools from being offered.
+
 ### Saved task state
 
 Add `"todo"` to the existing `features` array or enable **To-do** in
@@ -627,13 +642,28 @@ to mark each answer completed and specify what to return at the end.
 The planning instructions ask the model to keep each label and value
 stable and record progress in the status field. This lets the plugin
 recognize which item changed even after earlier turns leave the window.
+For a list or sequence, end the planning or edit message with a separate
+sentence such as `Wait for next.` or `請等待下一步。`. The plugin then asks
+the model to acknowledge the plan and wait. It can quote the first simple
+completed pair from the message, such as `Gate: A-7` in `Gate: A-7 is done.`,
+to help preserve the label. Check the saved list before continuing.
+
+When the plugin recognizes a correction to a saved plan, it reminds the
+model to check the list and save the edit before acknowledging it. The
+reminder gives the item count and keeps the goal and decisions separate
+from the steps. It stops after a write attempt, including a failed one.
+
 The reminder asks the model to record progress before replying. When the
-first pending item alone changes to completed, the next model request
-highlights that item in the tool result. The session log stays unchanged
-by this annotation.
+first unfinished item alone changes to completed, the next model request
+highlights that item in the tool result. For `Label: Value` or `標籤：值`,
+the result also shows the current value separately, preserving punctuation.
+If the last saved continuation left one item unfinished, a matching list
+read reminds the model to complete that answer before returning the end
+message on the following request, when the goal calls for this behavior.
+These hints do not modify the session log or rewrite the model's answer.
 
 With both `sequence_reminder` and `auto_update` enabled, a bare continuation
-such as `next` or `continue` must preserve an existing nonempty list's size,
+such as `next`, `go on` or `continue` must preserve an existing nonempty list's size,
 order and item text. Whitespace differences are ignored. Only the first
 unfinished item in list order at the start of the turn may advance. It
 can move from pending to in progress or completed, or from in progress
@@ -651,6 +681,20 @@ Parking`, both changes must appear in the saved list. Updating an unrelated
 step does not resolve them. More complex wording can require manual
 confirmation. This guard controls To-do progress only. It cannot prevent
 the model from repeating a value it already saw.
+
+After a rejected progress write, the reminder asks the model to report
+that it could not confirm the update. If the completed turn still gives
+the pending item's text or value, **Progress not saved** appears in the
+To-do view and `todo.read`. Protected continuations pause across restarts.
+The plugin does not assume that seeing an answer means the item is done.
+
+- If you received the answer, explicitly ask to mark that item completed.
+- To repeat the item, send `Keep the saved plan` (or `保留原計畫`), then
+  send `next` separately.
+
+This check recognizes short, matching answers. It can miss a value
+embedded in a longer explanation. Check the transcript and saved list
+if the outcome is unclear.
 
 On a protected continuation, omitting `goal` keeps the saved goal. Omitting
 `decisions` or sending an empty array keeps the saved decisions. A supplied
@@ -694,13 +738,183 @@ miss that reply. Check the transcript before requesting another step.
 Set `continuation_hint = true` in `context-default` to enable an experimental
 reminder (off by default). The plugin appends
 a reminder to the latest user input in the model request when it consists
-of `next`, `continue`, `繼續`, `继续` or `下一步` and an earlier user input
-remains in context. Matching ignores ASCII case, surrounding whitespace
-and trailing periods or exclamation marks. Longer requests stay unchanged.
+of `next`, `go on`, `continue`, `please go on`, `please continue`, `繼續`,
+`继续`, `請繼續`, `请继续` or `下一步` and an earlier user input remains
+in context. Matching ignores ASCII case, surrounding whitespace
+and trailing periods or exclamation marks. Longer requests get no
+continuation reminder.
 
-The reminder asks the model to use the latest correction, skip cancelled
-or completed work and preserve the requested format and stopping condition.
-It stays with the current turn during tool calls. The session log and later
+The same setting also reinforces explicit plain-text requests such as
+`Reply in plain text.`, `Plain text only.` or `請用純文字回答。`. A plan
+can define a quoted start command, for example `When I say 'start reports',
+send the first value. Print each value as plain text.` The reminder applies
+on the start command and its short follow-ups. It asks the model to omit
+Markdown decoration while preserving literal characters. It does not
+strip markup from streamed responses or change the session log. A new
+task or an explicit `Use Markdown instead.` ends the reminder for that series.
+
+With this setting enabled, a separate sentence such as `Do not use tools.`,
+`Please don't use any tools.`, `Answer without tools.` or
+`請不要使用任何工具。` removes the tool definitions for that request
+and its standalone follow-ups. A new substantive request starts a new
+series. An explicit `You may use tools.` or `可以使用工具。` lifts the
+restriction subject to the normal permission checks.
+
+To apply a restriction to a named sequence, use `Never use tools for reports.`
+and later `Start reports` or `Begin reports`. The full name must match.
+Use `You may use tools for reports.` to change the rule for future starts.
+In Chinese, use `製作報表時，請不要使用任何工具。` followed by `開始製作報表`.
+The plugin checks user input and guidance before both automatic
+summarization and window trimming. If the supplied history already
+contains only a summary of the restriction, the plugin cannot verify
+it. Other phrasings may also be missed. Use the permission policy for
+persistent restrictions.
+The continuation plugin ignores lines inside fenced Markdown code
+examples when matching tool and formatting instructions. The model
+still sees the original example.
+Both built-in loops reject unsolicited tool calls when a request offers
+no tools, even if the provider sends one anyway.
+
+The reminder asks the model to use the latest corrected value,
+skip cancelled or completed work and respect the requested format,
+stopping condition and any instruction to avoid tools. Tool permissions
+are unchanged. It asks for clarification when
+progress is unclear. A saved-task reminder from the To-do plugin takes precedence.
+
+For ordered plain-text replies, a short follow-up can include the newest
+name from repeated user corrections. For example, after a plan requesting
+the project team name, `We renamed the project team to Silver.` followed
+by `The project team is now named Maple.` can supply Maple as a reference.
+This requires a visible plan with a quoted start command, an order
+instruction and two explicit names for the same subject after the plan.
+The check handles simple renames with single-token values in a list
+introduced by `In order,`, `依序提供`, `依次提供`, `依序回答` or `依次回答`.
+It skips the hint if a later mention makes the update unclear, a previous
+answer in the series contains one of those names, or an interruption
+breaks the direct exchanges. The hint does not decide which item is due.
+
+On a quoted start command, the same option can reinforce the first
+field of a comma-separated list. For a request starting with
+`In order, return the sample code, color and title.`, two updates about
+the same green sample ending in `Its new code is X-1.` and then
+`Its new code is X-2.` can supply X-2. Both forms require visible user
+messages. They do not recover facts from summaries or fill in missing
+updates.
+
+For Chinese lists, use a first field ending in `編號` or `编号` and
+separate fields with commas or `、`. For example, send these messages
+in order with `continuation_hint` enabled.
+
+1. `請依序提供樣本編號、研究室名稱、集合地點。我說「開始清單」時只回覆第一個值。每次收到「go on」就只回覆下一個值。請用純文字回答。清單時請勿使用工具。`
+2. `樣本編號改成 Q-17。研究室改名為白樺。集合地點是南門。`
+3. `樣本編號更正為 R-82。研究室名稱改為青杉。`
+4. `開始清單`
+5. `go on`
+
+The start request can carry R-82 and the follow-up can carry 青杉.
+A rename can cross languages when the subject stays the same. For
+example, `We renamed the project team to Maple.` followed by
+`project team 更名为 Bluebird。` can update `project team名称`.
+The following groups also match across updates. Use a complete label
+for an identifier. For a named field, append `名稱`, `名称` or `名字`
+to the subject in the list.
+
+| Field | Equivalent spellings |
+| --- | --- |
+| Sample number | 樣本編號, 样本编号, 樣本號碼, 样本号码 |
+| Device number | 設備編號, 设备编号 |
+| Equipment number | 器材編號, 器材编号 |
+| Team | 專案團隊, 专案团队, 項目團隊, 项目团队, project team |
+| Laboratory | 實驗室, 实验室 |
+| Guest network | 訪客無線網路, 访客无线网络, 訪客 Wi-Fi, 访客 Wi-Fi, guest Wi-Fi network |
+
+If two list fields match the same group, the plugin omits that field's
+reminder. A later cancellation using another spelling also suppresses it.
+The plugin preserves replacement values exactly. Keep other subjects
+and the quoted start command consistent across messages.
+
+For unverified sequences the hint counts visible direct replies, including the
+reply to the initial request. A new substantive request resets the count.
+The count is omitted if the starting request has left the window or
+the series contains a missing or blank reply, tool exchange or mid-turn
+guidance. The count describes messages only. It cannot establish whether
+an answer was correct or an action succeeded.
+After two or more visible replies, the hint also asks the model to
+separate the last value from the end message when the user requested
+one plain value per reply. The plugin leaves the answer text unchanged.
+When a plain-text reminder is present, the model also gets a possible
+next position. For example, after two replies it checks position three
+in the list with cancellations removed. It must check that each reply
+actually supplied one value and that every remaining item has a matching
+answer before ending. This hint does not update saved progress.
+
+To ask a question or edit the series without advancing it, include a
+separate sentence such as `Keep my place.`, `Do not advance.` or
+`請不要往下。`. The next continuation excludes that reply from the
+count and keeps the series' plain-text and tool restrictions unless
+you explicitly change them. A direct lookup, change or cancellation
+of a known label in a simple ordered list can also keep your place
+without a pause instruction.
+An assistant response ending in a question mark suspends the count
+unless the exchange was marked as a pause.
+
+For a simple ordered list, the reminder can also identify the next
+value after a pause. For example, send these messages in order.
+
+1. `Give the values in order. Gate: Red, Desk: Blue, Hall: Gold. When I say 'start colors', give the first value. Each next gives one value. Print only the value as plain text. After the last value reply DONE. Never use tools for colors.`
+2. `start colors`
+3. `Cancel Desk and change Hall to Green. Reply only OK.`
+4. `next`
+
+The last request includes a hint for Green if the initial reply was Red.
+For example, after `start colors` you can ask `What is the value of Hall?`
+or `Hall 的值是什麼？`. Even if the model replies Gold, that lookup does
+not advance the series. Before any edits the next value is still Blue.
+The quoted start command, its plan and the exact label must be available
+in the user history. Unknown labels, multiple questions and extra actions
+may start a new task.
+
+Other supported forms for step 3 include `Hall is now Green. Please
+cancel Desk.` and `請取消 Desk，將 Hall 改成 Green。`. Use an explicit
+pause for other interruptions.
+
+The same series accepts the following edits without advancing.
+
+| Operation | English | Chinese |
+| --- | --- | --- |
+| Move a pending item | `Move Hall before Desk.` | `把 Hall 移到 Desk 前。` |
+| Insert a new item | `Insert Pass: Blue after Hall.` | `在 Hall 後插入 Pass：Blue。` |
+| Restore a cancelled item | `Restore Desk.` | `恢復 Desk。` |
+
+Move and insert accept either `before` or `after` a pending label.
+New labels must be unique across the entire series, including answered
+and cancelled items. You can use a new label in later edits and lookups.
+Cancellation keeps the item's place and its latest value. Restoring it
+makes it pending again, even if later items have already been answered.
+Answered items stay complete. For example, after step 3 above, send
+`Restore Desk. Move Hall before Desk. Insert Pass: White after Hall.`
+The next three values are Green, White and Blue.
+
+For a labelled sequence the plugin checks edits against the session
+history before automatic summarization and window trimming. When prior
+answers match in order, the current request can carry the verified next
+value even if the plan leaves the model window. To preserve a literal
+end marker, use a single token as in `After the last value reply DONE.`
+The plugin reconstructs progress on each request, including after a
+restart or a fork. It needs the original plan and exchanges in the
+session log. A summary alone cannot establish the next value.
+
+Invalid moves, changes to completed items and attempts to restore an
+active item suppress the specific next-value hint. The check does not
+modify a saved To-do list.
+
+This check supports 2–32 comma-separated pairs with unique labels and
+single-token labels and values, using letters, digits, hyphens or
+underscores. The original plan needs an English order and value instruction.
+Missing history, ambiguous edits and mismatched earlier answers can
+prevent a specific value hint. It does not run tools or persist a list.
+
+The hint stays with the current turn during tool calls. The session log and later
 turns retain the original input. This can reduce prompt cache reuse on
 the next turn. [Local tests](plans/2026-12-14-review-reliability.md#continuation-reminder-comparison)
 showed inconsistent recall and increased latency.

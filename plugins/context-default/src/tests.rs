@@ -8,94 +8,15 @@ use rah_protocol::{
 
 use super::*;
 
-fn user(text: &str) -> ContextItem {
+pub(super) fn user(text: &str) -> ContextItem {
     ContextItem::User { text: text.into() }
 }
 
-fn assistant(text: &str) -> ContextItem {
+pub(super) fn assistant(text: &str) -> ContextItem {
     ContextItem::Assistant { text: text.into() }
 }
 
-#[test]
-fn only_a_standalone_follow_up_gets_the_continuation_hint() {
-    for command in [" Next! ", "CONTINUE.", "繼續。", "继续", "下一步！"] {
-        let mut items = vec![
-            user("plan"),
-            assistant("first"),
-            user(command),
-            call("1"),
-            result("1"),
-        ];
-        let mut expected = items.clone();
-        expected[2] = user(&format!("{command}{CONTINUATION_HINT}"));
-        hint_continuation(&mut items);
-        hint_continuation(&mut items);
-        assert_eq!(items, expected);
-    }
-    for mut items in [
-        vec![user("next")],
-        vec![user("plan"), user("next file")],
-        vec![user("plan"), user("繼續整理")],
-        vec![
-            user("plan"),
-            user("next"),
-            ContextItem::UserGuidance {
-                text: "stop".into(),
-            },
-        ],
-        vec![user("plan"), assistant("continue")],
-    ] {
-        let original = items.clone();
-        hint_continuation(&mut items);
-        assert_eq!(items, original);
-    }
-}
-
-#[tokio::test]
-async fn continuation_hint_is_request_local_and_opt_in() {
-    for enabled in [true, false] {
-        let kernel = Kernel::new();
-        let mut config = json!({"system":"custom", "environment":false});
-        if enabled {
-            config["continuation_hint"] = json!(true);
-        }
-        kernel
-            .mount(
-                Arc::new(ContextPlugin::new("context")),
-                MountOptions::with_config(config),
-            )
-            .await
-            .unwrap();
-        let mut history = vec![user("task"), assistant("first"), user("next")];
-        let shaped = kernel
-            .handle()
-            .waterfall::<ModelBeforeRequest>(request(history.clone()))
-            .await
-            .unwrap();
-        let expected = if enabled {
-            format!("next{CONTINUATION_HINT}")
-        } else {
-            "next".into()
-        };
-        assert_eq!(
-            shaped.items[0],
-            ContextItem::System {
-                text: "custom".into()
-            }
-        );
-        assert_eq!(shaped.items[3], user(&expected));
-        history.extend([assistant("second"), user("new task")]);
-        let shaped = kernel
-            .handle()
-            .waterfall::<ModelBeforeRequest>(request(history.clone()))
-            .await
-            .unwrap();
-        assert_eq!(&shaped.items[1..], history);
-        kernel.shutdown().await.unwrap();
-    }
-}
-
-fn call(id: &str) -> ContextItem {
+pub(super) fn call(id: &str) -> ContextItem {
     ContextItem::ToolCall {
         call_id: id.into(),
         name: ToolName::new("echo"),
@@ -103,7 +24,7 @@ fn call(id: &str) -> ContextItem {
     }
 }
 
-fn result(id: &str) -> ContextItem {
+pub(super) fn result(id: &str) -> ContextItem {
     ContextItem::ToolResult {
         call_id: id.into(),
         output: ToolOutput {
@@ -113,7 +34,7 @@ fn result(id: &str) -> ContextItem {
     }
 }
 
-fn request(items: Vec<ContextItem>) -> ModelRequest {
+pub(super) fn request(items: Vec<ContextItem>) -> ModelRequest {
     ModelRequest {
         items,
         ..ModelRequest::default()

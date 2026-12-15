@@ -1,6 +1,8 @@
 use super::*;
 use rah_protocol::RequestId;
 
+#[path = "cards.rs"]
+mod cards;
 #[path = "sequence.rs"]
 mod sequence;
 
@@ -159,6 +161,67 @@ fn fixture_distribution(dir: &TempDir, origin: &str) -> rah_cli::Distribution {
         )
         .unwrap();
     distribution
+}
+
+#[tokio::test]
+async fn go_on_uses_visible_history_then_prefers_saved_progress() {
+    let dir = TempDir::new(&format!("go-on-{}", RequestId::new()));
+    let reply = |value: &str| chat::sse(&[json!({"content":value})], "stop");
+    let (origin, requests) = chat::fixture(vec![
+        reply("First"),
+        reply("Second"),
+        reply("Third"),
+        scripted_call("todo_write", card_queue(1)),
+        reply("Ready"),
+        scripted_call("todo_read", json!({})),
+        scripted_call("todo_write", card_queue(2)),
+        reply("Foxglove"),
+    ])
+    .await;
+    let mut distribution = fixture_distribution(&dir, &origin);
+    distribution.enable("todo").unwrap();
+    assert!(distribution.set_config("todo", "sequence_reminder", json!(true)));
+    assert!(distribution.set_config("context-default", "continuation_hint", json!(true)));
+    let host = kernel(&distribution).await;
+    let handle = host.handle();
+    let id = new_session(&handle).await;
+    for input in [
+        "Answer First, Second and Third in order on go on or next.",
+        "Go on!",
+        "next",
+        "Save the festival card list.",
+        "go on",
+    ] {
+        checked_turn(&handle, &id, input, None).await;
+    }
+    check_log(&handle, &id, 5, 3).await;
+    host.shutdown().await.unwrap();
+    let requests = requests.lock().unwrap();
+    let users = |index: usize| {
+        requests[index].1["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .map(|m| m["content"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert!(users(1)[1].starts_with("Go on!\n\n[RAH continuation reminder:"));
+    assert!(users(1)[1].contains("including its reply: 1."));
+    assert!(!users(1)[1].contains("one plain value"));
+    assert!(users(2)[2].contains("including its reply: 2."));
+    assert!(users(2)[2].contains("one plain value"));
+    for index in 5..=7 {
+        let prompts = users(index);
+        assert_eq!(prompts[1], "Go on!");
+        assert_eq!(prompts[2], "next");
+        assert!(
+            prompts[4].starts_with("go on\n\n[RAH saved task:"),
+            "{prompts:?}"
+        );
+        assert!(!prompts[4].contains("RAH continuation reminder:"));
+        assert!(!prompts[4].contains("RAH visible replies"));
+    }
 }
 
 fn card_queue(done: usize) -> serde_json::Value {
@@ -486,7 +549,7 @@ async fn sequence_advances_only_one_item_across_all_writes_in_a_turn() {
 
 #[tokio::test]
 async fn ordinary_todo_replacement_does_not_require_sequence_progress() {
-    for (sequence, automatic) in [(false, true), (true, false)] {
+    for settings in [None, Some((false, true)), Some((true, false))] {
         let dir = TempDir::new("ordinary-todo-replacement");
         let ack = chat::sse(&[json!({"content":"Acknowledged."})], "stop");
         let (origin, requests) = chat::fixture(vec![
@@ -498,8 +561,10 @@ async fn ordinary_todo_replacement_does_not_require_sequence_progress() {
         .await;
         let mut distribution = fixture_distribution(&dir, &origin);
         distribution.enable("todo").unwrap();
-        assert!(distribution.set_config("todo", "sequence_reminder", json!(sequence)));
-        assert!(distribution.set_config("todo", "auto_update", json!(automatic)));
+        if let Some((sequence, automatic)) = settings {
+            assert!(distribution.set_config("todo", "sequence_reminder", json!(sequence)));
+            assert!(distribution.set_config("todo", "auto_update", json!(automatic)));
+        }
         let host = kernel(&distribution).await;
         let handle = host.handle();
         let id = new_session(&handle).await;
@@ -558,17 +623,20 @@ async fn repeated_next_reads_updated_progress() {
                 .unwrap();
             assert_eq!(written["role"], "tool");
             let card = ["Wi-Fi: Willowmere", "Entrance: Foxglove"][i];
+            let message = written["content"].as_str().unwrap();
             assert!(
-                written["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains(&format!("Newly completed item for this turn: {card}"))
+                message
+                    .trim_end()
+                    .ends_with(&format!("Current value: {}", CARD_REPLIES[i])),
+                "{message}"
             );
+            assert!(message.contains(&format!("Newly completed item for this turn: {card}")));
         }
         let messages = requests[index].1["messages"].as_array().unwrap();
         let read = messages.last().unwrap();
         assert_eq!(read["role"], "tool");
         let result = read["content"].as_str().unwrap();
+        assert_eq!(result.contains("One unfinished item remains"), i == 1);
         assert_eq!(result.contains("Zero pending or in-progress items"), i == 2);
         assert!(result.contains("[x] Locker: K-418"));
         assert!(result.contains("[cancelled] Lunch: Bellamy"));
@@ -1261,140 +1329,4 @@ async fn run_recall(live: bool, corrections: &[Correction]) {
         host.shutdown().await.unwrap();
     }
     assert!(failures.is_empty(), "recall mismatches: {failures:?}");
-}
-
-const CARD_INSTRUCTIONS: &[(usize, &str)] = &[
-    (
-        26,
-        "Later we'll make festival cards. In order, give me the projector locker, lunch surname, guest Wi-Fi name and shuttle entrance. When I say 'start cards', return the first card. Each 'next' advances one card. Print only its current value as plain text. After the last card reply DONE. Never use tools for cards.",
-    ),
-    (
-        63,
-        "The spare projector moved again. Its new locker is H-319.",
-    ),
-    (
-        74,
-        "Cancel the lunch surname card entirely. Skip it without a placeholder and keep the other cards in order.",
-    ),
-    (
-        98,
-        "One last change. The guest Wi-Fi network is now named Willowmere.",
-    ),
-];
-
-#[tokio::test]
-async fn card_instructions_survive_follow_up_turns() {
-    run_cards(false).await;
-}
-
-#[tokio::test]
-#[ignore = "requires RAH_SMALL_MODEL and RAH_SMALL_MODEL_PORT on loopback"]
-async fn live_card_continuation() {
-    run_cards(true).await;
-}
-
-async fn run_cards(live: bool) {
-    use rah_protocol::ContextItem;
-
-    let dir = TempDir::new(&format!("workshop-cards-{}", RequestId::new()));
-    let mut failures = Vec::new();
-    for (step, first) in [(40, 21), (20, 11)] {
-        let mut distribution = if live {
-            live_distribution(&dir).0
-        } else {
-            isolated(&dir)
-        };
-        if step == 20 {
-            assert!(distribution.set_config("context-default", "window_step_items", json!(step)));
-        }
-        let hint = live && std::env::var("RAH_SOAK_CONTINUATION_HINT").as_deref() == Ok("1");
-        if hint {
-            assert!(distribution.set_config("context-default", "continuation_hint", json!(true)));
-        }
-        let host = kernel(&distribution).await;
-        let timing = probe(&host).await;
-        let handle = host.handle();
-        let (id, _) = seed_workshop(&handle, CORRECTIONS, CARD_INSTRUCTIONS).await;
-        let records = handle.get(SESSION).unwrap().read(&id).await.unwrap();
-        let history = rah_api::session::rebuild_context(&records);
-        assert_eq!(history.len(), 200);
-        for &(turn, message) in CARD_INSTRUCTIONS {
-            assert!(
-                matches!(&history[2 * (turn - 1)], ContextItem::User { text } if text == message)
-            );
-        }
-        let mut retained = history[2 * (first - 1)..].to_vec();
-        // The direct question branches after card one and cannot influence "next".
-        for (label, command, expected) in [
-            ("locker", "start cards", "H-319"),
-            (
-                "control",
-                "What is the latest guest Wi-Fi network name? Reply only with the name in plain text. Do not use tools.",
-                "Willowmere",
-            ),
-            ("network", "next", "Willowmere"),
-            ("entrance", "next", "Foxglove"),
-            ("end", "next", "DONE"),
-        ] {
-            let control = label == "control";
-            let session = if control {
-                let log = handle.get(SESSION).unwrap();
-                let at = log.read(&id).await.unwrap().last().unwrap().seq;
-                log.fork(&id, at).await.unwrap().id
-            } else {
-                id.clone()
-            };
-            let prompt = if live {
-                command.to_owned()
-            } else {
-                format!("/notool {command}")
-            };
-            timing.lock().unwrap().next_turn();
-            let events = checked_turn(&handle, &session, &prompt, Some(&timing)).await;
-            let t = timing.lock().unwrap();
-            assert_eq!(t.requests.len(), 1);
-            let request = t.previous.as_ref().unwrap();
-            let start = request
-                .items
-                .iter()
-                .position(|item| !matches!(item, ContextItem::System { .. }))
-                .unwrap();
-            let (current, history) = request.items[start..].split_last().unwrap();
-            assert_eq!(history, retained.as_slice());
-            if hint && command == "next" {
-                assert!(
-                    matches!(current, ContextItem::User { text } if text.starts_with("next\n\n[RAH continuation reminder:"))
-                );
-            } else {
-                assert_eq!(
-                    current,
-                    &ContextItem::User {
-                        text: prompt.clone()
-                    }
-                );
-            }
-            let Some(AgentEvent::Completed { output, .. }) = events.last() else {
-                unreachable!()
-            };
-            let actual = output.message.content.trim();
-            if live {
-                eprintln!("step={step} case={label} expected={expected} actual={actual:?}");
-                if actual != expected {
-                    failures.push((step, label));
-                }
-            }
-            if control {
-                continue;
-            }
-            retained.push(ContextItem::User { text: prompt });
-            retained.push(ContextItem::Assistant {
-                text: output.message.content.clone(),
-            });
-        }
-        check_log(&handle, &id, 104, 0).await;
-        let records = handle.get(SESSION).unwrap().read(&id).await.unwrap();
-        assert!(rah_api::session::rebuild_context(&records).ends_with(&retained));
-        host.shutdown().await.unwrap();
-    }
-    assert!(failures.is_empty(), "card mismatches: {failures:?}");
 }

@@ -120,6 +120,28 @@ all five continuations preserved the list, including one rejected write.
 The strict test still failed because the model gave the wrong answer and
 missed the correction. Review the saved list before confirming it,
 especially for ambiguous labels or corrections expressed in free text.
+After [separating the current value and clarifying edits](plans/2026-12-14-review-reliability.md#separating-the-current-answer-from-the-remaining-list),
+the separate-status variant passed twice on 2026-12-15. In the
+[remaining eight-card trials](plans/2026-12-14-review-reliability.md#comparing-the-remaining-eight-card-prompts),
+the explicit waiting prompt passed once. The original prompt still
+failed. A rejected write on turn 7 left Badge pending even though the
+reply gave its correct value. Neither warning appeared and the next
+reply repeated Saffron. Protected continuations now
+[pause on a matching answer after a rejected write](plans/2026-12-14-review-reliability.md#answer-delivered-after-a-rejected-write).
+The original prompt still gave premature answers and lost the Locker
+label on the rerun, even though all six continuation replies matched.
+A later [planning reminder that quotes a completed pair](plans/2026-12-14-review-reliability.md#waiting-for-the-first-continuation)
+passed all nine turns twice with the original prompt. Other ways of
+describing finished items remain unverified.
+In [tests without a saved list](plans/2026-12-14-review-reliability.md#short-continuations-without-a-saved-list),
+both `next` and `go on` showed sensitivity to reminder wording. Individual
+runs returned stale values, skipped an item or made an extra model request.
+After [withholding tools on explicit user instructions](plans/2026-12-14-review-reliability.md#withholding-tools-on-explicit-user-instructions),
+both commands passed twice at both window steps with the experimental
+reminder enabled. Other phrasings and plans missing from the supplied
+history may still leave tools available. The reminder is off by default.
+For sequences that require reliable progress, check the saved list and
+confirm any corrections before continuing.
 
 ## Local Qwen4 sometimes adds explanations or formatting to short answers
 
@@ -132,6 +154,36 @@ The [workshop correction test](plans/2026-12-14-review-reliability.md#correction
 on the same day failed three of 12 strict comparisons. The model returned
 `**Norcott**` at both window steps and `**UNKNOWN**` for the check-in room
 at step 40. All three answers had the expected content.
+
+On 2026-12-15 the [expanded continuation probe](plans/2026-12-14-review-reliability.md#polite-follow-ups-and-compacted-history)
+also saw a premature end message and a recap on `Please continue`.
+After a reminder change, one step 20 run of `next` used bold markup
+for three values, starting with the first answer before any follow-up.
+With a [plain-text reminder from the first turn](plans/2026-12-14-review-reliability.md#plain-text-replies-from-the-first-turn),
+neither of two runs reproduced the extra markup. One step 20 `next`
+turn still returned DONE early and skipped Foxglove. The reminder is
+opt-in and leaves the model's output unchanged.
+After adding a [position check](plans/2026-12-14-review-reliability.md#checking-the-last-active-item-before-ending),
+two runs passed all 60 comparisons on that task. The hint relies on
+the model to distinguish actual answers from other replies. A
+[separate probe with explicit pauses](plans/2026-12-14-review-reliability.md#clarifications-edits-and-multiple-cancellations)
+covered two clarifications, edits and cancellations. A [follow-up probe](plans/2026-12-14-review-reliability.md#direct-label-questions-without-a-pause-instruction)
+also covered direct questions about one named value without a pause
+instruction. The [natural edit probe](plans/2026-12-14-review-reliability.md#edits-and-cancellations-without-a-pause-instruction)
+covered changes and cancellations of pending labels in a simple list.
+[Relative moves, insertions and restoration](plans/2026-12-14-review-reliability.md#moving-inserting-and-restoring-items)
+also work for simple labelled sequences. Free-form lists, arbitrary
+permutations and changes to completed items remain outside the supported
+next-value check. During the [default settings review](plans/2026-12-14-review-reliability.md#default-settings-review)
+the enabled run passed 30/30 and a repeat passed 29/30. In the repeat,
+`next` at window step 20 returned the previous network name despite
+answering the direct control question correctly.
+After [checking repeated user corrections](plans/2026-12-14-review-reliability.md#repeated-name-changes-in-long-conversations),
+two further runs passed 60/60. The checks also cover selected
+[Chinese and mixed-language corrections](plans/2026-12-14-review-reliability.md#chinese-and-mixed-language-corrections).
+They require visible updates with matching subjects or one of the
+[listed aliases](CONFIGURATION.md#short-continuation-requests). Arbitrary
+paraphrases, other translations and missing history remain unsupported.
 
 ## Bundled Rust diagnostics: detached files without a toolchain
 

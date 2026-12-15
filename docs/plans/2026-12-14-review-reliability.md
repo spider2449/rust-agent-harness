@@ -992,6 +992,524 @@ restarts. The script deliberately continued to send `next` without
 providing the missing correction. This verifies the pause in a live
 conversation. Recovery after restating the edits is covered offline.
 
+### Separating the current answer from the remaining list
+
+On 2026-12-15, local Qwen4 on the Strata RAH profile ran the same
+separate-status eight-card conversation with three restarts. The strict
+test checked replies, tool calls, saved items, and agreement between
+the To-do view and tool warnings. The user messages and expected answers
+stayed fixed.
+
+| Request change | Observed result | Time |
+| --- | --- | ---: |
+| Show the just-completed value separately in the tool result | Turn 3 returned Willowmere. Turn 4 missed the correction and later turns paused. | 88.69 s |
+| Also remind the model to save corrections before acknowledging | Turn 4 saved both edits but inserted the goal as a ninth item. The guard rejected the following writes. | 145.37 s |
+| Include the previous list size and distinguish goal and decisions from steps | All nine turns passed twice, including the final read without a write. | 139.57 s and 126.66 s |
+
+Both passing runs returned Willowmere, Foxglove, Cobalt, Saffron, Norcott
+and DONE. These observations cover one conversation. Other trials of
+this model have varied despite identical settings.
+
+### Comparing the remaining eight-card prompts
+
+On 2026-12-15 the same local Qwen4 profile ran the original and explicit
+waiting prompts in separate temporary sessions. Both used the same
+corrections, three restarts, six-item history window after restart and
+strict checks as the separate-status runs above.
+
+The original prompt failed in 130.29 s. Qwen4 returned Brindleford and
+Willowmere during planning and omitted the Locker label on the completed
+card. The first four `next` answers were correct, including Saffron on
+turn 7. On that turn the guard rejected a change to item 1's text. Badge
+stayed pending and neither warning appeared. The next two replies were
+Saffron again and Norcott. The final statuses matched, but the expected
+last answer was DONE. A correct reply alone did not demonstrate a saved
+update.
+
+The explicit waiting prompt passed all nine turns in 124.23 s. It asked
+the model to preserve all labels and values, leave progress unchanged
+during planning and reply only READY to those messages. Each of the five
+item replies matched the expected value and saved progress. The final
+turn only read the list and returned DONE. Both variants preserved their
+saved views through all three restarts. Each ran once in this comparison,
+so it does not isolate the effect of any one instruction.
+
+### Answer delivered after a rejected write
+
+On 2026-12-15 a scripted provider changed a completed item's text,
+received a rejection and replied Willowmere while the Wi-Fi item was
+still pending. The To-do view and tool read showed the same warning.
+The fixture checked restart, a blocked read-and-write sequence, an
+attempted write without a read and a user-confirmed retry. Replay tests
+also checked explicit completion, an unrelated edit and cancellation.
+
+After the same scripted failure and a restart, local Qwen4 handled a
+fresh `next` in 9.13 s. It called only `todo.read`, explained that progress
+had not been saved and offered the two recovery choices. It did not
+repeat Willowmere or advance the list. The live model handled only the
+resumed turn in this test.
+
+The separate live eight-card run with the original prompt failed the
+strict test in 140.79 s. Qwen4 still returned values during planning
+and omitted the Locker label. On turn 3 its goal failed length validation.
+A second write in that turn succeeded. All six continuation answers
+matched, including Saffron, Norcott and DONE. This run did not reproduce
+the unresolved turn 7 rejection.
+
+```powershell
+cargo test -p rah-cli --test turn_soak rejected_progress_with_a_delivered_answer_pauses_until_confirmation
+cargo test -p rah-cli --test turn_soak live_next_after_rejected_answer -- --ignored --nocapture
+```
+
+## Waiting for the first continuation
+
+On 2026-12-15 we kept the original eight-card prompt, restarts and
+strict checks unchanged. A request-only planning reminder stopped early
+answers in three exploratory Qwen4 runs. All three failed the full test.
+
+- In 139.24 s the model kept Locker but left Shuttle in progress and
+  returned Norcott again on the final turn.
+- With a reminder on the final unfinished item, the model stored
+  `K-418: completed` and hit rejected writes on turns 3 and 9 (139.01 s).
+- More explicit formatting instructions produced all six correct
+  continuation answers but still lost the Locker label (128.84 s).
+
+The opt-in reminder now quotes the first simple completed pair from
+the current planning message. The offline restart fixture checks the
+quote and the wait instruction across tool rounds and verifies that
+neither leaks into earlier user messages. The final-item reminder only
+annotates a matching read after a saved continuation. Neither hint
+changes stored tasks or executes a tool.
+
+With the quoted pair, `live_eight_card_sequence` passed all nine turns
+on local Strata Qwen4 in 134.66 s. The model kept `Locker: K-418` across
+edits and restarts. It acknowledged planning turns 1, 2 and 4 and gave
+Willowmere, Foxglove, Cobalt, Saffron, Norcott and DONE on the six
+continuations. The last turn only read the list. A second run passed
+all nine turns in 130.01 s. Both runs used the same prompt and model.
+
+### Short continuations without a saved list
+
+On 2026-12-15 the standalone `go on` command joined `next` and `continue`
+in both the To-do and context-default plugins. The offline test
+`go_on_uses_visible_history_then_prefers_saved_progress` enables both
+reminders. It checks that a visible conversation gets the history hint
+and that a later saved sequence gets only the task reminder throughout
+the tool rounds. Neither reminder carries over into prior user messages.
+
+The live tests use the same 100-turn history with two window steps and
+a direct question on a separate branch. The second test changes the
+command in the original instructions and the follow-ups to `go on`.
+Both tests require one request per turn, zero tool calls and exact replies.
+With an initial newest-to-oldest search hint, `next` returned the stale
+network at both steps. At step 40 `go on` returned the stale network and
+then made two requests on the entrance turn. The test stopped there.
+
+Asking for the latest value as a direct question gave 10/10 for `next`
+and 6/10 for `go on`. At step 40 the latter gave the old value and then
+the new one, falling behind. At step 20 it ended early. A broader hint
+about revisions gave 10/10 for `go on` but `next` made two requests on
+the step 20 network turn. We narrowed the reminder to value corrections
+because a revision to a plan can also explicitly add work.
+
+With that narrower wording, `next` again made two requests at the same
+point and `go on` scored 6/10. Strata logged an `echo` tool call during
+the trial. The reminder now also asks the model to honor a user's
+instruction to avoid tools. The probe reports both the request count
+and tool result count for the exact command, step and case on failure.
+
+In the final paired run (102.56 s), `go on` passed 10/10. The original
+`next` test failed with 7/10. Both commands passed at the default step
+of 40. At step 20 `next` returned Brindleford, Willowmere and Foxglove
+instead of Willowmere, Foxglove and DONE. All 20 turns used one request
+and zero tools. Each score includes two direct control questions and
+two initial answers. These results do not establish reliable recall
+across runs. The history reminder stays off by default.
+
+```powershell
+$env:RAH_SOAK_CONTINUATION_HINT = '1'
+cargo test -p rah-cli --test turn_soak live_card_ -- --ignored --nocapture --test-threads=1
+Remove-Item Env:RAH_SOAK_CONTINUATION_HINT
+```
+
+### Counting direct replies in visible history
+
+On 2026-12-15 the opt-in context reminder began counting consecutive
+user and assistant pairs back to the most recent non-continuation
+request. The count includes the first response. Only the number is
+added to the current request. The plugin does not copy assistant text
+into the user message or derive a task status from a reply. The count
+is omitted when the starting request is missing or a tool exchange,
+blank answer or mid-turn guidance breaks the sequence.
+
+The mixed-command fixture checks counts of one and two on `Go on!`
+and `next`, then checks that the saved task takes precedence through
+the read and write rounds. The original inputs survive in history.
+
+In the first paired Qwen4 trial (81.42 s), `next` passed 10/10.
+`go on` passed all five checks at step 40. At step 20 it passed the
+first two checks, then used `echo` on the network turn. The probe
+stopped on two requests and one tool result. The user's instruction
+to avoid tools remains a prompt constraint in this scenario.
+A repeat (91.56 s) reproduced both the 10/10 result for `next` and
+the extra tool result at the same point for `go on`. Moving the tool
+reminder to the end gave 9/10 for `next` and 7/10 for `go on` in 118.20 s.
+Both commands returned an old value in one window setting.
+
+Delaying the count until the second follow-up also failed (87.33 s).
+At step 40 both commands fell behind and `go on` used a tool on the
+final turn. We retained the first version, which passed all five
+checks per command twice at the default step of 40. The extra tool
+call at step 20 prompted the next experiment. Acknowledgments count as replies
+and need not correspond to finished work.
+
+### Withholding tools on explicit user instructions
+
+The opt-in context hook now reads user messages and guidance before
+To-do reminders and context trimming. It removes definitions for a
+recognized direct restriction and its short continuations. For a named
+restriction, the subject of the start command must match in full.
+Neither model text nor tool output can lift a restriction. An explicit
+user reversal leaves permission checks in place.
+
+The shared model completion path checks the actual tool list on each
+attempt, including overflow resends. If it is empty, an unsolicited call
+fails with `ToolCallRejected` before either built-in loop can prepare
+an invocation. No service type or wire format changed.
+
+The deterministic tests cover the opt-in setting, a short window,
+user guidance, scope changes and unsolicited calls. The live probes now
+also assert that each model request offers zero tools when the reminder
+is on. The first paired run passed all 20 checks in 49.67 s.
+The repeat passed all 20 in 47.05 s. Across both runs each turn used
+one model request and zero tool results. Both window steps returned
+Willowmere, Foxglove and DONE in order for both commands. These results
+cover the tested instructions with the original plan present in history.
+
+### Polite follow-ups and compacted history
+
+The context and To-do plugins recognize standalone `Please continue`,
+`Please go on`, `請繼續` and `请继续`. The opt-in context hook also
+recognizes explicit restrictions such as `Please don't use any tools`
+and named instructions such as `製作報表時，請不要使用任何工具。`.
+
+The offline integration test places the Chinese instruction before
+100 exchanges, starts the named series and continues it. The request
+contains a generated summary in place of the original instruction and
+offers zero tools. A later unrelated request offers tools again. This
+works because the hook sees the original user message before compaction.
+A separate test supplies a summary in place of the original user turn
+at hook entry. Text in that summary cannot establish a tool restriction.
+
+The loopback probe `live_card_please_continue` changes the named restriction
+to `Please don't use any tools for cards.` and uses `Please continue`
+throughout. It shares the original 100-turn history, corrections,
+control branch and strict request, tool and answer checks.
+
+On local Strata Qwen4 the first expanded run scored 28/30 in 110.47 s.
+At step 40 `Please continue` combined an early DONE, a recap and the
+last value, then repeated that value with DONE. After two visible replies,
+the reminder now asks the model to keep a requested single value separate
+from the end message. The next run scored 27/30 in 81.87 s. Both
+`Please continue` and `go on` passed. At step 20 `next` used Markdown
+bold for H-319, Willowmere and Foxglove. The initial H-319 response
+preceded the reminder. Both runs had zero tools and one request per turn.
+An unchanged repeat passed 30/30 in 73.98 s. Across the two final
+runs all 60 requests offered zero tools, produced zero tool results
+and returned the expected values in order. Exact output matched 57/60.
+
+### Plain-text replies from the first turn
+
+The initial command precedes any continuation reminder. With
+`continuation_hint` enabled, context-default now checks for an explicit
+plain-text request or a matching quoted start command before compaction.
+It inserts one fixed system message. User and model text are never
+copied into that message. Stored responses and streamed output are
+unchanged, including literal asterisks and backticks.
+
+The three live card probes now check for exactly one format reminder
+in every request, including the start command and the control branch.
+The first test caught a missing reminder when a question and a format
+instruction shared one message. After fixing that boundary the original
+100-turn probes passed all 30 strict checks in 88.53 s on Strata Qwen4.
+The repeat scored 29/30 in 75.65 s. At step 20 `next` returned DONE
+instead of Foxglove and then returned DONE again. The strict test failed.
+All 60 replies were plain text and used no tools. These two trials
+do not establish that a reminder guarantees the format or the order.
+
+### Checking the last active item before ending
+
+The existing plain-text reminder and an unbroken series of at least
+two visible replies now trigger a position check. The model is asked
+to remove cancellations, pair earlier answers with active items in
+order and use the next position only if each reply gave one value.
+The plugin does not infer completion, change tool permissions or
+rewrite answers.
+
+An offline four-item test cancels the second item. After answers A
+and C, the hint asks the model to check position three in the filtered
+list. After D, it asks the model to check whether a fourth position
+exists. The count disappears if the start exchange leaves the window,
+even if the plain-text system reminder remains.
+
+On Strata Qwen4 the first 100-turn card trial passed 30/30 in 119.17 s.
+The repeat also checks the actual request for each follow-up, including
+the position after the cancelled lunch item and the final answer.
+It passed 30/30 in 137.10 s. Both runs returned Foxglove before DONE
+for all three commands at window steps 40 and 20. Both runs used a
+single request per turn and no tools. This covers one ordered task
+with one cancellation. The position check remains an opt-in prompt.
+
+### Clarifications, edits and multiple cancellations
+
+The `card_interruptions_preserve_the_sequence` fixture starts after
+100 exchanges and runs nine turns at each window step. Two turns ask
+about pending values, and two more change a value and cancel a different
+item. The user explicitly keeps their place on all four turns. The
+fixture checks the visible count, the candidate value, the final end
+hint, plain-text instructions, tool availability and session log.
+
+Counting only advancing replies still let Qwen4 return Elm after Desk
+was cancelled. Quoting edit clauses alone failed six of 18 comparisons.
+The opt-in context hook now checks simple ordered pairs against previous
+answers and applies supported edits to pending labels in memory for
+that request. It takes labels and values only from user messages.
+An unsupported edit or mismatched answer suppresses the specific hint.
+The generic count still excludes explicitly paused exchanges.
+
+The first live run with this check passed 18/18 in 28.03 s. A stricter
+version also declines to suggest a value when an intervening user message
+mentions a label or value before the start command. The offline tests
+cover duplicate labels, repeated corrections, attempts to cancel a
+completed item, ambiguous edits and mismatched answers.
+The combined Strata Qwen4 run passed 48/48 in 120.58 s with this
+version. The interrupted sequence returned Iris, Violet, Cedar, Alder
+and DONE in order at steps 40 and 20. All 48 turns used one request
+and zero tools. These checks cover explicit pauses and simple English
+edits to single-token labels and values.
+
+### Direct label questions without a pause instruction
+
+The opt-in context plugin recognizes a short question about a single
+label when the quoted start command and the ordered pairs are present
+in user history. It checks each label in consecutive questions against
+that list. Tool restrictions, plain-text reminders and reply counting
+use the same check. An unrelated request breaks the association.
+
+The offline fixture runs both variants of the interrupted sequence.
+Unit tests cover consecutive lookups in English and Chinese, near-match
+labels, missing and assistant-authored plans, compound requests and task
+switches. The live `live_card_side_questions` variant removes the pause
+instruction from both questions while retaining the reply format.
+The two edits still explicitly preserve progress.
+
+The focused Qwen4 run passed 18/18 in 32.39 s after 100 earlier exchanges.
+Looking up Hazel did not consume the subsequent correction to Violet.
+Looking up Alder did not skip Cedar or consume the final Alder answer.
+The combined repeat passed all 66 comparisons in 208.08 s across five
+probes at steps 40 and 20. Each turn offered no tools and made a single
+model request. The live questions were in English. Chinese lookup
+recognition was checked offline.
+
+### Edits and cancellations without a pause instruction
+
+The third variant of the interrupted card test removes the pause
+instructions from both questions and both edits. The first edit cancels
+Desk and changes Tent to Violet. The second changes Bus to Alder and
+cancels Booth. The replies to these edits do not advance the sequence.
+The same label check controls the tool restriction, plain-text hint
+and visible reply count. Only pending items can supply a corrected
+next-value hint. The plugin reconstructs them from visible user input
+and checks prior answers without changing the session log.
+
+Offline tests cover English and Chinese edits, multiple replacements,
+unknown labels, mixed requests, completed items and cancelled items.
+The focused English `live_card_natural_edits` probe passed 18/18 in
+28.22 s on Strata Qwen4 after 100 earlier exchanges. The two window
+steps both returned Iris, Violet, Cedar, Alder and DONE in order.
+
+The first combined trial passed 83/84 in 185.65 s. The natural edit
+variant passed, but the explicit pause variant at step 20 returned DONE
+on turn eight instead of Alder. A prior question had asked for the Bus
+value without advancing. The final pending item now gets its own reminder
+that a lookup does not deliver the scheduled value. The fixture checks
+that the reminder appears only at the last pending value and that the
+end message follows a matching reply.
+The final combined run passed all 84 comparisons in 167.26 s with
+zero tool calls. At both window steps the explicit pause, side question
+and natural edit variants returned Alder on turn eight and DONE on
+turn nine. This covers the scripted English sequences on one model.
+
+### Moving, inserting and restoring items
+
+The opt-in context plugin reconstructs pending, cancelled and answered
+items from visible history for each request. Cancelled entries retain
+their position and value. Moving an entry resolves its destination
+after removal. A new label becomes available to subsequent edits and
+lookups, including changes in the same message. Invalid edits discard
+the proposed next-value hint. No stored list or earlier reply changes.
+
+The offline tests cover both move directions, insertions, restoring
+an edited item, duplicate labels, missing or inactive targets, and
+English, Traditional Chinese and Simplified Chinese commands. The
+`live_card_reorder_insert_restore` probe places 100 exchanges before
+11 turns at each window step. It moves Stage forward, inserts Pass,
+restores Desk after Stage was answered, changes Pass and moves Bus.
+The focused English Qwen4 trial passed 22/22 in 39.07 s. The sequence
+returned Iris, Cedar, Elm, Coral, Birch, Violet and DONE at both steps.
+The combined repeat passed all 106 comparisons across seven English
+probes in 209.55 s. Each turn used one model request and zero tools.
+Chinese commands were checked offline. The tests cover relative placement
+within the pending list and leave completed entries untouched.
+
+### Reordered sequences after restart and compaction
+
+The context plugin checks the complete sequence after saved task
+reminders and before automatic compaction. It carries a verified next
+value or a single literal end marker on the current request. Generic
+reply counts still use the trimmed history. No new state is persisted.
+
+The offline test writes 100 exchanges and the first six scripted turns
+to the session log. It forks after the fourth scripted turn, before
+the main session restores Desk and changes Pass. A fresh kernel opens
+the same storage with `max_items = 1`. Only the current command survives
+outside the system messages. The compacted variant also checks for an
+actual summary and supplies stale values in its mock summary. The test
+checks the original logged inputs, the resumed replies and zero tool
+calls on both branches.
+
+The first live attempt passed the window-only checks but the summary
+hit the probe's 512-token output cap. The summary assertion failed.
+With a 2,048-token cap only in the compaction probe, the expanded
+Strata Qwen4 run passed 12/12 in 49.34 s. In both modes the main session
+returned Elm, Coral, Birch, Violet and DONE. The earlier fork returned
+Opal. These probes restart the RAH kernel and reopen persisted sessions
+in the test process. They do not restart the inference server.
+
+A shorter reminder passed the restart test but missed two of the 106
+existing comparisons. At step 40 a side question was followed by DONE
+and Birch instead of Alder and DONE. Restoring the item-by-item check
+while retaining the verified value across compaction passed all 118
+comparisons in 240.14 s. The final run checked both the original log
+prefix and the unmodified user commands and answers after restart.
+
+### Default settings review
+
+On 2026-12-15 we ran the same three 100-turn probes at steps 40 and
+20 on local Strata Qwen4. The first pass omitted `continuation_hint`.
+The second enabled it. Each probe checks the starting reply, a control
+question on a fork, and three continuations per step.
+
+| Command | Default | Hint enabled |
+| --- | --- | --- |
+| `next` | 6/10 | 10/10 |
+| `go on` | 6/10 | 10/10 |
+| `Please continue` | 1/5 at step 40. Step 20 stopped on two requests and a tool result. | 10/10 |
+
+The default run failed all three strict probes. Failures included a
+stale value, an extra word and early completion. The enabled pass used
+one request and zero tools per turn. The incomplete default run does
+not support a timing comparison. All three probes use the same ordered
+task and model. They do not measure performance on open-ended coding,
+writing or ordinary tool use.
+
+Keep both experimental reminders off by default. Offer the conversational
+hint for ordered tasks without a saved list. It also affects tool exposure
+and reply formatting, and changes the prompt prefix on later turns.
+Fenced examples exposed a false match during this review, so the detector
+now skips fenced code when reading tool and format instructions.
+After that fix the enabled repeat scored 29/30. At step 20 `next`
+returned Brindleford instead of Willowmere, then Foxglove and DONE
+in order. The strict `live_card_continuation` test failed. Neither
+`go on` nor `Please continue` had a mismatch. The probes contain no
+fenced code and do not establish the cause of the variation.
+
+Keep To-do optional with `auto_update` enabled when mounted. Its ordinary
+mode allows the user to request a list replacement on the next turn.
+The stricter `sequence_reminder` conflicts with that workflow. Offline
+tests cover omitted and explicitly disabled settings. The shared rejection
+of unsolicited calls on answer-only requests stays unconditional.
+
+### Repeated name changes in long conversations
+
+The step 20 failure in the default settings review retained both names
+in user history. The direct control question returned Willowmere, but
+the standalone follow-up returned Brindleford. The conversational
+plan described the fields in prose, so it had no explicit label/value
+list to reconstruct.
+
+For a visible ordered plain-text plan, the opt-in context plugin now
+checks user messages between the plan and its quoted start command.
+It looks for two explicit renames of the same multi-word subject. It
+can also match a field ending in “name” when at least two preceding
+words match the subject. The hint quotes only the newest value as
+reference data and leaves the original history unchanged. Ambiguous
+later mentions, conflicting subjects, fenced examples, earlier answers
+and missing plans are covered by offline tests.
+
+The step 20 branch fixture starts with 100 exchanges. It checks that
+the main request carries Willowmere while a later rename on the fork
+supplies Stonebridge there. Both exclude Brindleford from the new hint.
+The live probes keep the original user prompts and strict output checks.
+They also check for the update on the network turn and its absence on
+the two subsequent turns.
+
+The first rename trial passed 30/30 in 73.57 s. With stronger ambiguity
+checks the next run passed 30/30 in 73.43 s. An unchanged repeat scored
+29/30 in 92.09 s. The network name stayed correct, but the first locker
+reply at step 40 was P-762 instead of H-319. The start command precedes
+the first follow-up.
+
+The start command now also checks repeated first-field updates in the
+form “Its new field is value”. The preceding sentence must refer to
+the same object with the same qualifier on both updates. Conflicting
+objects, cancellations and unsupported values suppress the hint.
+The live probe checks that the current request cites H-319 and that
+the session log retains the original start command.
+With both checks enabled, two runs of the same final executable passed
+30/30 each in 101.00 s and 83.80 s. All 60 requests offered no tools.
+This tests one English task on one model at two history window steps.
+
+### Chinese and mixed-language corrections
+
+The opt-in history reminder recognizes Traditional and Simplified Chinese
+order instructions and repeated corrections of a first identifier and
+a named field. It uses the subject spelling from the conversation and
+preserves the case of the replacement. A different subject, a question,
+a cancellation or an ambiguous newer value can suppress the reminder.
+It does not infer translations or use model output as correction data.
+
+The offline fixture and `live_card_chinese_corrections` run after 100
+exchanges at window steps 40 and 20. Each variant corrects the identifier
+and name, then renames an unrelated group. The second variant switches
+from an English rename to a Simplified Chinese one for the same subject.
+Both use `go on` and `下一步`. The probe checks the actual history cut,
+new values in the current request, absence of the superseded values
+from the hint, exact replies, a single request per turn and zero tools.
+The first Strata Qwen4 run passed 16/16 in 47.54 s.
+After adding ambiguity checks, the combined run passed 46/46 in
+224.62 s, including the same 16 comparisons and 30 English regression
+checks. Both window steps returned R-82, 青杉, 南門 and DONE for the
+Traditional Chinese list and R-82, Bluebird, 南门 and DONE for the mixed
+list. These examples retain the same subject across corrections.
+
+### Equivalent field names
+
+The reminder now compares complete labels against six groups of
+[equivalent spellings](../CONFIGURATION.md#short-continuation-requests).
+It keeps the original plan label and replacement value. The same groups
+apply when checking for later cancellations. Duplicate fields within a
+group suppress the affected reminder. Tests also distinguish the lab
+from its manager and the guest network from the employee network.
+
+The third Chinese fixture starts with 樣本編號 and 專案團隊名稱,
+corrects 样本号码, and switches from an English project team rename
+to 项目团队名字改为 Bluebird. The expected replies at both window
+steps are R-82, Bluebird, 南門 and DONE.
+The combined Strata Qwen4 run passed 54/54 in 163.04 s with zero tool
+calls, including eight checks for equivalent names, sixteen earlier
+Chinese and mixed-language checks and thirty English checks.
+
 ## Branch switching regression
 
 During the full Edge suite the edit after regeneration timed out. The

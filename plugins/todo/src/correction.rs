@@ -194,7 +194,7 @@ pub(super) fn requested(input: &str, saved: &TaskState) -> bool {
     references_plan(&lower, saved)
 }
 
-fn edit_cue(lower: &str) -> bool {
+pub(super) fn edit_cue(lower: &str) -> bool {
     lower.split_whitespace().any(|word| {
         matches!(
             word,

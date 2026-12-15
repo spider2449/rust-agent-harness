@@ -10,10 +10,50 @@ use rah_api::{
     sandbox::SANDBOX,
     session::{SESSION, rebuild_context},
     storage::STORAGE,
+    tools::ToolInvoker,
 };
 use rah_cli::PluginSpec;
 use rah_protocol::{ContextItem, ModelRequest};
 use serde_json::json;
+
+#[tokio::test]
+async fn named_tool_restriction_is_checked_before_summarizing_old_turns() {
+    let dir = TempDir::new("compact-no-tools");
+    let mut distribution = headless(&dir);
+    assert!(distribution.set_config("context-default", "continuation_hint", json!(true)));
+    distribution.plugin.push(PluginSpec {
+        kind: "context-compact".into(),
+        id: None,
+        config: json!({"trigger_chars": 600, "keep_chars": 30}),
+        bind: Default::default(),
+    });
+    let kernel = kernel(&distribution).await;
+    let handle = kernel.handle();
+    let user = |text: &str| ContextItem::User { text: text.into() };
+    let answer = |text: &str| ContextItem::Assistant { text: text.into() };
+    let mut items = vec![user("製作報表時，請不要使用任何工具。"), answer("OK")];
+    for i in 0..100 {
+        items.extend([user(&format!("Update {i}")), answer("Recorded.")]);
+    }
+    items.extend([user("開始製作報表"), answer("First"), user("請繼續。")]);
+    let tools = ToolInvoker::new(handle.clone()).definitions();
+    assert!(!tools.is_empty());
+    for restricted in [true, false] {
+        let shaped = handle
+            .waterfall::<ModelBeforeRequest>(ModelRequest {
+                items: items.clone(),
+                tools: tools.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(shaped.items.iter().any(|item| matches!(item, ContextItem::System { text } if text.starts_with("Summary of the "))));
+        assert!(!shaped.items.contains(&items[0]));
+        assert_eq!(shaped.tools.is_empty(), restricted);
+        items.extend([answer("Second"), user("Check an unrelated file.")]);
+    }
+    kernel.shutdown().await.unwrap();
+}
 
 #[tokio::test]
 async fn long_sessions_are_summarized_before_the_window_applies() {

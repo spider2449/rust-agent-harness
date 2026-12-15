@@ -41,6 +41,23 @@ fn sequence_checks_cleaned_text_and_protects_each_terminal_position() {
 }
 
 #[test]
+fn current_value_preserves_literal_values_and_skips_unlabelled_text() {
+    assert_eq!(current_value("Time: 12:30"), Some("12:30"));
+    assert_eq!(current_value("入口：紫藤。"), Some("紫藤。"));
+    assert_eq!(current_value("Code: A:B!"), Some("A:B!"));
+    for item in [
+        "12:30",
+        "https://example.org",
+        r"C:\data",
+        "unlabelled",
+        "Key: ",
+        ": empty",
+    ] {
+        assert_eq!(current_value(item), None, "{item}");
+    }
+}
+
+#[test]
 fn answer_warning_requires_a_unique_other_value_and_one_completed_item() {
     let before = [
         item("Locker: K-418", Status::Completed),
@@ -186,6 +203,82 @@ async fn current_decisions_replace_old_values_and_cancellations_do_not_count_as_
     kernel.shutdown().await.unwrap();
 }
 
+#[test]
+fn go_on_is_a_standalone_continuation() {
+    for input in [
+        " Go On! ",
+        "Please go on.",
+        "PLEASE CONTINUE!",
+        "請繼續。",
+        "请继续",
+    ] {
+        assert!(is_continuation(input));
+    }
+    for input in [
+        "go on?",
+        "go on with another task",
+        "don't go on",
+        "go online",
+    ] {
+        assert!(!is_continuation(input));
+    }
+}
+
+#[test]
+fn finished_pair_only_quotes_simple_completed_items() {
+    assert_eq!(
+        finished_pair("In order. Gate: A-7 is DONE. Wait for next."),
+        Some("Gate: A-7")
+    );
+    assert_eq!(finished_pair("入口：南門已完成。"), Some("入口：南門"));
+    for text in [
+        "Gate: A-7 is pending.",
+        "Gate: A-7 is done?",
+        "Gate: A-7, Desk: B is done.",
+        "Desk: B: C is done.",
+        "Work is done.",
+    ] {
+        assert_eq!(finished_pair(text), None);
+    }
+}
+
+#[tokio::test]
+async fn planning_reminder_requires_an_explicit_final_wait_instruction() {
+    let kernel = Kernel::new();
+    mount_todo(&kernel).await;
+    let tools = ToolInvoker::new(kernel.handle()).definitions();
+    for (input, wait) in [
+        ("Set up the list. Wait for next.", true),
+        (
+            "Change Entrance to Foxglove on the list. Please wait for my next command!",
+            true,
+        ),
+        ("先更新清單。請等待下一步。", true),
+        ("按顺序记录。等我说下一步！", true),
+        ("Run the build. Wait for next.", false),
+        ("Don't wait for next.", false),
+        ("Should I wait for next?", false),
+        ("Wait for next. Actually, start now.", false),
+        ("next", false),
+        ("下一步", false),
+    ] {
+        for enabled in [true, false] {
+            let mut request = ModelRequest {
+                tools: tools.clone(),
+                items: vec![ContextItem::User { text: input.into() }],
+                ..Default::default()
+            };
+            remind_on_resume(&mut request, enabled);
+            let ContextItem::User { text } = &request.items[0] else {
+                unreachable!()
+            };
+            assert_eq!(text.ends_with(WAIT_FOR_NEXT), wait && enabled, "{input}");
+            assert!(text.starts_with(input));
+        }
+    }
+    kernel.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn resume_needs_a_nonempty_successful_write_and_an_offered_reader() {
     let kernel = Kernel::new();
@@ -219,6 +312,37 @@ async fn resume_needs_a_nonempty_successful_write_and_an_offered_reader() {
     remind_on_resume(&mut shaped, false);
     assert_eq!(shaped.items[3], user(&format!("繼續{RESUME}]")));
     assert_eq!(&shaped.items[..3], &request.items[..3]);
+    let mut edit = request.clone();
+    edit.items[1] = write(
+        json!({"todos":[{"content":"Entrance: Hawthorn","status":"pending"},
+        {"content":"Parking: Maple","status":"pending"}]}),
+    );
+    for (prompt, enabled, remind) in [
+        ("Change Entrance to Foxglove.", true, true),
+        ("取消 Parking", true, true),
+        ("Change Entrance to Foxglove.", false, false),
+        ("Don't change Entrance.", true, false),
+        ("Change the stylesheet.", true, false),
+    ] {
+        edit.items[3] = user(prompt);
+        let mut shaped = edit.clone();
+        remind_on_resume(&mut shaped, enabled);
+        let ContextItem::User { text } = &shaped.items[3] else {
+            unreachable!()
+        };
+        assert_eq!(text.contains("The list has 2 items"), remind);
+        assert!(!text.contains("Hawthorn"));
+    }
+    edit.items[3] = user("Change Entrance to Foxglove.");
+    for error in [false, true] {
+        let mut attempted = edit.clone();
+        attempted
+            .items
+            .extend([write(state.clone()), result(error)]);
+        let original = attempted.clone();
+        remind_on_resume(&mut attempted, true);
+        assert_eq!(attempted, original);
+    }
     for suffix in [
         vec![user("continue writing")],
         vec![write(state.clone()), result(true), user("next")],
@@ -497,6 +621,81 @@ fn result(turn: &RequestId, call_id: &str, is_error: bool, effect: ToolEffect) -
         },
         effect,
     }
+}
+
+#[test]
+fn rejected_progress_requires_a_matching_answer_and_completed_turn() {
+    let seed = RequestId::new();
+    let turn = RequestId::new();
+    let replay = |reply: &str, failed: bool, tail: Vec<SessionEntry>| {
+        let mut entries = vec![
+            write_call(&seed, "a", "Badge: Saffron"),
+            result(&seed, "a", false, ToolEffect::None),
+            SessionEntry::TurnStarted {
+                turn: turn.clone(),
+                input: "next".into(),
+            },
+            write_call(&turn, "a", "Renamed badge"),
+            result(&turn, "a", true, ToolEffect::None),
+            SessionEntry::AssistantMessage {
+                turn: turn.clone(),
+                text: reply.into(),
+            },
+        ];
+        entries.push(if failed {
+            SessionEntry::TurnFailed {
+                turn: turn.clone(),
+                message: "cancelled".into(),
+            }
+        } else {
+            SessionEntry::TurnCompleted { turn: turn.clone() }
+        });
+        let records = entries
+            .into_iter()
+            .chain(tail)
+            .enumerate()
+            .map(|(i, entry)| SessionRecord {
+                seq: i as u64 + 1,
+                entry,
+            });
+        Lists::replay(records, false, true)
+    };
+    assert!(!replay("Saffron", true, vec![]).unsaved_answer);
+    for reply in [
+        "",
+        "Norcott",
+        "Progress was not saved.",
+        "Please check Saffron.",
+    ] {
+        assert!(!replay(reply, false, vec![]).unsaved_answer, "{reply}");
+    }
+    for reply in ["Badge: Saffron", "**Saffron**.", "Saffron"] {
+        assert!(replay(reply, false, vec![]).unsaved_answer, "{reply}");
+    }
+    let edit = RequestId::new();
+    let save = |status: &str| {
+        let mut call = write_call(&edit, "a", "Badge: Saffron");
+        if let SessionEntry::ToolCall { arguments, .. } = &mut call {
+            arguments["todos"][0]["status"] = json!(status);
+            arguments["todos"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"content":"Shuttle: Norcott","status":"pending"}));
+        }
+        vec![
+            SessionEntry::TurnStarted {
+                turn: edit.clone(),
+                input: "Update the plan".into(),
+            },
+            call,
+            result(&edit, "a", false, ToolEffect::None),
+            SessionEntry::TurnCompleted { turn: edit.clone() },
+        ]
+    };
+    assert!(replay("Saffron", false, save("pending")).unsaved_answer);
+    let completed = replay("Saffron", false, save("completed"));
+    assert!(!completed.unsaved_answer);
+    assert_eq!(completed.state.todos[0].status, Status::Completed);
 }
 
 #[test]
