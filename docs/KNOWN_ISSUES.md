@@ -99,6 +99,28 @@ one live trial proposed a progress update that differed from the expected
 list. The revised reminder passed one rerun. A rejected write preserves
 the previous list, but the model may still fail to advance.
 
+In the [eight-card trials](plans/2026-12-14-review-reliability.md#eight-cards-across-three-restarts)
+on 2026-12-15, three live variants failed strict checks. In one, Qwen4
+claimed that a rejected write had succeeded. In another it completed
+Wi-Fi but returned the entrance value. The To-do view and `todo.read`
+now [warn about a reply matching another item](CONFIGURATION.md#saved-task-state)
+when the value is unambiguous. Free-form replies and answers unrelated
+to any saved value can still go undetected. Protected updates now retain
+omitted goals and decisions. A supplied replacement can still contain
+stale details. In the [separate-status rerun](plans/2026-12-14-review-reliability.md#retaining-the-goal-and-decisions-on-progress-writes)
+Qwen4 replied READY to the second correction without calling a tool, so
+the old entrance and parking status persisted. Automatic tracking now
+[warns about some unsaved corrections](CONFIGURATION.md#saved-task-state).
+It cannot detect every phrasing or check the meaning of a replacement.
+Check both the reply and the To-do view before continuing.
+
+Protected continuations now [pause on detected missing edits](plans/2026-12-14-review-reliability.md#pausing-after-a-missed-edit).
+In the [eight-card rerun](plans/2026-12-14-review-reliability.md#eight-card-rerun-with-the-pause-enabled)
+all five continuations preserved the list, including one rejected write.
+The strict test still failed because the model gave the wrong answer and
+missed the correction. Review the saved list before confirming it,
+especially for ambiguous labels or corrections expressed in free text.
+
 ## Local Qwen4 sometimes adds explanations or formatting to short answers
 
 On 2026-12-14 the opt-in [history recall test](plans/2026-12-14-review-reliability.md#recall-at-the-first-history-cut)

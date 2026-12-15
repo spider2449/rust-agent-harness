@@ -41,6 +41,51 @@ fn sequence_checks_cleaned_text_and_protects_each_terminal_position() {
 }
 
 #[test]
+fn answer_warning_requires_a_unique_other_value_and_one_completed_item() {
+    let before = [
+        item("Locker: K-418", Status::Completed),
+        item("Wi-Fi: Willowmere", Status::InProgress),
+        item("入口：紫藤", Status::Pending),
+        item("Desk: Hawthorn", Status::Pending),
+    ];
+    let mut after = before.clone();
+    after[1].status = Status::Completed;
+    for (reply, other) in [
+        ("K-418", 1),
+        ("「紫藤」。", 3),
+        ("入口：紫藤", 3),
+        ("**Hawthorn**.", 4),
+        ("Desk: Hawthorn!", 4),
+    ] {
+        let warning = answer_mismatch(&before, &after, reply).unwrap();
+        assert!(warning.contains(&format!(
+            "Item 2 was marked completed, but the reply matches item {other}"
+        )));
+        assert!(!warning.contains(reply));
+    }
+    for reply in [
+        "Willowmere",
+        "**Willowmere**.",
+        "Wi-Fi: Willowmere",
+        "The next item is Hawthorn.",
+        "Unknown",
+        "DONE",
+        "Willowmere and Hawthorn",
+        "",
+    ] {
+        assert_eq!(answer_mismatch(&before, &after, reply), None, "{reply}");
+    }
+    assert_eq!(answer_mismatch(&before, &before, "Hawthorn"), None);
+    let mut multiple = after.clone();
+    multiple[2].status = Status::Completed;
+    assert_eq!(answer_mismatch(&before, &multiple, "Hawthorn"), None);
+    let mut duplicate = before.clone();
+    duplicate[0].content = "Locker: Hawthorn".into();
+    after[0] = duplicate[0].clone();
+    assert_eq!(answer_mismatch(&duplicate, &after, "Hawthorn"), None);
+}
+
+#[test]
 fn sequence_finishes_the_active_step_before_later_pending_work() {
     let saved = [
         item("Skipped", Status::Cancelled),
@@ -452,6 +497,156 @@ fn result(turn: &RequestId, call_id: &str, is_error: bool, effect: ToolEffect) -
         },
         effect,
     }
+}
+
+#[test]
+fn missed_edits_require_the_requested_values_and_cancellation() {
+    let mut saved = TaskState {
+        todos: vec![
+            item("Entrance: Hawthorn", Status::Pending),
+            item("Parking: Maple", Status::Pending),
+            item("Badge: Saffron", Status::Pending),
+        ],
+        ..Default::default()
+    };
+    let mut edits = correction::Edits::for_request(
+        "Change Entrance again to Foxglove and cancel Parking. Keep all cards in order.",
+        &saved,
+    )
+    .unwrap();
+    for (index, change, unresolved) in [
+        (2, item("Badge: Blue", Status::Pending), true),
+        (0, item("Entrance: Juniper", Status::Pending), true),
+        (1, item("Parking: Maple", Status::Completed), true),
+        (1, item("Parking: Maple", Status::Cancelled), true),
+        (0, item("Entrance: Foxglove", Status::Pending), false),
+    ] {
+        let before = saved.clone();
+        saved.todos[index] = change;
+        edits.saved(&before, &saved);
+        assert_eq!(edits.unresolved(), unresolved);
+    }
+    assert!(correction::confirms("Keep the saved plan."));
+    assert!(!correction::confirms("Should I keep the saved plan?"));
+}
+
+#[test]
+fn only_completed_acknowledged_corrections_to_a_saved_plan_raise_a_warning() {
+    let original = RequestId::new();
+    let turn = RequestId::new();
+    let detect = |input: &str,
+                  reply: &str,
+                  write: Option<(&str, bool, ToolEffect)>,
+                  completed: bool,
+                  enabled: bool| {
+        let mut entries = vec![
+            write_call(&original, "a", "Entrance: Hawthorn"),
+            result(&original, "a", false, ToolEffect::None),
+            SessionEntry::TurnStarted {
+                turn: turn.clone(),
+                input: input.into(),
+            },
+        ];
+        if let Some((content, error, effect)) = write {
+            entries.push(write_call(&turn, "b", content));
+            entries.push(result(&turn, "b", error, effect));
+        }
+        entries.push(SessionEntry::AssistantMessage {
+            turn: turn.clone(),
+            text: reply.into(),
+        });
+        entries.push(if completed {
+            SessionEntry::TurnCompleted { turn: turn.clone() }
+        } else {
+            SessionEntry::TurnFailed {
+                turn: turn.clone(),
+                message: "cancelled".into(),
+            }
+        });
+        let records = entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, entry)| SessionRecord {
+                seq: i as u64 + 1,
+                entry,
+            });
+        Lists::replay(records, false, enabled).unsaved
+    };
+    let edit = "Change Entrance again to Foxglove and cancel Parking.";
+    for (input, reply) in [
+        (edit, "**READY**"),
+        ("請把 Entrance 改成 Foxglove", "已更新。"),
+        ("取消待办清单中的入口", "好的"),
+    ] {
+        assert!(detect(input, reply, None, true, true));
+    }
+    for (input, reply) in [
+        ("Thanks", "OK"),
+        ("next", "DONE"),
+        ("Update the stylesheet.", "Done."),
+        ("Update the planet texture.", "Done."),
+        ("Change entrances in the game.", "Done."),
+        ("Did you change Entrance?", "Ready"),
+        ("Don't change Entrance.", "OK"),
+        (edit, "I couldn't save the change."),
+        (edit, "Which entrance?"),
+    ] {
+        assert!(!detect(input, reply, None, true, true), "{input}");
+    }
+    assert!(!detect(edit, "READY", None, false, true));
+    assert!(!detect(edit, "READY", None, true, false));
+    for (content, error, effect, warning) in [
+        ("Entrance: Hawthorn", false, ToolEffect::None, true),
+        ("Entrance: Foxglove", true, ToolEffect::None, true),
+        ("Entrance: Foxglove", false, ToolEffect::Uncertain, true),
+        ("Entrance: Foxglove", false, ToolEffect::None, false),
+    ] {
+        assert_eq!(
+            detect(edit, "Updated.", Some((content, error, effect)), true, true),
+            warning
+        );
+    }
+}
+
+#[test]
+fn continuation_retains_only_missing_fields_and_validates_replayed_values() {
+    let saved = parse_write(json!({
+        "goal":"Answer one card at a time", "decisions":["Use plain text", "Stop at DONE"],
+        "todos":[{"content":"Entrance", "status":"pending"}]
+    }))
+    .unwrap();
+    let update = |input: Value, prior: &TaskState| {
+        let proposed = parse_write(input.clone()).unwrap();
+        let output = staged_reply(&proposed, prior);
+        parse_logged_write(input, &output).unwrap()
+    };
+    let revised = update(
+        json!({"goal":"Answer in order", "todos":saved.todos}),
+        &saved,
+    );
+    assert_eq!(revised.goal.as_deref(), Some("Answer in order"));
+    assert_eq!(revised.decisions, saved.decisions);
+    let changed = update(
+        json!({"decisions":["Return JSON"], "todos":saved.todos}),
+        &revised,
+    );
+    assert_eq!(changed.goal, revised.goal);
+    assert_eq!(changed.decisions, ["Return JSON"]);
+    let input = json!({"todos":saved.todos});
+    assert_eq!(update(input.clone(), &changed), changed);
+
+    // Existing logs without retention metadata preserve replacement semantics.
+    let mut legacy = text("saved".into());
+    legacy
+        .content
+        .insert(0, ToolContent::Json(json!({"todo_commit":"after_reply"})));
+    let restored = parse_logged_write(input.clone(), &legacy).unwrap();
+    assert!(restored.goal.is_none() && restored.decisions.is_empty());
+    let mut invalid = legacy;
+    invalid.content[0] = ToolContent::Json(json!({
+        "todo_commit":"after_reply", "retained_goal":"x".repeat(MAX_ITEM_CHARS + 1)
+    }));
+    assert!(parse_logged_write(input, &invalid).is_err());
 }
 
 #[test]

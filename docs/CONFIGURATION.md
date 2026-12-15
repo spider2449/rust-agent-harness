@@ -573,8 +573,22 @@ should skip unchanged plans, casual chat and unrelated questions. Each
 write is a normal model tool call subject to policy. A model may miss a
 change, so check the To-do view before relying on a saved plan.
 
+With automatic updates, **Possible unsaved correction** in the To-do view
+or `todo.read` means a completed turn appeared to acknowledge an edit
+that the saved plan may be missing. Check the list and restate the
+missing edits. RAH does not retry writes. If you have reviewed the list
+and want to keep it as shown, send `Keep the saved plan`, `保留原計畫` or
+`保留原计划` as a separate message. The warning clears when that turn
+completes. A model reply alone cannot confirm this choice.
+
+This check uses the session log and common English and Chinese phrases.
+It looks for an edit mentioning the plan or a saved item label, followed
+by a reply such as READY or 已更新. It can miss paraphrases or flag a
+request that intentionally left the list unchanged. A changed list does
+not guarantee the edit was applied correctly.
+
 Set `auto_update = false` in the `todo` plugin configuration to omit those
-instructions. The tools, view and short continuation reminder remain
+instructions and warnings. The tools, view and short continuation reminder remain
 available. This setting does not block model-initiated tool calls.
 
 For example, a complete `todo.write` input can look like this.
@@ -591,7 +605,7 @@ For example, a complete `todo.write` input can look like this.
 }
 ```
 
-Each write replaces the entire state. Omit superseded decisions. Send
+Ordinary writes replace the entire state. Omit superseded decisions. Send
 `{"todos":[]}` alone to clear it. The goal and up to 12 decisions are
 optional. Each text field holds up to 300 characters. The list holds up to
 50 steps, including `in_progress` steps. Cancelled items stay visible and
@@ -627,6 +641,24 @@ to completed. This limit applies across all writes in the turn. To change
 the list, cancel or reopen work, or complete several steps at once, ask
 explicitly in a separate message.
 
+An unresolved correction pauses these continuations across restarts.
+The plugin rejects progress writes even if the model skipped `todo.read`.
+When the model reads the list on a paused continuation, the request
+includes the warning in place of the stale list and asks for clarification.
+The To-do view and explicit list queries still show the saved items.
+For simple labelled edits such as `Change Entrance to Foxglove and cancel
+Parking`, both changes must appear in the saved list. Updating an unrelated
+step does not resolve them. More complex wording can require manual
+confirmation. This guard controls To-do progress only. It cannot prevent
+the model from repeating a value it already saw.
+
+On a protected continuation, omitting `goal` keeps the saved goal. Omitting
+`decisions` or sending an empty array keeps the saved decisions. A supplied
+goal or nonempty decisions array replaces that field in full. Include all
+decisions that still apply. To remove a goal or clear decisions, request
+that edit explicitly. Ordinary writes and older log entries keep their
+original replacement behavior.
+
 The plugin checks the logged call and latest user input in its turn. A
 rejected write leaves the list unchanged. The model can read the list and
 submit a corrected update in the same turn. The check requires a session
@@ -640,6 +672,19 @@ same turn as completed. Failure, cancellation or an interrupted log leaves
 the previous step available on the next request. This rule also applies
 when reopening or forking the session. Explicit edits still take effect
 immediately. No external action is undone or retried.
+
+For ordered items written as `Label: Value` or `標籤：值`, **Possible answer
+mismatch** means the reply matches the value of a different item. For
+example, if item 2 was marked completed but the model returned item 4's
+value, the To-do view and `todo.read` identify both positions. Check the
+transcript and explicitly reopen the item if needed. The warning does
+not change progress or run another tool.
+
+This check uses the last nonempty assistant message after a protected
+write in a completed turn. It recognizes a value alone or with its label,
+ignoring common surrounding quotes, Markdown emphasis and final punctuation.
+It skips ambiguous values, unmatched answers and free-form explanations.
+The warning survives restart and clears when the saved plan changes.
 
 Completion confirms that RAH saved a reply. A disconnected client might
 miss that reply. Check the transcript before requesting another step.

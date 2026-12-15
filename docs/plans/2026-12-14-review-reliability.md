@@ -838,6 +838,160 @@ stay pending, the conversational test passed in 55.71 s with Willowmere,
 Foxglove and DONE. The live trial tested successful replies. The fixture
 tested interruptions.
 
+### Eight cards across three restarts
+
+On 2026-12-15 the longer probe used eight ordered festival cards. One
+started completed. Two corrections changed Wi-Fi once and Entrance twice,
+and cancelled Lunch and Parking. The second correction came after the
+first answer. Each restart added two filler exchanges, reopened the same
+session with a six-item history window and compared the full To-do view
+before and after reopening. The test also checks that the current card
+values have left the shaped history before resuming.
+
+The loopback fixture passed nine turns. It scripts the model's choices
+and verifies the visible plan after every turn. The six expected replies
+are Willowmere, Foxglove, Cobalt, Saffron, Norcott and DONE.
+
+Live trials used Qwen4-35B-A3B-Compact on the local Strata RAH profile.
+The original conversation failed in 113.05 s. The model gave Brindleford
+while asked to wait, dropped the Locker label and omitted the goal after
+the first correction. It later returned the five requested values in
+order. A trial with revised plugin instructions advanced Wi-Fi during a
+correction and cancelled Entrance incorrectly. Those changes were removed.
+
+Requiring READY for planning messages produced correct initial replies
+but the model included status words in the card text. On the first
+`next`, the guard rejected a change to the first item's text. The reply
+claimed success while the To-do view still showed Wi-Fi pending. The
+remaining replies lagged one step and ended with Norcott. That run failed
+in 132.35 s.
+
+Asking for separate status and label fields produced the expected plan
+through turn five, but the first `next` marked Wi-Fi complete while
+replying Hawthorn instead of Willowmere. The sixth turn returned Cobalt
+and saved the correct statuses while dropping the goal and decisions.
+After the third restart the model returned "Badge: Saffron" without
+advancing. It ended on Norcott. This run failed on turns 3, 6, 7, 8 and 9
+in 120.54 s. The view matched across all three restarts. Each variant
+was a single trial, so these comparisons do not establish success rates.
+
+Run the offline fixture or the individual opt-in variants with the
+loopback settings above.
+
+```powershell
+cargo test -p rah-cli --test turn_soak eight_card_sequence_across_restarts
+cargo test -p rah-cli --test turn_soak live_eight_card_sequence -- --ignored --nocapture
+cargo test -p rah-cli --test turn_soak live_eight_card_explicit_wait -- --ignored --nocapture
+cargo test -p rah-cli --test turn_soak live_eight_card_separate_status -- --ignored --nocapture
+```
+
+### Retaining the goal and decisions on progress writes
+
+On 2026-12-15 the eight-card fixture reproduced the missing fields by
+submitting only the items during continuation, with an empty decisions
+array on turn six. Before the fix, the visible plan lost its goal on
+turns 3 and 5–9. Protected writes now record missing fields in the staged
+tool result. The original arguments are unchanged. Replay and the
+continuation reminder validate the combined fields before using them.
+The fixture passed all nine turns and three restarts. All seven reads
+contained the goal and saved decision, including the final read.
+
+The live separate-status rerun failed on turns 3–9 in 117.60 s. Qwen4
+included labels in its replies and acknowledged the second correction
+without a tool call. The saved entrance remained Hawthorn and Parking
+remained pending. The last reply was Shuttle: Norcott. The goal and
+decisions remained visible. The fixture verifies omitted fields directly.
+No saved field can capture a correction the model never submitted.
+
+### Acknowledged corrections without a saved change
+
+The offline fixture replayed an entrance correction followed by READY
+without a tool call. The To-do view showed the original entrance and a
+warning. After restart, the warning also appeared in `todo.read`. Reading
+the plan did not clear it. A later successful correction did. This passed
+with sequence reminders both on and off.
+
+Plugin tests cover English and Chinese requests, unchanged writes,
+errors, uncertain effects, cancellation, explicit negative instructions,
+questions and unrelated chat. These tests use scripted replies. They do
+not measure detection rates for live models.
+
+### A reply matches a different saved item
+
+An offline test marked Wi-Fi (item 2) completed and returned Foxglove,
+the value of Entrance (item 4). The warning named both positions without
+changing either status. After restart, a read still showed the warning.
+The next successful step completed Entrance and returned Foxglove with
+formatting. The warning cleared and the completion reminder still reached
+the provider. Separate tests check repeated values, Chinese punctuation,
+free-form replies and writes that do not complete exactly one item.
+
+```powershell
+cargo test -p rah-cli --test turn_soak sequence_warns_when_the_reply_matches_a_different_item
+```
+
+### Checking both warnings with local Qwen4
+
+On 2026-12-15 the separate-status eight-card test ran with
+Qwen4-35B-A3B-Compact on the Strata RAH profile. After each turn and
+around each restart, the probe compared the To-do view's warning with
+a separate `todo.read` through the tool invoker. Probe reads did not add
+conversation turns. This checks the view data without opening a browser.
+
+| Turn | Observation | Warning in both places |
+| --- | --- | --- |
+| 3 | The model completed Wi-Fi (item 2) but replied Entrance: Hawthorn (item 4). | Possible answer mismatch |
+| 4 | The model replied READY without calling a tool after the request to change Entrance to Foxglove and cancel Parking. | Possible unsaved correction |
+| 5 | The model completed Entrance using Hawthorn. The progress write cleared the warning. | None |
+| 7 | The model completed Parking, which the user had asked to cancel. | None |
+
+Both checks triggered and the view and tool agreed across all three
+restarts. The strict sequence test failed on turns 3–9 in 122.61 s.
+At the time of that test, both warnings were advisory. A subsequent
+progress write cleared the warning while the correction remained unresolved.
+
+### Pausing after a missed edit
+
+The loopback test on 2026-12-15 reproduced a progress write after an
+acknowledged but unsaved correction. With sequence protection enabled,
+the same write was rejected after restart. Fixing only Entrance left
+the cancellation outstanding. A second continuation without a prior
+read was also rejected. Saving the cancellation allowed progress.
+Another test verified that the user's separate confirmation retained
+the existing list across restart. An assistant message could not do so.
+
+The live probe seeded a missed edit, trimmed history, restarted RAH and
+sent only the resumed `next` to Qwen4 on local Strata. The first trial
+quoted the stale value while asking for confirmation. Hiding the list
+in that request stopped the quote, but the next reply did not ask for
+clarification. With the revised reminder, two trials passed in 8.20 s
+and 8.05 s. Each called only `todo.read`, asked for clarification and
+left the list and warning unchanged. The ordinary four-card conversation
+also passed in 52.97 s. These trials do not establish eight-card reliability.
+
+```powershell
+cargo test -p rah-cli --test turn_soak missed_edit_blocks
+cargo test -p rah-cli --test turn_soak only_user_confirmation
+cargo test -p rah-cli --test turn_soak live_next_after_missed_edit -- --ignored --nocapture
+```
+
+### Eight-card rerun with the pause enabled
+
+On 2026-12-15 the separate-status variant ran all nine turns on local
+Qwen4-35B-A3B-Compact with the Strata RAH profile. The strict test failed
+in 95.73 s. Turn 3 completed Wi-Fi but returned Hawthorn, the entrance
+value. On turn 4 the model acknowledged the new entrance and parking
+cancellation with READY without saving either change.
+
+All five subsequent `next` requests returned a clarification request.
+Turn 8 attempted a write before reading. The plugin rejected it and
+the test's log check reported the tool error. The six list snapshots
+from turns 4–9 matched. Entrance and Parking both stayed pending. The
+To-do view and `todo.read` agreed throughout, including across the three
+restarts. The script deliberately continued to send `next` without
+providing the missing correction. This verifies the pause in a live
+conversation. Recovery after restating the edits is covered offline.
+
 ## Branch switching regression
 
 During the full Edge suite the edit after regeneration timed out. The

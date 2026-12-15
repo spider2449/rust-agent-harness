@@ -4,7 +4,8 @@
 //!
 //! - `todo.write` replaces the session's list with the items it is sent,
 //!   each with a status (`pending`, `in_progress`, `completed` or `cancelled`).
-//!   Each write replaces the entire list, goal and current decisions.
+//!   Protected continuations keep omitted goals and decisions. Other
+//!   writes replace the entire list, goal and current decisions.
 //! - `todo.read` returns the session's list, for a model whose history no
 //!   longer holds its last `todo.write`.
 //! - The `list` view (ADR 0062) shows the list of the session open in the
@@ -43,6 +44,8 @@ use rah_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+mod correction;
 
 /// The tool that replaces a session's list.
 pub const WRITE_TOOL: &str = "todo.write";
@@ -99,6 +102,7 @@ impl Plugin for TodoPlugin {
         let auto_update = config.auto_update.unwrap_or(true);
         let lists = Arc::new(Lists {
             kernel: scope.kernel(),
+            auto_update,
             protect_sequence: auto_update && config.sequence_reminder,
             instance: scope.id().to_string(),
             known: Mutex::new(HashMap::new()),
@@ -110,9 +114,32 @@ impl Plugin for TodoPlugin {
                 Arc::new(ReadTool(lists.clone())),
             ],
         )?;
-        if lists.protect_sequence {
+        if auto_update {
             let lists = lists.clone();
             scope.on::<SessionAppended>(move |event| {
+                // Refresh from the log after a possible acknowledgement, even
+                // when there was no tool call to invalidate the cached view.
+                let refresh = match &event.entry {
+                    SessionEntry::AssistantMessage { turn, text }
+                        if correction::acknowledges(text) =>
+                    {
+                        Some(turn)
+                    }
+                    SessionEntry::TurnStarted { turn, input }
+                    | SessionEntry::UserMessage { turn, input }
+                        if correction::confirms(input) =>
+                    {
+                        Some(turn)
+                    }
+                    _ => None,
+                };
+                if let Some(turn) = refresh {
+                    Lists::keep(
+                        &mut lists.known(),
+                        &event.session,
+                        Cached::Awaiting(turn.clone()),
+                    );
+                }
                 if let SessionEntry::TurnCompleted { turn }
                 | SessionEntry::TurnFailed { turn, .. } = &event.entry
                 {
@@ -181,13 +208,62 @@ fn first_unfinished(items: &[Item]) -> Option<usize> {
         .position(|item| matches!(item.status, Status::Pending | Status::InProgress))
 }
 
-// Only identify a single unfinished-to-completed transition in an otherwise
-// unchanged list. Never promote model-authored item text to instructions.
-fn annotate_completion(mut before: TaskState, steps: &mut [ContextItem]) -> bool {
-    let Some(index) = first_unfinished(&before.todos) else {
-        return false;
-    };
-    before.todos[index].status = Status::Completed;
+// Identify one completion in an otherwise unchanged ordered list.
+fn completed_item(before: &[Item], after: &[Item]) -> Option<usize> {
+    let completed = first_unfinished(before)?;
+    (after.len() == before.len()
+        && after[completed].status == Status::Completed
+        && after[completed].content == before[completed].content
+        && after[..completed] == before[..completed]
+        && after[completed + 1..] == before[completed + 1..])
+        .then_some(completed)
+}
+
+// Match only a complete saved value or label/value pair. A free-form answer
+// or a value shared by several entries is not evidence of a different item.
+fn answer_mismatch(before: &[Item], after: &[Item], reply: &str) -> Option<String> {
+    let completed = completed_item(before, after)?;
+    let (_, expected) = labeled_value(&before[completed].content)?;
+    let answer = labeled_value(reply);
+    let value = answer.map_or_else(|| plain_value(reply), |(_, value)| value);
+    if value.is_empty() || value.eq_ignore_ascii_case(expected) {
+        return None;
+    }
+    let mut matched = None;
+    for (index, item) in before.iter().enumerate() {
+        if let Some((label, candidate)) = labeled_value(&item.content)
+            && value.eq_ignore_ascii_case(candidate)
+        {
+            if matched.is_some()
+                || answer.is_some_and(|(given, _)| !given.eq_ignore_ascii_case(label))
+            {
+                return None;
+            }
+            matched = Some(index + 1);
+        }
+    }
+    let other = matched?;
+    Some(format!(
+        "Possible answer mismatch. Item {} was marked completed, but the reply matches item {other}. Check the saved list before continuing.",
+        completed + 1
+    ))
+}
+
+fn labeled_value(text: &str) -> Option<(&str, &str)> {
+    let (label, value) = text.split_once([':', '：'])?;
+    let label = plain_value(label);
+    let value = plain_value(value);
+    (!label.is_empty() && !value.is_empty()).then_some((label, value))
+}
+
+fn plain_value(text: &str) -> &str {
+    let wrapper = |c: char| c.is_whitespace() || "*\x60\"'“”「」".contains(c);
+    text.trim_start_matches(wrapper)
+        .trim_end_matches(|c| wrapper(c) || ".!。！".contains(c))
+}
+
+// Never promote model-authored item text to instructions.
+fn annotate_completion(before: TaskState, steps: &mut [ContextItem]) -> bool {
     let [
         ..,
         ContextItem::ToolCall {
@@ -206,9 +282,12 @@ fn annotate_completion(mut before: TaskState, steps: &mut [ContextItem]) -> bool
     if name.as_str() != WRITE_TOOL || call_id != id || output.is_error {
         return false;
     }
-    if !parse_write(arguments.clone()).is_ok_and(|after| after.todos == before.todos) {
+    let Some(index) = parse_write(arguments.clone())
+        .ok()
+        .and_then(|after| completed_item(&before.todos, &after.todos))
+    else {
         return false;
-    }
+    };
     output.content.push(ToolContent::Text(format!(
         "\nNewly completed item for this turn: {}",
         before.todos[index].content
@@ -224,6 +303,32 @@ fn is_continuation(text: &str) -> bool {
     command.eq_ignore_ascii_case("next")
         || command.eq_ignore_ascii_case("continue")
         || matches!(command, "繼續" | "继续" | "下一步")
+}
+
+// Keep the full read in the session and view. On a blocked continuation
+// the model should see the warning without a stale answer to repeat.
+fn pause_on_unsaved_edit(steps: &mut [ContextItem]) -> bool {
+    let mut reads = std::collections::HashSet::new();
+    let mut paused = false;
+    for step in steps {
+        match step {
+            ContextItem::ToolCall { name, call_id, .. } if name.as_str() == READ_TOOL => {
+                reads.insert(call_id.clone());
+            }
+            ContextItem::ToolResult { call_id, output }
+                if reads.remove(call_id) && !output.is_error =>
+            {
+                if matches!(output.content.as_slice(),
+                    [ToolContent::Text(_), ToolContent::Text(note), ..] if note == correction::WARNING)
+                {
+                    output.content.remove(0);
+                    paused = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    paused
 }
 
 fn remind_on_resume(request: &mut ModelRequest, sequence: bool) {
@@ -248,6 +353,15 @@ fn remind_on_resume(request: &mut ModelRequest, sequence: bool) {
     {
         return;
     }
+    if sequence && pause_on_unsaved_edit(steps) {
+        text.push_str(
+            "\n\n[RAH saved task: Pause this sequence. Do not call more tools. \
+            Reply only with this clarification in the user's language: \
+            A correction may be missing from the saved list. Please restate it or reply \
+            'Keep the saved plan' to continue with the existing list.]",
+        );
+        return;
+    }
     // Pair results within each turn, including batches. Never copy model-authored
     // text into the reminder or invoke a tool on the model's behalf.
     // Context omits terminal records. A fresh read is authoritative even if
@@ -263,7 +377,7 @@ fn remind_on_resume(request: &mut ModelRequest, sequence: bool) {
         _ => None,
     });
     let mut answered = false;
-    let mut results = std::collections::HashSet::new();
+    let mut results = HashMap::new();
     for item in history.iter().rev() {
         match item {
             ContextItem::User { .. } => {
@@ -273,20 +387,24 @@ fn remind_on_resume(request: &mut ModelRequest, sequence: bool) {
             ContextItem::Assistant { text } if !text.trim().is_empty() => answered = true,
             ContextItem::ToolResult { call_id, output } if !output.is_error => {
                 if !awaiting_reply(output) || answered {
-                    results.insert(call_id);
+                    results.insert(call_id, output);
                 }
             }
             ContextItem::ToolCall {
                 call_id,
                 name,
                 arguments,
-            } if results.remove(call_id) && name.as_str() == WRITE_TOOL => {
-                if let Ok(state) = parse_write(arguments.clone())
+            } => {
+                let Some(output) = results.remove(call_id) else {
+                    continue;
+                };
+                if name.as_str() != WRITE_TOOL {
+                    continue;
+                }
+                if let Ok(state) = parse_logged_write(arguments.clone(), output)
                     && !state.is_empty()
                 {
-                    if sequence
-                        && read.is_some_and(|actual| *actual != text_output_for_list(&state))
-                    {
+                    if sequence && read.is_some_and(|actual| !shows_list(actual, &state)) {
                         continue;
                     }
                     if sequence {
@@ -318,7 +436,7 @@ fn remind_sequence(text: &mut String, state: TaskState, steps: &mut [ContextItem
         ] = steps
         && name.as_str() == READ_TOOL
         && call_id == id
-        && *output == text_output_for_list(&state)
+        && shows_list(output, &state)
     {
         output.content.push(ToolContent::Text(
             "\nEnd of list. Zero pending or in-progress items. All items are completed or cancelled.".into(),
@@ -469,14 +587,38 @@ fn summary(state: &TaskState) -> String {
 /// The session lists, shared by the tools and the view.
 struct Lists {
     kernel: KernelHandle,
+    auto_update: bool,
     protect_sequence: bool,
     instance: String,
     known: Mutex<HashMap<SessionId, Cached>>,
 }
 
 enum Cached {
-    Saved(TaskState),
+    Saved(Snapshot),
     Awaiting(RequestId),
+}
+
+#[derive(Clone, Default)]
+struct Snapshot {
+    state: TaskState,
+    unsaved: bool,
+    mismatch: Option<String>,
+}
+
+impl Snapshot {
+    fn warning(&self) -> Option<&str> {
+        if self.unsaved {
+            Some(correction::WARNING)
+        } else {
+            self.mismatch.as_deref()
+        }
+    }
+}
+
+enum WriteMode {
+    Immediate,
+    Logged(RequestId),
+    Staged(RequestId, TaskState),
 }
 
 // Persist the commit rule alongside the tool result. Replay must not depend
@@ -484,6 +626,48 @@ enum Cached {
 fn awaiting_reply(output: &ToolOutput) -> bool {
     matches!(output.content.first(), Some(ToolContent::Json(value))
         if value["todo_commit"] == "after_reply")
+}
+
+// Store only the missing fields with the result. The original arguments
+// remain intact, and even a trimmed history can reconstruct this write.
+fn staged_reply(items: &TaskState, saved: &TaskState) -> ToolOutput {
+    let mut marker = json!({"todo_commit":"after_reply"});
+    if items.goal.is_none()
+        && let Some(goal) = &saved.goal
+    {
+        marker["retained_goal"] = json!(goal);
+    }
+    if items.decisions.is_empty() && !saved.decisions.is_empty() {
+        marker["retained_decisions"] = json!(saved.decisions);
+    }
+    ToolOutput {
+        content: vec![
+            ToolContent::Json(marker),
+            ToolContent::Text(listing("To-do list pending reply", items)),
+        ],
+        is_error: false,
+    }
+}
+
+fn parse_logged_write(mut input: Value, output: &ToolOutput) -> Result<TaskState, String> {
+    if awaiting_reply(output)
+        && let Some(ToolContent::Json(marker)) = output.content.first()
+        && let Some(fields) = input.as_object_mut()
+    {
+        if fields.get("goal").is_none_or(Value::is_null)
+            && let Some(goal) = marker.get("retained_goal")
+        {
+            fields.insert("goal".into(), goal.clone());
+        }
+        if fields
+            .get("decisions")
+            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+            && let Some(decisions) = marker.get("retained_decisions")
+        {
+            fields.insert("decisions".into(), decisions.clone());
+        }
+    }
+    parse_write(input)
 }
 
 impl Lists {
@@ -508,7 +692,7 @@ impl Lists {
         });
     }
 
-    async fn get(&self, session: &SessionId) -> TaskState {
+    async fn get(&self, session: &SessionId) -> Snapshot {
         if let Some(Cached::Saved(items)) = self.known().get(session) {
             return items.clone();
         }
@@ -528,25 +712,40 @@ impl Lists {
 
     /// The list of the last `todo.write` in `session`'s log that succeeded
     /// (no error, effect not uncertain); empty without a `session` service.
-    async fn rebuild(&self, session: &SessionId) -> TaskState {
+    async fn rebuild(&self, session: &SessionId) -> Snapshot {
         let Some(log) = self.kernel.get(SESSION) else {
-            return TaskState::default();
+            return Snapshot::default();
         };
         let Ok(records) = log.read(session).await else {
-            return TaskState::default();
+            return Snapshot::default();
         };
-        Self::from_records(records, false)
+        Self::replay(records, false, self.auto_update)
     }
 
     fn from_records(
         records: impl IntoIterator<Item = SessionRecord>,
         include_current: bool,
     ) -> TaskState {
+        Self::replay(records, include_current, false).state
+    }
+
+    fn replay(
+        records: impl IntoIterator<Item = SessionRecord>,
+        include_current: bool,
+        detect: bool,
+    ) -> Snapshot {
         // Provider call IDs can repeat after an interrupted turn.
         let mut calls = HashMap::new();
         let mut items = TaskState::default();
         let mut pending = None;
+        let mut correction: Option<(RequestId, correction::Edits, bool)> = None;
+        let mut outstanding = correction::Edits::default();
+        let mut confirmation = None;
+        let mut mismatch = None;
         for record in records {
+            if matches!(record.entry, SessionEntry::TurnStarted { .. }) {
+                pending = None;
+            }
             match record.entry {
                 SessionEntry::ToolCall {
                     turn,
@@ -573,50 +772,93 @@ impl Lists {
                         // A `none` tool's success is recorded with effect
                         // `none`; only an uncertain write is left out.
                         && effect != ToolEffect::Uncertain
-                        && let Ok(written) = parse_write(arguments)
+                        && let Ok(written) = parse_logged_write(arguments, &output)
                     {
                         if awaiting_reply(&output) && !include_current {
-                            pending = Some((turn, written, false));
+                            pending = Some((turn, written, None));
                         } else {
                             pending = None;
+                            if written != items {
+                                if correction.is_some() || written.is_empty() {
+                                    outstanding.saved(&items, &written);
+                                }
+                                if let Some((_, edits, _)) = &mut correction {
+                                    edits.saved(&items, &written);
+                                }
+                                mismatch = None;
+                            }
                             items = written;
                         }
                     }
                 }
                 SessionEntry::AssistantMessage { turn, text } => {
-                    if let Some((id, _, answered)) = &mut pending
+                    if let Some((id, _, acknowledged)) = &mut correction
                         && *id == turn
                         && !text.trim().is_empty()
                     {
-                        *answered = true;
+                        *acknowledged = correction::acknowledges(&text);
+                    }
+                    if let Some((id, _, answer)) = &mut pending
+                        && *id == turn
+                        && !text.trim().is_empty()
+                    {
+                        *answer = Some(text);
                     }
                 }
                 SessionEntry::TurnCompleted { turn } => {
-                    if let Some((id, written, true)) = pending.take()
+                    if confirmation.take().as_ref() == Some(&turn) {
+                        outstanding = correction::Edits::default();
+                    }
+                    if let Some((id, edits, true)) = correction.take()
                         && id == turn
                     {
+                        outstanding.merge(edits);
+                    }
+                    if let Some((id, written, Some(answer))) = pending.take()
+                        && id == turn
+                    {
+                        if written != items {
+                            mismatch = if detect {
+                                answer_mismatch(&items.todos, &written.todos, &answer)
+                            } else {
+                                None
+                            };
+                        }
                         items = written;
                     }
                 }
-                SessionEntry::TurnStarted { .. } | SessionEntry::TurnFailed { .. } => {
-                    pending = None
+                SessionEntry::TurnStarted { turn, input }
+                | SessionEntry::UserMessage { turn, input } => {
+                    if detect {
+                        confirmation = correction::confirms(&input).then(|| turn.clone());
+                        correction = correction::Edits::for_request(&input, &items)
+                            .map(|edits| (turn, edits, false));
+                    }
                 }
-                _ => {}
+                SessionEntry::TurnFailed { .. } => {
+                    pending = None;
+                    correction = None;
+                    confirmation = None;
+                }
             }
         }
-        items
+        Snapshot {
+            state: items,
+            unsaved: outstanding.unresolved(),
+            mismatch,
+        }
     }
 
     async fn check_replacement(
         &self,
         cx: &ToolContext,
         proposed: &[Item],
-    ) -> Result<Option<RequestId>, ToolError> {
+    ) -> Result<WriteMode, ToolError> {
         if !self.protect_sequence {
-            return Ok(None);
+            return Ok(WriteMode::Immediate);
         }
         let Some(log) = self.kernel.get(SESSION) else {
-            return Ok(None);
+            return Ok(WriteMode::Immediate);
         };
         let records = log
             .read(&cx.session)
@@ -631,7 +873,7 @@ impl Lists {
             } if *tool_call_id == cx.call => Some(turn),
             _ => None,
         }) else {
-            return Ok(None);
+            return Ok(WriteMode::Immediate);
         };
         let mut guidance = None;
         let start = history.find_map(|(index, record)| match &record.entry {
@@ -644,22 +886,39 @@ impl Lists {
             }
             _ => None,
         });
+        let turn = turn.clone();
+        if start.is_some_and(|(_, input)| correction::confirms(input)) {
+            return Err(ToolError::NotStarted(
+                "The user confirmed the saved plan. Leave the list unchanged.".into(),
+            ));
+        }
         if let Some((index, input)) = start
             && is_continuation(input)
         {
             // The turn's first unfinished item stays fixed across tool rounds.
             // Also protect progress already saved in this turn from rollback.
-            let turn = turn.clone();
             let mut records = records.into_iter();
-            let original = Self::from_records(records.by_ref().take(index), false);
+            let snapshot = Self::replay(records.by_ref().take(index), false, true);
+            if snapshot.unsaved {
+                return Err(ToolError::NotStarted(format!(
+                    "List unchanged. {}",
+                    correction::WARNING
+                )));
+            }
+            let original = snapshot.state;
             check_sequence_update(&original.todos, proposed)?;
             let current = Self::from_records(records, true);
             check_sequence_update(&current.todos, proposed)?;
             if !original.todos.is_empty() {
-                return Ok(Some(turn));
+                let saved = if current.todos.is_empty() {
+                    original
+                } else {
+                    current
+                };
+                return Ok(WriteMode::Staged(turn, saved));
             }
         }
-        Ok(None)
+        Ok(WriteMode::Logged(turn))
     }
 }
 
@@ -722,13 +981,20 @@ struct WriteTool(Arc<Lists>);
 #[async_trait]
 impl Tool for WriteTool {
     fn definition(&self) -> ToolDefinition {
+        let replacement = if self.0.protect_sequence {
+            "On a bare continuation, keep all items in order. An omitted goal and missing or \
+             empty decisions retain their saved values. Other writes replace the whole list."
+        } else {
+            "Omitted data is removed."
+        };
         ToolDefinition {
             name: ToolName::new(WRITE_TOOL),
-            description: "Track multi-step work in this session's visible task list. Send the full goal, \
+            description: format!(
+                "Track multi-step work in this session's visible task list. Send the full goal, \
                  current decisions and todos each time. Replace superseded decisions, mark cancelled \
-                 steps, and update progress from pending to in_progress to completed. Omitted data \
-                 is removed. Send only an empty todos array to clear everything."
-                .to_owned(),
+                 steps, and update progress from pending to in_progress to completed. {replacement} \
+                 Send only an empty todos array to clear everything."
+            ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -769,16 +1035,19 @@ impl Tool for WriteTool {
 
     async fn call(&self, input: Value, cx: ToolContext) -> Result<ToolOutput, ToolError> {
         let items = parse_write(input).map_err(ToolError::InvalidInput)?;
-        if let Some(turn) = self.0.check_replacement(&cx, &items.todos).await? {
-            Lists::keep(&mut self.0.known(), &cx.session, Cached::Awaiting(turn));
-            let mut output = text(listing("To-do list pending reply", &items));
-            output
-                .content
-                .insert(0, ToolContent::Json(json!({"todo_commit":"after_reply"})));
-            return Ok(output);
-        }
         let reply = listing("To-do list updated", &items);
-        Lists::keep(&mut self.0.known(), &cx.session, Cached::Saved(items));
+        let entry = match self.0.check_replacement(&cx, &items.todos).await? {
+            WriteMode::Staged(turn, saved) => {
+                Lists::keep(&mut self.0.known(), &cx.session, Cached::Awaiting(turn));
+                return Ok(staged_reply(&items, &saved));
+            }
+            WriteMode::Logged(turn) => Cached::Awaiting(turn),
+            WriteMode::Immediate => Cached::Saved(Snapshot {
+                state: items,
+                ..Default::default()
+            }),
+        };
+        Lists::keep(&mut self.0.known(), &cx.session, entry);
         self.0.notify();
         Ok(text(reply))
     }
@@ -788,6 +1057,11 @@ struct ReadTool(Arc<Lists>);
 
 fn text_output_for_list(items: &TaskState) -> ToolOutput {
     text(listing("To-do list", items))
+}
+
+// The second content block may carry a warning, separate from the list.
+fn shows_list(output: &ToolOutput, items: &TaskState) -> bool {
+    !output.is_error && output.content.first() == text_output_for_list(items).content.first()
 }
 
 #[async_trait]
@@ -813,8 +1087,12 @@ impl Tool for ReadTool {
                 "this tool takes no input".to_owned(),
             ));
         }
-        let items = self.0.get(&cx.session).await;
-        Ok(text_output_for_list(&items))
+        let snapshot = self.0.get(&cx.session).await;
+        let mut output = text_output_for_list(&snapshot.state);
+        if let Some(warning) = snapshot.warning() {
+            output.content.push(ToolContent::Text(warning.into()));
+        }
+        Ok(output)
     }
 }
 
@@ -837,7 +1115,8 @@ impl UiViews for TodoViews {
                 }],
             });
         };
-        let items = self.0.get(session).await;
+        let snapshot = self.0.get(session).await;
+        let items = &snapshot.state;
         if items.is_empty() {
             return Ok(View {
                 nodes: vec![Node::Text {
@@ -845,16 +1124,17 @@ impl UiViews for TodoViews {
                 }],
             });
         }
-        Ok(View {
-            nodes: vec![
-                Node::Text {
-                    text: format!("{}.", summary(&items)),
-                },
-                Node::List {
-                    items: lines(&items),
-                },
-            ],
-        })
+        let mut nodes = Vec::new();
+        if let Some(text) = snapshot.warning() {
+            nodes.push(Node::Text { text: text.into() });
+        }
+        nodes.push(Node::Text {
+            text: format!("{}.", summary(items)),
+        });
+        nodes.push(Node::List {
+            items: lines(items),
+        });
+        Ok(View { nodes })
     }
 }
 

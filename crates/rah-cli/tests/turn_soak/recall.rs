@@ -1,6 +1,9 @@
 use super::*;
 use rah_protocol::RequestId;
 
+#[path = "sequence.rs"]
+mod sequence;
+
 async fn push_plan_out_of_window(handle: &KernelHandle, id: &SessionId) {
     let lease = handle.get(SESSION).unwrap().reserve_turn(id).await.unwrap();
     for (input, reply) in [
@@ -15,7 +18,7 @@ async fn push_plan_out_of_window(handle: &KernelHandle, id: &SessionId) {
     drop(lease);
 }
 
-async fn check_trimmed_request(handle: &KernelHandle, id: &SessionId) {
+async fn check_trimmed_request(handle: &KernelHandle, id: &SessionId) -> String {
     let history = handle.get(SESSION).unwrap().read(id).await.unwrap();
     let mut items = rah_api::session::rebuild_context(&history);
     items.push(rah_protocol::ContextItem::User {
@@ -37,6 +40,7 @@ async fn check_trimmed_request(handle: &KernelHandle, id: &SessionId) {
     for hidden in ["Willowmere", "Brindleford", "Foxglove"] {
         assert!(!serialized.contains(hidden), "{serialized}");
     }
+    serialized
 }
 
 fn check_resumed_card(events: &[AgentEvent]) {
