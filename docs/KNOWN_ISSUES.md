@@ -88,6 +88,17 @@ the old name first, delaying subsequent items by one turn. The final
 comparison also saw an early DONE that skipped the last card. The reminder
 also increased elapsed time in this test and is disabled by default.
 
+On 2026-12-15 the separate [saved sequence test](plans/2026-12-14-review-reliability.md#repeated-next-commands-with-a-saved-sequence)
+passed twice with the experimental To-do sequence reminder. This requires
+a saved goal and does not resolve continuation without a list. In earlier
+trials the model sometimes saved progress before giving a wrong reply.
+Check saved progress if an answer is missing or interrupted. One automatic
+planning trial also omitted the initial network name from the saved decisions.
+In the [item identity check](plans/2026-12-14-review-reliability.md#preserving-item-identity-and-completed-progress)
+one live trial proposed a progress update that differed from the expected
+list. The revised reminder passed one rerun. A rejected write preserves
+the previous list, but the model may still fail to advance.
+
 ## Local Qwen4 sometimes adds explanations or formatting to short answers
 
 On 2026-12-14 the opt-in [history recall test](plans/2026-12-14-review-reliability.md#recall-at-the-first-history-cut)

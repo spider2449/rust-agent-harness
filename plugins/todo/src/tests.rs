@@ -15,6 +15,56 @@ fn item(content: &str, status: Status) -> Item {
 }
 
 #[test]
+fn sequence_checks_cleaned_text_and_protects_each_terminal_position() {
+    let saved = [
+        item("Check card", Status::Completed),
+        item("Check card", Status::Cancelled),
+        item("Check card", Status::Pending),
+    ];
+    let mut next = parse_write(json!({"todos":[
+        {"content":" Check   card ", "status":"completed"},
+        {"content":"Check card", "status":"cancelled"},
+        {"content":"Check card", "status":"in_progress"}
+    ]}))
+    .unwrap()
+    .todos;
+    check_sequence_update(&[], &saved).unwrap();
+    check_sequence_update(&saved, &next).unwrap();
+    let mut finished = next.clone();
+    finished[2].status = Status::Completed;
+    check_sequence_update(&next, &finished).unwrap();
+    next.swap(0, 1);
+    assert!(check_sequence_update(&saved, &next).is_err());
+    next.swap(0, 1);
+    next.push(item("Extra card", Status::Pending));
+    assert!(check_sequence_update(&saved, &next).is_err());
+}
+
+#[test]
+fn sequence_finishes_the_active_step_before_later_pending_work() {
+    let saved = [
+        item("Skipped", Status::Cancelled),
+        item("Started", Status::InProgress),
+        item("Later", Status::Pending),
+    ];
+    for (index, status) in [
+        (1, Status::Pending),
+        (1, Status::Cancelled),
+        (2, Status::InProgress),
+        (2, Status::Completed),
+    ] {
+        let mut proposed = saved.clone();
+        proposed[index].status = status;
+        assert!(check_sequence_update(&saved, &proposed).is_err());
+    }
+    let mut proposed = saved.clone();
+    proposed[1].status = Status::Completed;
+    check_sequence_update(&saved, &proposed).unwrap();
+    proposed[2].status = Status::InProgress;
+    assert!(check_sequence_update(&saved, &proposed).is_err());
+}
+
+#[test]
 fn write_input_is_checked_and_cleaned() {
     let items = parse_write(json!({ "todos": [
         { "content": "  read   the\n code ", "status": "completed" },
@@ -121,8 +171,8 @@ async fn resume_needs_a_nonempty_successful_write_and_an_offered_reader() {
         user("繼續"),
     ];
     let mut shaped = request.clone();
-    remind_on_resume(&mut shaped);
-    assert_eq!(shaped.items[3], user(&format!("繼續{RESUME}")));
+    remind_on_resume(&mut shaped, false);
+    assert_eq!(shaped.items[3], user(&format!("繼續{RESUME}]")));
     assert_eq!(&shaped.items[..3], &request.items[..3]);
     for suffix in [
         vec![user("continue writing")],
@@ -154,11 +204,11 @@ async fn resume_needs_a_nonempty_successful_write_and_an_offered_reader() {
         let mut other = request.clone();
         other.items = suffix;
         let original = other.clone();
-        remind_on_resume(&mut other);
+        remind_on_resume(&mut other, true);
         assert_eq!(other, original);
     }
     request.tools.clear();
-    remind_on_resume(&mut request);
+    remind_on_resume(&mut request, true);
     assert_eq!(request.items[3], user("繼續"));
     kernel.shutdown().await.unwrap();
 }
@@ -381,10 +431,10 @@ async fn unknown_views_are_refused() {
     );
 }
 
-fn write_call(call_id: &str, content: &str) -> SessionEntry {
+fn write_call(turn: &RequestId, call_id: &str, content: &str) -> SessionEntry {
     SessionEntry::ToolCall {
         continues_batch: false,
-        turn: RequestId::new(),
+        turn: turn.clone(),
         call_id: call_id.to_owned(),
         tool_call_id: ToolCallId::new(),
         name: ToolName::new(WRITE_TOOL),
@@ -392,9 +442,9 @@ fn write_call(call_id: &str, content: &str) -> SessionEntry {
     }
 }
 
-fn result(call_id: &str, is_error: bool, effect: ToolEffect) -> SessionEntry {
+fn result(turn: &RequestId, call_id: &str, is_error: bool, effect: ToolEffect) -> SessionEntry {
     SessionEntry::ToolResult {
-        turn: RequestId::new(),
+        turn: turn.clone(),
         call_id: call_id.to_owned(),
         output: ToolOutput {
             content: Vec::new(),
@@ -402,6 +452,71 @@ fn result(call_id: &str, is_error: bool, effect: ToolEffect) -> SessionEntry {
         },
         effect,
     }
+}
+
+#[test]
+fn staged_progress_needs_a_later_answer_and_a_matching_completed_turn() {
+    let initial = RequestId::new();
+    let turn = RequestId::new();
+    let mut staged = result(&turn, "b", false, ToolEffect::None);
+    if let SessionEntry::ToolResult { output, .. } = &mut staged {
+        output
+            .content
+            .push(ToolContent::Json(json!({"todo_commit":"after_reply"})));
+    }
+    let message = |text: &str| SessionEntry::AssistantMessage {
+        turn: turn.clone(),
+        text: text.into(),
+    };
+    let complete = SessionEntry::TurnCompleted { turn: turn.clone() };
+    let prefix = [
+        write_call(&initial, "a", "original"),
+        result(&initial, "a", false, ToolEffect::None),
+        SessionEntry::TurnStarted {
+            turn: turn.clone(),
+            input: "next".into(),
+        },
+        message("Preparing the answer"),
+        write_call(&turn, "b", "advanced"),
+        staged,
+    ];
+    let replay = |tail: Vec<SessionEntry>| {
+        let records = prefix
+            .iter()
+            .cloned()
+            .chain(tail)
+            .enumerate()
+            .map(|(i, entry)| SessionRecord {
+                seq: i as u64 + 1,
+                entry,
+            });
+        Lists::from_records(records, false).todos
+    };
+    for tail in [
+        vec![],
+        vec![message("Answer")],
+        vec![complete.clone()],
+        vec![message("  "), complete.clone()],
+        vec![
+            message("Answer"),
+            SessionEntry::TurnFailed {
+                turn: turn.clone(),
+                message: "cancelled".into(),
+            },
+        ],
+        vec![
+            message("Answer"),
+            SessionEntry::TurnCompleted {
+                turn: RequestId::new(),
+            },
+        ],
+    ] {
+        assert_eq!(replay(tail), [item("original", Status::Pending)]);
+    }
+    assert_eq!(
+        replay(vec![message("Answer"), complete]),
+        [item("advanced", Status::Pending)]
+    );
 }
 
 #[tokio::test]
@@ -422,19 +537,34 @@ async fn an_unknown_list_is_rebuilt_from_the_session_log() {
         outcome.effect
     };
     let session = SessionId::new();
+    let turn = RequestId::new();
+    let later = RequestId::new();
     let log = Sessions(
         session.clone(),
         vec![
-            write_call("a", "first"),
-            result("a", false, written),
-            write_call("b", "kept"),
-            result("b", false, written),
+            write_call(&turn, "a", "first"),
+            result(&turn, "a", false, written),
+            write_call(&turn, "b", "kept"),
+            result(&turn, "b", false, written),
             // Failed, uncertain and unanswered writes do not count.
-            write_call("c", "failed"),
-            result("c", true, written),
-            write_call("d", "uncertain"),
-            result("d", false, ToolEffect::Uncertain),
-            write_call("e", "unanswered"),
+            write_call(&turn, "c", "failed"),
+            result(&turn, "c", true, written),
+            write_call(&turn, "d", "uncertain"),
+            result(&turn, "d", false, ToolEffect::Uncertain),
+            write_call(&turn, "e", "unanswered"),
+            // A later read may reuse the provider call ID after an interruption.
+            SessionEntry::ToolCall {
+                continues_batch: false,
+                turn: later.clone(),
+                call_id: "e".into(),
+                tool_call_id: ToolCallId::new(),
+                name: ToolName::new(READ_TOOL),
+                arguments: json!({}),
+            },
+            result(&later, "e", false, ToolEffect::None),
+            // A result without a matching call in its own turn cannot confirm a write.
+            write_call(&turn, "f", "unconfirmed"),
+            result(&later, "f", false, ToolEffect::None),
         ],
     );
     let kernel = Kernel::new();
@@ -487,12 +617,12 @@ fn task_maintenance_configuration_is_checked() {
 
 #[tokio::test]
 async fn maintenance_requires_an_offered_writer_and_preserves_input() {
-    for enabled in [true, false] {
+    for (enabled, sequence) in [(true, false), (true, true), (false, true)] {
         let kernel = Kernel::new();
-        let config = if enabled {
+        let config = if !sequence {
             json!({})
         } else {
-            json!({"auto_update": false})
+            json!({"auto_update": enabled, "sequence_reminder": true})
         };
         kernel
             .mount(
@@ -520,7 +650,11 @@ async fn maintenance_requires_an_offered_writer_and_preserves_input() {
                 expected.items.insert(
                     0,
                     ContextItem::System {
-                        text: MAINTAIN.into(),
+                        text: if sequence {
+                            format!("{MAINTAIN} {PLAN_SEQUENCE}")
+                        } else {
+                            MAINTAIN.into()
+                        },
                     },
                 );
             }
@@ -529,6 +663,32 @@ async fn maintenance_requires_an_offered_writer_and_preserves_input() {
                 .await
                 .unwrap();
             assert_eq!(actual, expected);
+            let resumed = handle
+                .waterfall::<ModelBeforeRequest>(ModelRequest {
+                    tools: actual.tools,
+                    items: vec![
+                        ContextItem::ToolCall {
+                            call_id: "saved".into(),
+                            name: ToolName::new(WRITE_TOOL),
+                            arguments: json!({"todos":[{"content":"Return a value","status":"pending"}]}),
+                        },
+                        ContextItem::ToolResult {
+                            call_id: "saved".into(),
+                            output: text("saved".into()),
+                        },
+                        ContextItem::User {
+                            text: "next".into(),
+                        },
+                    ],
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let Some(ContextItem::User { text }) = resumed.items.last() else {
+                unreachable!()
+            };
+            assert!(text.contains(RESUME));
+            assert_eq!(text.contains(RECORD_ANSWER), sequence && enabled && writer);
         }
         kernel.shutdown().await.unwrap();
     }

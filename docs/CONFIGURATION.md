@@ -598,11 +598,51 @@ optional. Each text field holds up to 300 characters. The list holds up to
 are excluded from the completion count.
 
 After restart or a fork, the plugin rebuilds state from successful writes
-in that session's log. The saved data can outlive the model's recent
-history. When the reader is offered and a nonempty write is present
+in that session's log. A write counts only when its result matches both
+the turn and call ID and reports success without an uncertain effect.
+The saved data can outlive the model's recent history. When the reader
+is offered and a nonempty write is present
 before trimming, the short commands below get a request-only reminder to
 use `todo.read`. It takes precedence over the generic continuation hint.
 Normal tool permissions apply. Later user instructions override saved notes.
+
+For experiments with ordered answers, set `sequence_reminder = true` in
+the `todo` plugin configuration. It defaults to false and requires
+`auto_update` and both task tools. Ask the model to save a goal that says
+to mark each answer completed and specify what to return at the end.
+The planning instructions ask the model to keep each label and value
+stable and record progress in the status field. This lets the plugin
+recognize which item changed even after earlier turns leave the window.
+The reminder asks the model to record progress before replying. When the
+first pending item alone changes to completed, the next model request
+highlights that item in the tool result. The session log stays unchanged
+by this annotation.
+
+With both `sequence_reminder` and `auto_update` enabled, a bare continuation
+such as `next` or `continue` must preserve an existing nonempty list's size,
+order and item text. Whitespace differences are ignored. Only the first
+unfinished item in list order at the start of the turn may advance. It
+can move from pending to in progress or completed, or from in progress
+to completed. This limit applies across all writes in the turn. To change
+the list, cancel or reopen work, or complete several steps at once, ask
+explicitly in a separate message.
+
+The plugin checks the logged call and latest user input in its turn. A
+rejected write leaves the list unchanged. The model can read the list and
+submit a corrected update in the same turn. The check requires a session
+log and matching tool call. It does not validate free-form goals or
+decisions, or verify that the reported work actually happened.
+
+For these protected continuations, a successful `todo.write` proposes an
+update. The To-do view and `todo.read` keep showing the previous list until
+RAH logs a nonempty assistant message after the write and records the
+same turn as completed. Failure, cancellation or an interrupted log leaves
+the previous step available on the next request. This rule also applies
+when reopening or forking the session. Explicit edits still take effect
+immediately. No external action is undone or retried.
+
+Completion confirms that RAH saved a reply. A disconnected client might
+miss that reply. Check the transcript before requesting another step.
 
 ### Short continuation requests
 

@@ -1,4 +1,6 @@
 //! Opt-in sustained turn checks. All files and logs belong to temporary homes.
+#[path = "common/chat.rs"]
+mod chat;
 mod common;
 #[path = "turn_soak/recall.rs"]
 mod recall;

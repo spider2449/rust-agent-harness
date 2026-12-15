@@ -696,6 +696,148 @@ instruction. Run the automatic case with the same loopback settings.
 cargo test -p rah-cli --test turn_soak live_automatic_task_updates -- --ignored --nocapture
 ```
 
+### Automatic updates followed by a short continuation
+
+The offline Chat Completions fixture passed the combined scenario on
+2026-12-14. Two ordinary user messages described the plan, changed the
+network and cancelled lunch. The fixture scripted one write per message,
+reusing the same provider call ID. After two filler exchanges and a restart
+with a six-item limit, the captured `next` request included the read reminder
+and neither network name. The subsequent tool result contained Willowmere,
+the cancelled lunch card and the pending Wi-Fi card.
+
+The fixture verifies request shaping and saved state recovery. The opt-in
+live version checks whether the model chooses the writes and read itself
+and returns only Willowmere.
+
+On 2026-12-15, two runs on local Qwen4-35B-A3B-Compact with the Strata
+RAH profile (MTP off) saved the plan and correction, then called only
+`todo.read` on `next`. Both failed the strict reply check with `Willowmere.`
+including a trailing period. After the resume reminder asked for no added
+punctuation or formatting on value-only replies, both reruns returned
+exactly `Willowmere` (23.70 s and 23.48 s). The separate seeded restart
+test passed in 7.36 s. These trials cover one prompt and model. The
+harness does not strip punctuation from the answer.
+
+```powershell
+cargo test -p rah-cli --test turn_soak automatic_task_updates_survive_trimming
+cargo test -p rah-cli --test turn_soak live_automatic_task_resume -- --ignored --nocapture
+```
+
+### Repeated next commands with a saved sequence
+
+On 2026-12-15 a mock write seeded a completed locker card, pending Wi-Fi
+card, cancelled lunch and pending entrance. After two filler exchanges,
+a restart and a six-item window, the test sends three consecutive `next`
+commands. It requires one successful read and write for each answer,
+unchanged item contents and order, and only a read at the end. The offline
+fixture checks the tool results sent back to the model on all three turns.
+
+With the original reminder, local Qwen4-35B-A3B-Compact returned Willowmere
+without saving progress. During development the model sometimes returned
+the next value too soon, repeated a value, or added a card after the list
+was complete. Some reminder variants also induced a write on a simple
+lookup. The experimental `sequence_reminder` is off by default.
+
+With the newly completed item and end of list highlighted in request-only
+tool results, two live runs on the RAH Strata profile passed in 31.14 s
+and 31.19 s.
+The exact replies were Willowmere, Foxglove and DONE. The default automatic
+and seeded single-answer tests passed separately in 23.64 s and 7.54 s.
+This sequence uses a seeded goal. It does not test whether the model will
+create that goal from a conversation.
+
+```powershell
+cargo test -p rah-cli --test turn_soak repeated_next_reads_updated_progress
+cargo test -p rah-cli --test turn_soak live_repeated_next -- --ignored --nocapture
+```
+
+### Repeated next after conversational planning
+
+On 2026-12-15 local Qwen4-35B-A3B-Compact on the Strata RAH profile
+received two messages without tool names. The first described four cards
+and the rules for advancing. The second changed Brindleford to Willowmere
+and cancelled lunch. After two filler exchanges, a restart and a six-item
+history window, three consecutive `next` requests exercised the saved plan.
+
+Initially the model included status labels in item text and later rewrote
+them. With stable labels requested, one run passed and a repeat replaced
+the four cards with only the final card. After adding the list size to the
+experimental sequence reminder, two runs passed in 50.16 s and 49.65 s.
+Both returned Willowmere, Foxglove and DONE. Each answer write preserved
+the four items in order and changed only the expected status in the list.
+The final turn read the list without writing. Free-form decisions varied
+between runs. These tests cover one conversation and one model.
+
+```powershell
+cargo test -p rah-cli --test turn_soak conversational_sequence_survives_correction_and_restart
+cargo test -p rah-cli --test turn_soak live_conversational_sequence -- --ignored --nocapture
+```
+
+### Protecting a saved sequence from shorter writes
+
+On 2026-12-15 the loopback fixture reproduced a four-item list being
+replaced by one item on `next`. With automatic sequence tracking enabled,
+the plugin now uses the session log to match the harness call ID to the
+turn and check its latest user input. A short continuation rejects any
+write with fewer items than the last successful list.
+
+The fixture checked rejection after restart without a preceding read,
+an empty replacement on `繼續！`, recovery through a read and full write
+on the same `continue` turn, and explicit removal and clearing. Disabling
+either setting retained ordinary replacement behavior. The live Qwen4
+conversational test passed in 49.52 s with full writes. The fixture alone
+exercised rejection and recovery.
+
+### Preserving item identity and completed progress
+
+On 2026-12-15 the loopback test reproduced a same-length rename during
+`next`. A protected continuation now compares the position and cleaned
+text of each item and preserves completed and cancelled statuses. Tests
+cover additions, renaming, reordering, repeated labels, reopening, normal
+progress and explicit edits. The model can still revise the goal and
+decisions.
+
+The first live conversational run failed the strict comparison on the
+first proposed progress update. After the reminder explicitly asked to
+copy item text and punctuation, a rerun on local Qwen4 passed in 52.61 s.
+It returned Willowmere, Foxglove and DONE. The loopback tests exercise
+rejection. The live rerun exercised valid updates only.
+
+### One step per continuation turn
+
+On 2026-12-15 the loopback fixture reproduced a skipped step and two
+completions in one write. The To-do plugin now checks each continuation
+write against both the list at turn start and the latest successful write
+in that turn. Only the first pending or in-progress item in list order
+can advance. A second write cannot advance another item until the next
+turn. The fixture also checks explicit reopening and bulk completion.
+
+The live conversational test passed on local Qwen4 in 46.54 s. It returned
+Willowmere and Foxglove with one successful update each, then DONE with
+only a read. The scripted fixture exercised the rejected writes.
+
+### Interrupted sequence replies
+
+On 2026-12-15 the loopback test reproduced a completed card after the
+provider failed between a successful write and its reply. Protected
+continuations now mark the tool result with `todo_commit: after_reply`.
+Replay requires a subsequent nonempty assistant message and matching
+`TurnCompleted`. This preserves earlier write semantics for unmarked
+results and keeps the rule stable across configuration changes.
+
+The test forced a provider failure, checked the list, then cancelled
+another turn immediately after its tool result was appended. After restart
+the last card was still pending. A new explicit `next` delivered the
+answer and advanced the list. Replay tests also cover a truncated log,
+blank answers, earlier assistant text and mismatched completion records.
+
+In the first live trial Qwen4 tried to start the following item while
+completing the current one. After the reminder clarified that later items
+stay pending, the conversational test passed in 55.71 s with Willowmere,
+Foxglove and DONE. The live trial tested successful replies. The fixture
+tested interruptions.
+
 ## Branch switching regression
 
 During the full Edge suite the edit after regeneration timed out. The
