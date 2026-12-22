@@ -4,7 +4,11 @@ use std::{borrow::Cow, collections::HashSet};
 
 use rah_protocol::ContextItem;
 
-use super::{plain_text, prose, sequence::token};
+use super::{
+    aliases::Groups,
+    mentions_label, plain_text, prose,
+    sequence::{correction, correction_value, token},
+};
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
@@ -36,56 +40,22 @@ fn correction_text(sentence: &str) -> &str {
         .trim()
 }
 
-fn correction_value(value: &str) -> Option<&str> {
-    // Chinese alternatives can form a single uninterrupted run of letters.
-    let value = token(value.trim())?;
-    (!value.contains('或') && !value.contains("還是") && !value.contains("还是")).then_some(value)
-}
-
-fn correction(sentence: &str) -> Option<(&str, &str)> {
-    ["更正為", "更正为", "改為", "改为", "改成"]
-        .iter()
-        .find_map(|verb| sentence.split_once(verb))
-        .and_then(|(label, value)| Some((label.trim(), correction_value(value)?)))
-}
-
-// Match whole labels only. Never rewrite the user's values or commands.
-const IDENTIFIERS: &[&[&str]] = &[
-    &["樣本編號", "样本编号", "樣本號碼", "样本号码"],
-    &["設備編號", "设备编号"],
-    &["器材編號", "器材编号"],
-];
-const SUBJECTS: &[&[&str]] = &[
-    &[
-        "專案團隊",
-        "专案团队",
-        "項目團隊",
-        "项目团队",
-        "project team",
-    ],
-    &["實驗室", "实验室"],
-    &[
-        "訪客無線網路",
-        "访客无线网络",
-        "訪客 wi-fi",
-        "访客 wi-fi",
-        "guest wi-fi network",
-    ],
-];
-
-fn aliases<'a>(label: &'a str, groups: &'static [&'static [&'static str]]) -> Cow<'a, [&'a str]> {
-    groups
-        .iter()
-        .find(|group| group.contains(&label))
-        .map_or_else(|| Cow::Owned(vec![label]), |group| Cow::Borrowed(*group))
-}
-
 fn name_field(label: &str) -> Option<&str> {
     label
         .strip_suffix("名稱")
         .or_else(|| label.strip_suffix("名称"))
         .or_else(|| label.strip_suffix("名字"))
         .map(str::trim)
+}
+
+fn planned_subject(field: &str) -> Option<&str> {
+    let field = field.trim();
+    name_field(field).or_else(|| {
+        let (subject, suffix) = field.rsplit_once(' ')?;
+        suffix
+            .eq_ignore_ascii_case("name")
+            .then_some(subject.trim())
+    })
 }
 
 // Require an explicit, single-token replacement. Keep its original case.
@@ -144,12 +114,15 @@ fn updates<'a>(earlier: &'a [ContextItem], command: &str) -> Option<(String, Vec
         _ => None,
     });
     let plan = plain_text::plan(users.clone(), &command.trim().to_ascii_lowercase())?;
-    let order = prose(plan).to_ascii_lowercase();
+    let order = prose(plan);
     let order = order.split(['.', '!', '。', '！', '\n']).find_map(|part| {
         let part = part.trim().trim_start_matches(['請', '请']);
         ["in order,", "依序提供", "依次提供", "依序回答", "依次回答"]
             .iter()
-            .find_map(|prefix| part.strip_prefix(prefix))
+            .find_map(|prefix| {
+                let (head, rest) = part.split_at_checked(prefix.len())?;
+                head.eq_ignore_ascii_case(prefix).then_some(rest)
+            })
     })?;
     let updates: Vec<_> = users
         .take_while(|message| *message != plan)
@@ -160,16 +133,22 @@ fn updates<'a>(earlier: &'a [ContextItem], command: &str) -> Option<(String, Vec
 
 // For "Its new <field> is <value>", require the same two-word referent
 // immediately before both updates. Never combine two different objects.
-pub(super) fn first_field(history: &[ContextItem], command: &str) -> Option<String> {
+pub(super) fn first_field(
+    history: &[ContextItem],
+    command: &str,
+    identifiers: &Groups,
+) -> Option<String> {
     let (order, updates) = updates(history, command)?;
     let (first, rest) = order.split_once([',', '、', '，'])?;
     let first = first.trim();
-    let labels = aliases(first, IDENTIFIERS);
+    let key = first.to_ascii_lowercase();
+    let labels = identifiers.aliases(&key);
     if labels.len() > 1 || first.ends_with("編號") || first.ends_with("编号") {
-        if rest
-            .split([',', '、', '，'])
-            .any(|field| labels.contains(&field.trim()))
-        {
+        if rest.split([',', '、', '，']).any(|field| {
+            labels
+                .iter()
+                .any(|label| label.eq_ignore_ascii_case(field.trim()))
+        }) {
             return None;
         }
         if first.len() > 96 || !first.split_whitespace().all(|word| token(word).is_some()) {
@@ -178,7 +157,7 @@ pub(super) fn first_field(history: &[ContextItem], command: &str) -> Option<Stri
         let mut newest = None;
         for sentence in sentences(&updates) {
             let lower = sentence.to_ascii_lowercase();
-            if !labels.iter().any(|label| lower.contains(label)) {
+            if !labels.iter().any(|label| mentions_label(&lower, label)) {
                 continue;
             }
             let (label, value) = correction(correction_text(sentence))?;
@@ -195,7 +174,7 @@ pub(super) fn first_field(history: &[ContextItem], command: &str) -> Option<Stri
         }
         return None;
     }
-    let mut parts = first.split_whitespace().rev();
+    let mut parts = key.split_whitespace().rev();
     let field = token(parts.next()?)?;
     let object = token(parts.next()?)?;
     let pattern = format!(". its new {field} is ");
@@ -237,24 +216,31 @@ pub(super) fn first_field(history: &[ContextItem], command: &str) -> Option<Stri
     None
 }
 
-pub(super) fn reminder(earlier: &[ContextItem], series: &[ContextItem]) -> Option<String> {
+pub(super) fn reminder(
+    earlier: &[ContextItem],
+    series: &[ContextItem],
+    groups: &Groups,
+) -> Option<String> {
     let ContextItem::User { text } = series.first()? else {
         return None;
     };
     let (order, updates) = updates(earlier, text)?;
+    let lower = order.to_ascii_lowercase();
     let sentences: Vec<_> = sentences(&updates).collect();
     for (index, sentence) in sentences.iter().enumerate() {
         let Some((subject, name)) = renamed(sentence) else {
             continue;
         };
         let key: Vec<_> = subject.split_whitespace().collect();
-        let subjects = aliases(&subject, SUBJECTS);
+        let subjects = groups.aliases(&subject);
         let mut fields = order
             .split(['、', '，', ','])
-            .filter_map(|field| {
-                name_field(field.trim()).or_else(|| field.trim().strip_suffix(" name"))
-            })
-            .filter(|field| subjects.contains(field));
+            .filter_map(planned_subject)
+            .filter(|field| {
+                subjects
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(field))
+            });
         let named = fields.next();
         if fields.next().is_some() {
             return None;
@@ -262,7 +248,7 @@ pub(super) fn reminder(earlier: &[ContextItem], series: &[ContextItem]) -> Optio
         if named.is_none() && key.len() < 2 {
             continue;
         }
-        let topic = if named.is_some() || mentions(&order, &key) {
+        let topic = if named.is_some() || mentions(&lower, &key) {
             &key[..]
         } else {
             // A list can ask for "visitor badge name" while both updates
@@ -272,7 +258,7 @@ pub(super) fn reminder(earlier: &[ContextItem], series: &[ContextItem]) -> Optio
             }
             let mut alias = key.clone();
             *alias.last_mut()? = "name";
-            if !mentions(&order, &alias) {
+            if !mentions(&lower, &alias) {
                 continue;
             }
             &key[..key.len() - 1]
@@ -281,13 +267,13 @@ pub(super) fn reminder(earlier: &[ContextItem], series: &[ContextItem]) -> Optio
         // the rename. Never fall back to an older candidate in that case.
         if sentences[..index].iter().any(|s| {
             let lower = s.to_ascii_lowercase();
-            mentions(&lower, topic) || subjects.iter().any(|alias| lower.contains(alias))
+            mentions(&lower, topic) || subjects.iter().any(|alias| mentions_label(&lower, alias))
         }) {
             return None;
         }
         let mut names = HashSet::from([name.to_ascii_lowercase()]);
         for (older, value) in sentences[index + 1..].iter().filter_map(|s| renamed(s)) {
-            if older == subject || (named.is_some() && subjects.contains(&older.as_str())) {
+            if older == subject || (named.is_some() && subjects.contains(&older)) {
                 names.insert(value.to_ascii_lowercase());
             } else if mentions(&older, topic) {
                 // Similar names for two different fields are ambiguous.

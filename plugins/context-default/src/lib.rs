@@ -27,6 +27,7 @@
 //! - `tool_catalog_bytes`: Above this catalog size, the model selects full
 //!   tool schemas with `tools.select`. Zero disables selection.
 //! - `tool_preload`: User keywords mapped to optional read-only tool schemas.
+//! - `continuation_aliases`: Equivalent field spellings for `continuation_hint`.
 //! - Global and project memory, injected after the system prompt within
 //!   `max_memory_bytes`. A new conversation starts with the project's notes;
 //!   later turns receive project notes matching the current user input.
@@ -62,6 +63,7 @@ mod continuation;
 mod memory;
 mod tool_selection;
 
+pub use continuation::ContinuationAliases;
 pub use memory::workspace_file_name;
 
 const DEFAULT_MAX_ITEMS: usize = 200;
@@ -113,6 +115,8 @@ pub struct ContextConfig {
     pub system_file: Option<PathBuf>,
     pub environment: Option<bool>,
     pub continuation_hint: Option<bool>,
+    #[serde(default)]
+    pub continuation_aliases: ContinuationAliases,
     pub max_items: Option<usize>,
     pub window_step_items: Option<usize>,
     pub max_chars: Option<usize>,
@@ -165,10 +169,10 @@ impl Plugin for ContextPlugin {
             (None, None) => Some(DEFAULT_SYSTEM.to_owned()),
         };
         let environment = config.environment.unwrap_or(true);
-        let continuation_hint = config.continuation_hint.unwrap_or(false);
-        if continuation_hint {
+        let aliases = config.continuation_hint.unwrap_or(false).then(|| {
             continuation::register(scope);
-        }
+            config.continuation_aliases
+        });
         let kernel = scope.kernel();
         let tool_catalog_bytes = config.tool_catalog_bytes.unwrap_or_default();
         if tool_catalog_bytes > 0 {
@@ -214,13 +218,11 @@ impl Plugin for ContextPlugin {
             } else {
                 system.clone()
             };
-            async move {
-                let mut shaped = shape_with_step(request, system.as_deref(), None, window, step);
-                if continuation_hint {
-                    continuation::after_trim(&mut shaped.items);
-                }
-                shaped
+            let mut shaped = shape_with_step(request, system.as_deref(), None, window, step);
+            if let Some(aliases) = &aliases {
+                continuation::after_trim(&mut shaped.items, aliases);
             }
+            std::future::ready(shaped)
         });
         scope.hook_waterfall::<ModelOverflow, _, _>(0, move |request| async move {
             shrink_for_overflow(request, window)
@@ -623,6 +625,7 @@ impl ContextPlugin {
   "system": "<system prompt>",
   "environment": true,
   "continuation_hint": false,
+  "continuation_aliases": { "identifiers": [], "subjects": [] },
   "max_items": 200,
   "window_step_items": 40,
   "max_chars": 200000,

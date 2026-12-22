@@ -1,6 +1,9 @@
 //! Ordered replies without a saved To-do list, including restart and fork probes.
 use super::*;
 
+#[path = "comparison.rs"]
+mod comparison;
+
 const CARD_INSTRUCTIONS: &[(usize, &str)] = &[
     (
         26,
@@ -96,7 +99,26 @@ async fn interrupted_cards(live: bool, pauses: Pauses) {
         ("go on", "Alder", Some(3)),
         ("next", "DONE", Some(4)),
     ];
-    card_edits(live, &cases).await;
+    card_edits(live, EDIT_PLAN, &cases).await;
+}
+
+const NUMBERED_PLAN: &str = "請依序提供每個值：\n1、入口：Iris\n2、櫃台：Elm\n3、涼亭：Hazel\n4、舞台：Cedar\n\
+        我說「開始卡片」時只回覆第一個值。每次收到「繼續」就只回覆下一個值。\
+        請用純文字回答。全部給完後再問就只回覆 DONE。卡片時請勿使用工具。";
+
+#[tokio::test]
+async fn numbered_chinese_cards_keep_their_place_after_a_history_cut() {
+    let cases = [
+        ("開始卡片", "Iris", None),
+        ("請問櫃台的值是什麼？", "Elm", None),
+        ("請把櫃台改為Teal。", "OK", None),
+        ("請將櫃台更正為Violet，取消涼亭。", "OK", None),
+        ("請問櫃台的值是什麼？", "Violet", None),
+        ("繼續", "Violet", Some(1)),
+        ("繼續", "Cedar", Some(2)),
+        ("繼續", "DONE", Some(3)),
+    ];
+    card_edits(false, NUMBERED_PLAN, &cases).await;
 }
 
 const REORDERED: &[(&str, &str, Option<usize>)] = &[
@@ -131,35 +153,44 @@ const REORDERED: &[(&str, &str, Option<usize>)] = &[
 
 #[tokio::test]
 async fn reordered_cards_preserve_completed_answers() {
-    card_edits(false, REORDERED).await;
+    card_edits(false, EDIT_PLAN, REORDERED).await;
 }
 
 #[tokio::test]
 #[ignore = "requires RAH_SMALL_MODEL and RAH_SMALL_MODEL_PORT on loopback"]
 async fn live_card_reorder_insert_restore() {
-    card_edits(true, REORDERED).await;
+    card_edits(true, EDIT_PLAN, REORDERED).await;
 }
 
 const EDIT_PLAN: &str = "Later we will read these cards in order. Gate: Iris, Desk: Elm, Tent: Hazel, Booth: Pine, Stage: Cedar, Bus: Birch. When I say 'start cards', give the first value. Each next or go on gives one further value. Skip cancellations. Print only the current value as plain text. After the last value reply DONE. Never use tools for cards.";
 
 #[tokio::test]
 async fn reordered_sequence_survives_restart_and_compaction() {
-    restart_reordered(false).await;
+    restart_reordered(false, EDIT_PLAN).await;
+}
+
+#[tokio::test]
+async fn bullet_list_keeps_branch_specific_edits_after_restart_and_compaction() {
+    let plan = "Please give me the values in the order listed:\n\
+        - Gate: Iris\n- Desk: Elm\n- Tent: Hazel\n- Booth: Pine\n- Stage: Cedar\n- Bus: Birch\n\
+        When I say 'start cards', give the first value. Each next or go on gives one further value. \
+        Print only the current value as plain text. After the last value, reply DONE. Never use tools for cards.";
+    restart_reordered(false, plan).await;
 }
 
 #[tokio::test]
 #[ignore = "requires RAH_SMALL_MODEL and RAH_SMALL_MODEL_PORT on loopback"]
 async fn live_reordered_sequence_restart() {
-    restart_reordered(true).await;
+    restart_reordered(true, EDIT_PLAN).await;
 }
 
-async fn restart_reordered(live: bool) {
+async fn restart_reordered(live: bool, plan: &str) {
     use rah_protocol::ContextItem;
     for compact in [false, true] {
         let dir = TempDir::new(&format!("restart-order-{}", RequestId::new()));
         let seed = kernel(&isolated(&dir)).await;
         let handle = seed.handle();
-        let (id, _) = seed_workshop(&handle, &[], &[(26, EDIT_PLAN)]).await;
+        let (id, _) = seed_workshop(&handle, &[], &[(26, plan)]).await;
         let (prior, rest) = REORDERED.split_at(6);
         let log = handle.get(SESSION).unwrap();
         let lease = log.reserve_turn(&id).await.unwrap();
@@ -271,7 +302,7 @@ async fn restart_reordered(live: bool) {
     }
 }
 
-async fn card_edits(live: bool, cases: &[(&str, &str, Option<usize>)]) {
+async fn card_edits(live: bool, plan: &str, cases: &[(&str, &str, Option<usize>)]) {
     use rah_protocol::ContextItem;
     let mut failures = Vec::new();
     for step in [40, 20] {
@@ -291,7 +322,7 @@ async fn card_edits(live: bool, cases: &[(&str, &str, Option<usize>)]) {
         let host = kernel(&distribution).await;
         let handle = host.handle();
         let timing = probe(&host).await;
-        let (id, _) = seed_workshop(&handle, &[], &[(26, EDIT_PLAN)]).await;
+        let (id, _) = seed_workshop(&handle, &[], &[(26, plan)]).await;
         for (index, (input, answer, count)) in cases.iter().enumerate() {
             timing.lock().unwrap().next_turn();
             let events = checked_turn(&handle, &id, input, Some(&timing)).await;
@@ -316,7 +347,7 @@ async fn card_edits(live: bool, cases: &[(&str, &str, Option<usize>)]) {
                         "{text}"
                     );
                     if *answer == "DONE" {
-                        assert!(text.contains("Every uncancelled value has a matching answer"));
+                        assert!(text.contains("literal end value \"DONE\""), "{text}");
                     } else {
                         assert!(
                             text.contains(&format!("Its current value is \"{answer}\"")),
@@ -449,11 +480,26 @@ async fn chinese_cards(live: bool) {
         (98, "项目团队名字改为 Bluebird。"),
         (99, "運輸組改名為海風。"),
     ];
+    let mut custom = aliases;
+    custom[2].1 = "更正：試件代碼更正為 R-82。";
+    custom[5].1 = "製作組更名為 Bluebird。";
+    let groups = json!({
+        "identifiers": [["樣本編號", "試件代碼"]],
+        "subjects": [["project team", "製作組"]]
+    });
     let mut failures = Vec::new();
-    for (plan, start, name, place, stale) in [
-        (aliases, "開始清單", "Bluebird", "南門", "Maple"),
-        (traditional, "開始清單", "青杉", "南門", "白樺"),
-        (mixed, "开始清单", "Bluebird", "南门", "Maple"),
+    for (plan, start, name, place, stale, config) in [
+        (aliases, "開始清單", "Bluebird", "南門", "Maple", None),
+        (traditional, "開始清單", "青杉", "南門", "白樺", None),
+        (mixed, "开始清单", "Bluebird", "南门", "Maple", None),
+        (
+            custom,
+            "開始清單",
+            "Bluebird",
+            "南門",
+            "Maple",
+            Some(groups),
+        ),
     ] {
         for step in [40, 20] {
             let dir = TempDir::new(&format!("chinese-cards-{}", RequestId::new()));
@@ -475,6 +521,13 @@ async fn chinese_cards(live: bool) {
             };
             assert!(distribution.set_config("context-default", "window_step_items", json!(step)));
             assert!(distribution.set_config("context-default", "continuation_hint", json!(true)));
+            if let Some(groups) = &config {
+                assert!(distribution.set_config(
+                    "context-default",
+                    "continuation_aliases",
+                    groups.clone()
+                ));
+            }
             let host = kernel(&distribution).await;
             let handle = host.handle();
             let timing = probe(&host).await;

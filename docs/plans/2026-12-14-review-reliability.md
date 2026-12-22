@@ -1510,6 +1510,75 @@ The combined Strata Qwen4 run passed 54/54 in 163.04 s with zero tool
 calls, including eight checks for equivalent names, sixteen earlier
 Chinese and mixed-language checks and thirty English checks.
 
+### Paired continuation measurements on 2026-12-22
+
+**Keep `continuation_hint` off by default.** Enable it for ordered replies
+when skipping a field or returning an old value would cost more than
+waiting several extra seconds. Both lists improved. The file and
+programming tasks showed no accuracy gain.
+
+| Scenario | Exact off | Exact on | Total seconds off / on | Cached input off / on |
+| --- | ---: | ---: | ---: | ---: |
+| English cards | 4/8 | 8/8 | 16.06 / 30.17 | 74.9% / 0.0% |
+| Chinese numbered list | 12/16 | 16/16 | 19.14 / 28.45 | 87.4% / 59.2% |
+| Three successive file reads | 0/6 | 0/6 | 19.25 / 28.37 | 83.4% / 66.1% |
+| Programming questions | 4/6 | 4/6 | 10.90 / 10.99 | 66.4% / 66.4% |
+| All turns | 20/36 | 28/36 | 65.35 / 97.98 | 81.6% / 51.9% |
+
+**Short follow-ups alone.** Across the two lists, each setting received
+six `next` and six `繼續` commands. This excludes starts, edits and
+lookups. Exact answers rose from 4/12 to 12/12. Median turn time rose
+from 0.354 s to 3.813 s. Cached input fell from 70,368 of 70,524 tokens
+(99.8%) to 5,578 of 37,046 (15.1%). The model reported zero cached
+tokens on ten of the twelve enabled follow-ups. Median request hook time
+was 1.58 ms off and 3.11 ms on. This comparison measures the whole
+setting, including changes to formatting instructions and tool exposure.
+It cannot isolate the cost of any single instruction.
+
+Both passes produced the same answers. Without the hint the model
+returned Brindleford instead of Willowmere and added “entrance” to
+Foxglove. On the Chinese list it skipped Violet after a lookup and
+returned DONE one turn early. Both settings read each expected file
+exactly once and included the right code, but added prose and code
+fences. Both enclosed `usize` in backticks. No other tools were called.
+
+There were 42 model requests per setting. All reported cache counts.
+Total cached input was 164,782 of 201,946 tokens off and 68,874 of
+132,616 on. Each pass repeated the same tasks on one local model.
+The totals depend on this task mix and do not predict the cost or
+accuracy of another provider or an open-ended coding session.
+
+#### Reproducing the comparison
+
+The opt-in [comparison](../../crates/rah-cli/tests/turn_soak/comparison.rs)
+runs the same prompts with `continuation_hint` off and on, then reverses
+the order for a second pass. Each scenario starts a fresh session. The
+English cards and Chinese numbered list each follow 100 synthetic
+exchanges with the default 200-item window and 40-item step. The other
+sessions start empty. The read task uses three temporary files. The
+control asks ordinary programming questions without continuation commands.
+
+The Windows test used a dedicated offline Strata endpoint on an RTX 3060
+with Qwen4-35B-A3B-Compact, MTP and thinking off, a 3,584 MiB VRAM reserve,
+temperature zero and a 512-token output limit. A short warm-up preceded
+the run. To repeat it, point the test at a local model on its listening
+port and run it alone.
+
+```powershell
+$env:RAH_SMALL_MODEL = 'Qwen4-35B-A3B-Compact'
+$env:RAH_SMALL_MODEL_PORT = '18026'
+cargo test -p rah-cli --offline --locked --test turn_soak live_continuation_comparison -- --ignored --nocapture --test-threads=1
+```
+
+Each `comparison` JSON record scores the trimmed reply against the exact
+answer. A strict match also requires one request and no tools, or two
+requests and exactly one `fs.read` for the expected path on a file turn.
+Mismatches stay in the sample. A successful test exit means the measurements
+completed. Turn times include all requests and tool calls, excluding setup
+and seeded history. Cache reuse is the sum of provider-reported cached
+input tokens divided by the sum of input tokens across requests. Missing
+counts should be reported separately.
+
 ## Branch switching regression
 
 During the full Edge suite the edit after regeneration timed out. The

@@ -828,10 +828,45 @@ to the subject in the list.
 | Laboratory | 實驗室, 实验室 |
 | Guest network | 訪客無線網路, 访客无线网络, 訪客 Wi-Fi, 访客 Wi-Fi, guest Wi-Fi network |
 
+To add your own spellings, set `continuation_aliases` in the existing
+`context-default` configuration. For example, this creates a new identifier
+group and adds 製作組 to the built-in team group.
+
+```toml
+[[plugin]]
+use = "context-default"
+[plugin.config]
+continuation_hint = true
+[plugin.config.continuation_aliases]
+identifiers = [["鏡頭編號", "Shot ID"]]
+subjects = [["project team", "製作組"]]
+```
+
+Use the complete first field in `identifiers`. In `subjects`, omit the
+suffix `名稱`, `名称`, `名字` or the English word `name`. For example,
+send these messages in order.
+
+1. `請依序提供鏡頭編號、專案團隊名稱、地點。我說「開始」時只回覆第一個值。每次收到「繼續」就只回覆下一個值。請用純文字回答。`
+2. `鏡頭編號改成 X-1。项目团队改名为 Maple。地點是南門。`
+3. `Shot ID 更正為 b-22。製作組更名為 BlueSky。`
+4. `開始`
+5. `繼續`
+
+The reminder for `開始` quotes `b-22` under 鏡頭編號. The reminder for
+`繼續` quotes `BlueSky` under 專案團隊.
+
+Each inner array needs at least two distinct spellings. Matching ignores
+ASCII case. Use letters, numbers, hyphens and underscores, with a single
+space between words. Each word can be up to 64 UTF-8 bytes and the whole
+label up to 96. Within each category, keep each spelling in one group.
+You can extend a built-in group in one array. Combining different groups
+or repeating a spelling causes a configuration error.
+
 If two list fields match the same group, the plugin omits that field's
 reminder. A later cancellation using another spelling also suppresses it.
-The plugin preserves replacement values exactly. Keep other subjects
-and the quoted start command consistent across messages.
+The plugin preserves replacement values exactly. Aliases only affect
+these correction reminders when `continuation_hint` is on. They leave the
+start command, saved To-do items and session log unchanged.
 
 For unverified sequences the hint counts visible direct replies, including the
 reply to the initial request. A new substantive request resets the count.
@@ -875,8 +910,27 @@ in the user history. Unknown labels, multiple questions and extra actions
 may start a new task.
 
 Other supported forms for step 3 include `Hall is now Green. Please
-cancel Desk.` and `請取消 Desk，將 Hall 改成 Green。`. Use an explicit
-pause for other interruptions.
+cancel Desk.`, `Please set Hall to Green and cancel Desk.` and
+`請取消 Desk，將 Hall 改成 Green。`. Use an explicit pause for other
+interruptions.
+
+You can also send a list on separate lines. For example, send this
+entire plan as one message.
+
+```text
+請依序提供每個值：
+1、入口：Iris
+2、櫃台：Elm
+3、涼亭：Hazel
+4、舞台：Cedar
+我說「開始卡片」時只回覆第一個值。每次收到「繼續」就只回覆下一個值。
+請用純文字回答。全部給完後再問就只回覆 DONE。卡片時請勿使用工具。
+```
+
+Send `開始卡片`. After the reply `Iris`, send
+`請將櫃台更正為Violet，取消涼亭。` and then `請問櫃台的值是什麼？`.
+That lookup leaves the position unchanged. The next three `繼續`
+requests should return `Violet`, `Cedar` and `DONE`.
 
 The same series accepts the following edits without advancing.
 
@@ -908,16 +962,30 @@ Invalid moves, changes to completed items and attempts to restore an
 active item suppress the specific next-value hint. The check does not
 modify a saved To-do list.
 
-This check supports 2–32 comma-separated pairs with unique labels and
-single-token labels and values, using letters, digits, hyphens or
-underscores. The original plan needs an English order and value instruction.
-Missing history, ambiguous edits and mismatched earlier answers can
-prevent a specific value hint. It does not run tools or persist a list.
+Ask for values in order, for example `Give me the values in the order
+listed`, `請依序提供每個值` or `请依次回答每个值`. Use one block of
+2–32 pairs, up to 2,048 bytes. Each label must be unique, ignoring ASCII
+case. Both labels and values must be single tokens made up of letters,
+digits, hyphens or underscores. Use `:` or `：` between a label and its value.
+
+- On one line, separate pairs with commas, semicolons, `，`, `；` or `、`.
+- On separate lines, use one pair per line. Leave the lines unmarked,
+  use the same bullet (`-`, `*` or `•`) throughout, or number them from
+  one without gaps using a consistent style (`1.`, `1)` or `1、`).
+
+Missing history, a second list, ambiguous edits or mismatched earlier
+answers can prevent a specific value hint. Mentioning a label or value
+between the plan and its start command can also suppress the hint, since
+the list may already have changed. The check does not run tools or
+persist a list.
 
 The hint stays with the current turn during tool calls. The session log and later
 turns retain the original input. This can reduce prompt cache reuse on
-the next turn. [Local tests](plans/2026-12-14-review-reliability.md#continuation-reminder-comparison)
-showed inconsistent recall and increased latency.
+the next turn. In a [local Qwen4 comparison](plans/2026-12-14-review-reliability.md#paired-continuation-measurements-on-2026-12-22),
+exact answers on short list follow-ups improved from 4/12 to 12/12,
+while median latency rose from 0.35 to 3.81 seconds. Leave the option
+off for general use. Consider enabling it for ordered tasks where a
+skipped item or a stale value would be especially costly.
 
 ### Memory
 

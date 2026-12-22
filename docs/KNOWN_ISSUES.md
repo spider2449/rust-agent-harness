@@ -145,6 +145,12 @@ confirm any corrections before continuing.
 
 ## Local Qwen4 sometimes adds explanations or formatting to short answers
 
+In the [2026-12-22 paired comparison](plans/2026-12-14-review-reliability.md#paired-continuation-measurements-on-2026-12-22),
+both settings of `continuation_hint` read the correct file on all six
+file turns per setting. Every code came with extra prose and a code
+fence. Both settings also added backticks to `usize`. The reminder
+improved list recall, but exact output still needs checking.
+
 On 2026-12-14 the opt-in [history recall test](plans/2026-12-14-review-reliability.md#recall-at-the-first-history-cut)
 failed one of ten exact comparisons on Strata. At the default step of 40,
 Qwen4 correctly identified record 10 as absent but added an explanation
@@ -172,7 +178,8 @@ also covered direct questions about one named value without a pause
 instruction. The [natural edit probe](plans/2026-12-14-review-reliability.md#edits-and-cancellations-without-a-pause-instruction)
 covered changes and cancellations of pending labels in a simple list.
 [Relative moves, insertions and restoration](plans/2026-12-14-review-reliability.md#moving-inserting-and-restoring-items)
-also work for simple labelled sequences. Free-form lists, arbitrary
+also work for simple labelled sequences. The [supported list formats](CONFIGURATION.md#short-continuation-requests)
+include numbered and bulleted rows. Free-form lists, arbitrary
 permutations and changes to completed items remain outside the supported
 next-value check. During the [default settings review](plans/2026-12-14-review-reliability.md#default-settings-review)
 the enabled run passed 30/30 and a repeat passed 29/30. In the repeat,
@@ -182,7 +189,7 @@ After [checking repeated user corrections](plans/2026-12-14-review-reliability.m
 two further runs passed 60/60. The checks also cover selected
 [Chinese and mixed-language corrections](plans/2026-12-14-review-reliability.md#chinese-and-mixed-language-corrections).
 They require visible updates with matching subjects or one of the
-[listed aliases](CONFIGURATION.md#short-continuation-requests). Arbitrary
+[built-in or configured aliases](CONFIGURATION.md#short-continuation-requests). Arbitrary
 paraphrases, other translations and missing history remain unsupported.
 
 ## Bundled Rust diagnostics: detached files without a toolchain

@@ -73,6 +73,10 @@ pub fn fallback(kind: &str) -> Help {
                 "Experimental (off by default). Help next, go on and continue follow an ordered conversation. Also reinforce plain-text replies and hide tools for recognized no-tools instructions. May reduce prompt cache reuse.",
             ),
             (
+                "continuation_aliases",
+                r#"With continuation_hint enabled, group equivalent spellings in arrays, e.g. {"identifiers":[["鏡頭編號","Shot ID"]],"subjects":[["project team","製作組"]]}. Omit the name suffix in subjects."#,
+            ),
+            (
                 "window_step_items",
                 "Trim older history in groups of up to 40 items by default to keep the prompt prefix stable. Set to 20 for smaller cuts or 1 to retain every complete turn that fits.",
             ),

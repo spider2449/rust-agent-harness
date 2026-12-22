@@ -2,7 +2,10 @@
 //! No state is persisted and only user-provided values enter the hint.
 use rah_protocol::ContextItem;
 
-use super::{is_follow_up, keeps_place, plain_text};
+mod list;
+
+use super::{is_follow_up, keeps_place, mentions_label, plain_text};
+use list::ordered_pairs;
 
 // A question about one named value can be a lookup inside a sequence.
 // Reject additional actions and questions about which item comes next.
@@ -18,7 +21,10 @@ fn lookup(text: &str) -> Option<String> {
     ) {
         return None;
     }
-    let label = if let Some(subject) = question.strip_prefix("what is the ") {
+    let label = if let Some(subject) = question
+        .strip_prefix("what is the ")
+        .or_else(|| question.strip_prefix("what's the "))
+    {
         subject.strip_prefix("value of ").or_else(|| {
             let subject = subject
                 .strip_prefix("current ")
@@ -27,6 +33,10 @@ fn lookup(text: &str) -> Option<String> {
             subject.strip_suffix(" value")
         })?
     } else {
+        let question = question
+            .strip_prefix("請問")
+            .or_else(|| question.strip_prefix("请问"))
+            .unwrap_or(question);
         question
             .strip_suffix("的值是什麼")
             .or_else(|| question.strip_suffix("的值是什么"))?
@@ -114,29 +124,17 @@ pub(super) fn token(text: &str) -> Option<&str> {
 
 const MAX_ITEMS: usize = 32;
 
-fn ordered_pairs(plan: &str) -> Option<Vec<(&str, &str)>> {
-    let lower = plan.to_ascii_lowercase();
-    if !lower.contains("in order") || !lower.contains("value") {
-        return None;
-    }
-    let mut lists = plan.split(['.', '!', '\n']).filter(|s| s.contains(':'));
-    let list = lists.next()?;
-    if lists.next().is_some() || list.len() > 2048 {
-        return None;
-    }
-    let mut pairs: Vec<(&str, &str)> = Vec::new();
-    for part in list.split(',') {
-        let (label, value) = part.trim().split_once(':')?;
-        let label = token(label.trim())?;
-        if pairs
-            .iter()
-            .any(|(other, _)| other.eq_ignore_ascii_case(label))
-        {
-            return None;
-        }
-        pairs.push((label, token(value.trim())?));
-    }
-    (2..=MAX_ITEMS).contains(&pairs.len()).then_some(pairs)
+pub(super) fn correction_value(value: &str) -> Option<&str> {
+    // Chinese alternatives can form a single uninterrupted run of letters.
+    let value = token(value.trim())?;
+    (!value.contains('或') && !value.contains("還是") && !value.contains("还是")).then_some(value)
+}
+
+pub(super) fn correction(sentence: &str) -> Option<(&str, &str)> {
+    ["更正為", "更正为", "改為", "改为", "改成"]
+        .iter()
+        .find_map(|verb| sentence.split_once(verb))
+        .and_then(|(label, value)| Some((label.trim(), correction_value(value)?)))
 }
 
 struct Edit<'a> {
@@ -218,11 +216,11 @@ fn parse_edit(change: &str) -> Option<Edit<'_>> {
         let (anchor, relation) = target.split_at(target.char_indices().next_back()?.0);
         return placement(subject, relation, anchor, true);
     }
-    if let Some((label, value)) = change.split_once("改成") {
+    if let Some((label, value)) = correction(change) {
         let label = label.strip_prefix(['把', '將', '将']).unwrap_or(label);
         return Some(Edit {
             label: token(label.trim())?,
-            action: Action::Change(token(value.trim())?),
+            action: Action::Change(value),
         });
     }
     let change = change
@@ -252,7 +250,8 @@ fn parse_edit(change: &str) -> Option<Edit<'_>> {
             placement(subject, relation, anchor, true)
         }
         [verb, label, to, value]
-            if verb.eq_ignore_ascii_case("change") && to.eq_ignore_ascii_case("to") =>
+            if (verb.eq_ignore_ascii_case("change") || verb.eq_ignore_ascii_case("set"))
+                && to.eq_ignore_ascii_case("to") =>
         {
             Some(Edit {
                 label: token(label)?,
@@ -357,17 +356,19 @@ fn apply<'a>(entries: &mut Vec<Entry<'a>>, change: Edit<'a>) -> Option<()> {
 // A compacted request may no longer include the original stopping rule.
 // Only quote a single, unambiguous literal from the user's plan.
 fn end_value(plan: &str) -> Option<&str> {
-    let mut rules = plan.split(['.', '!', '\n']).filter_map(|sentence| {
-        let sentence = sentence.trim();
+    let mut rules = list::sentences(plan).filter_map(|sentence| {
         let lower = sentence.to_ascii_lowercase();
         [
             "after the last value reply ",
+            "after the last value, reply ",
             "after the last item reply ",
             "after the last card reply ",
+            "全部給完後再問就只回覆",
+            "全部给完后再问就只回复",
         ]
         .iter()
         .find(|prefix| lower.starts_with(**prefix))
-        .map(|prefix| &sentence[prefix.len()..])
+        .map(|prefix| sentence[prefix.len()..].trim_start())
     });
     let value = token(rules.next()?)?;
     rules.next().is_none().then_some(value)
@@ -386,15 +387,13 @@ pub(super) fn reminder(earlier: &[ContextItem], series: &[ContextItem]) -> Optio
     let pairs = ordered_pairs(&instructions)?;
     // An earlier update may have superseded the list before it started.
     // Only edits inside the observed series can be replayed unambiguously.
+    let terms: Vec<_> = pairs
+        .iter()
+        .flat_map(|(label, value)| [label.to_ascii_lowercase(), value.to_ascii_lowercase()])
+        .collect();
     for message in users.take_while(|message| *message != plan) {
-        if message
-            .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
-            .any(|word| {
-                pairs.iter().any(|(label, value)| {
-                    label.eq_ignore_ascii_case(word) || value.eq_ignore_ascii_case(word)
-                })
-            })
-        {
+        let lower = message.to_ascii_lowercase();
+        if terms.iter().any(|term| mentions_label(&lower, term)) {
             return None;
         }
     }

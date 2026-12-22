@@ -2,10 +2,24 @@
 use rah_api::{Scope, hooks::ModelBeforeRequest};
 use rah_protocol::ContextItem;
 
+mod aliases;
 mod no_tools;
 mod plain_text;
 mod rename;
 mod sequence;
+
+pub use aliases::ContinuationAliases;
+
+// A later mention can invalidate a correction. Allow adjacent Chinese
+// verbs ("取消ID") without treating "ID" inside "Riverside" as a mention.
+fn mentions_label(text: &str, label: &str) -> bool {
+    let ascii_word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    text.match_indices(label).any(|(start, _)| {
+        let end = start + label.len();
+        !(label.starts_with(ascii_word) && text[..start].ends_with(ascii_word)
+            || label.ends_with(ascii_word) && text[end..].starts_with(ascii_word))
+    })
+}
 
 // Match directives in user prose, leaving fenced examples in the original
 // model input. A longer opening fence can contain shorter example fences.
@@ -48,13 +62,18 @@ pub(super) fn register(scope: &mut Scope) {
     // After saved-task hints (25), before automatic compaction (10).
     // A decorated command is no longer a bare follow-up at priority 0.
     scope.hook_waterfall::<ModelBeforeRequest, _, _>(24, |mut request| {
-        hint_continuation(&mut request.items, true);
+        hint_continuation(&mut request.items, Stage::BeforeTrim);
         std::future::ready(request)
     });
 }
 
-pub(super) fn after_trim(items: &mut [ContextItem]) {
-    hint_continuation(items, false);
+pub(super) fn after_trim(items: &mut [ContextItem], aliases: &ContinuationAliases) {
+    hint_continuation(items, Stage::AfterTrim(aliases));
+}
+
+enum Stage<'a> {
+    BeforeTrim,
+    AfterTrim(&'a ContinuationAliases),
 }
 
 const CONTINUATION_HINT: &str = "\n\n[RAH continuation reminder: Continue with the next pending item only. \
@@ -140,7 +159,7 @@ fn visible_replies(mut history: &[ContextItem]) -> Option<(usize, usize)> {
     None
 }
 
-fn hint_continuation(items: &mut [ContextItem], before_trim: bool) {
+fn hint_continuation(items: &mut [ContextItem], stage: Stage<'_>) {
     let user = |item: &ContextItem| {
         matches!(
             item,
@@ -160,21 +179,21 @@ fn hint_continuation(items: &mut [ContextItem], before_trim: bool) {
     }
     let plain = plain_text::has_reminder(history);
     if !is_follow_up(input) {
-        if !before_trim
+        if let Stage::AfterTrim(aliases) = stage
             && plain
-            && let Some(note) = rename::first_field(history, input)
+            && let Some(note) = rename::first_field(history, input, &aliases.identifiers)
         {
             input.push_str(&note);
         }
         return;
     }
-    if before_trim && !plain {
+    if matches!(stage, Stage::BeforeTrim) && !plain {
         return;
     }
     let replies = visible_replies(history);
     // Only a verified value or end condition can be carried through a cut.
     // A generic reply count must describe the history the model can see.
-    let verified = if before_trim {
+    let verified = if matches!(stage, Stage::BeforeTrim) {
         let Some((count, skipped)) = replies else {
             return;
         };
@@ -219,9 +238,12 @@ fn hint_continuation(items: &mut [ContextItem], before_trim: bool) {
         }
         if let Some(note) = verified {
             input.push_str(&note);
-        } else if plain && skipped == 0 {
+        } else if let Stage::AfterTrim(aliases) = stage
+            && plain
+            && skipped == 0
+        {
             let (earlier, series) = history.split_at(history.len() - 2 * count);
-            if let Some(note) = rename::reminder(earlier, series) {
+            if let Some(note) = rename::reminder(earlier, series, &aliases.subjects) {
                 input.push_str(&note);
             }
         }

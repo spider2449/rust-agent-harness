@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Configure equivalent identifier and subject names with
+  `continuation_aliases` in `context-default`. The optional
+  `continuation_hint` reminder can use these spellings to track corrections.
+- Continue ordered values from English and Chinese lists on one or more
+  lines, including bullets and numbered items. The optional reminder
+  checks earlier answers and skips lookups and edits when counting replies.
+
 ## v0.45.56 (2026-12-15)
 
 - The optional `todo` feature now asks the model to maintain the session

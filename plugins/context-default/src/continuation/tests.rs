@@ -10,8 +10,20 @@ use crate::{
 };
 
 fn hint_continuation(items: &mut [ContextItem]) {
-    super::hint_continuation(items, true);
-    super::hint_continuation(items, false);
+    super::hint_continuation(items, Stage::BeforeTrim);
+    after_trim(items, &ContinuationAliases::default());
+}
+
+fn first_field(history: &[ContextItem], command: &str) -> Option<String> {
+    rename::first_field(
+        history,
+        command,
+        &ContinuationAliases::default().identifiers,
+    )
+}
+
+fn rename_hint(history: &[ContextItem], series: &[ContextItem]) -> Option<String> {
+    rename::reminder(history, series, &ContinuationAliases::default().subjects)
 }
 
 #[test]
@@ -44,9 +56,9 @@ fn chinese_corrections_match_only_the_planned_field() {
             user(renamed),
         ];
         let series = [user(start), assistant("B-22")];
-        let code = rename::first_field(&history, start).unwrap();
+        let code = first_field(&history, start).unwrap();
         assert!(code.contains("B-22") && !code.contains("A-11"));
-        let hint = rename::reminder(&history, &series).unwrap();
+        let hint = rename_hint(&history, &series).unwrap();
         assert!(hint.contains("紅杉") && !hint.contains("青松"));
         for later in [
             cancel,
@@ -55,11 +67,11 @@ fn chinese_corrections_match_only_the_planned_field() {
             "工作室改名为North West。",
         ] {
             history.push(user(later));
-            assert!(rename::reminder(&history, &series).is_none(), "{later}");
+            assert!(rename_hint(&history, &series).is_none(), "{later}");
             history.pop();
         }
         history.push(user("其他工作室改名為火山。"));
-        assert!(!rename::reminder(&history, &series).is_some_and(|text| text.contains("火山")));
+        assert!(!rename_hint(&history, &series).is_some_and(|text| text.contains("火山")));
     }
 }
 
@@ -73,25 +85,25 @@ fn aliases_match_whole_fields_and_preserve_literal_values() {
         user("專案團隊改名為藍Sky。"),
     ];
     let series = [user("开始"), assistant("b-22")];
-    let id = rename::first_field(&history, "开始").unwrap();
+    let id = first_field(&history, "开始").unwrap();
     assert!(id.contains("样本号码") && id.contains("b-22"));
-    let name = rename::reminder(&history, &series).unwrap();
+    let name = rename_hint(&history, &series).unwrap();
     assert!(name.contains("项目团队") && name.contains("藍Sky"));
     history.push(user("取消樣本號碼和项目团队名称。"));
-    assert!(rename::first_field(&history, "开始").is_none());
-    assert!(rename::reminder(&history, &series).is_none());
+    assert!(first_field(&history, "开始").is_none());
+    assert!(rename_hint(&history, &series).is_none());
     history.pop();
     history[0] = user(
         "请依次回答样本号码、樣本編號、项目团队名字、專案團隊名稱。我说「开始」就开始。请用纯文本回答。",
     );
-    assert!(rename::first_field(&history, "开始").is_none());
-    assert!(rename::reminder(&history, &series).is_none());
+    assert!(first_field(&history, "开始").is_none());
+    assert!(rename_hint(&history, &series).is_none());
     history[0] = user("请依次回答设备编号、实验室名称、地点。我说「开始」就开始。请用纯文本回答。");
     history[1] = user("設備編號改為 C-33。");
     history[3] = user("實驗室改名為 Maple。");
     history[4] = user("实验室负责人改名为 Bluebird。");
-    assert!(rename::first_field(&history, "开始").is_none());
-    assert!(rename::reminder(&history, &series).is_none());
+    assert!(first_field(&history, "开始").is_none());
+    assert!(rename_hint(&history, &series).is_none());
 }
 
 #[test]
@@ -102,11 +114,118 @@ fn network_aliases_require_a_matching_name_field() {
         user("The guest Wi-Fi network is now named Cedar."),
     ];
     let series = [user("開始"), assistant("Red")];
-    let hint = rename::reminder(&history, &series).unwrap();
+    let hint = rename_hint(&history, &series).unwrap();
     assert!(hint.contains("訪客無線網路") && hint.contains("Cedar"));
     history[0] =
         user("請依序提供顏色、員工無線網路名稱、地點。我說「開始」就開始。請用純文字回答。");
-    assert!(rename::reminder(&history, &series).is_none());
+    assert!(rename_hint(&history, &series).is_none());
+}
+
+#[tokio::test]
+async fn configured_aliases_extend_builtin_groups_and_stay_local_to_the_plugin() {
+    let aliases = json!({
+        "identifiers": [["鏡頭編號", "Shot ID"]],
+        "subjects": [["project TEAM", "製作組"]]
+    });
+    for (enabled, configured) in [(true, true), (true, false), (false, true)] {
+        let kernel = Kernel::new();
+        let mut config = json!({"continuation_hint": enabled, "environment": false});
+        if configured {
+            config["continuation_aliases"] = aliases.clone();
+        }
+        kernel
+            .mount(
+                Arc::new(ContextPlugin::new("context")),
+                MountOptions::with_config(config),
+            )
+            .await
+            .unwrap();
+        let mut history = vec![
+            user("請依序提供鏡頭編號、專案團隊名稱、地點。我說「開始」就開始。請用純文字回答。"),
+            user("鏡頭編號改成 X-1。项目团队改名为 Maple。"),
+            user("SHOT id 更正為 b-22。製作組更名為 BlueSky。"),
+            assistant("製作組更名為 Fake。"),
+        ];
+        for (command, expected) in [
+            ("開始", "鏡頭編號 is \"b-22\""),
+            ("繼續", "\"專案團隊\" is \"BlueSky\""),
+        ] {
+            history.push(user(command));
+            let shaped = kernel
+                .handle()
+                .waterfall::<ModelBeforeRequest>(request(history.clone()))
+                .await
+                .unwrap();
+            let Some(ContextItem::User { text }) = shaped.items.last() else {
+                unreachable!()
+            };
+            assert_eq!(text.contains(expected), enabled && configured, "{text}");
+            assert!(!text.contains("X-1") && !text.contains("Maple") && !text.contains("Fake"));
+            if !enabled {
+                assert_eq!(text, command);
+            }
+            history.push(assistant("b-22"));
+        }
+        kernel.shutdown().await.unwrap();
+    }
+}
+
+#[test]
+fn custom_spellings_preserve_case_and_respect_ambiguity_and_cancellation() {
+    let aliases: ContinuationAliases = serde_json::from_value(json!({
+        "identifiers": [["shot id", "ID", "鏡號", "鏡頭代碼"]],
+        "subjects": [["art crew", "Art", "美術組", "美术部"]]
+    }))
+    .unwrap();
+    let mut history = vec![
+        user("請依序回答Shot ID、Art Crew Name、地點。我說「開始」就開始。請用純文字回答。"),
+        user("鏡號改為 A-1。美術組更名為 Red。"),
+        user("鏡頭代碼改成 b-2。美术部改名为 BlueSky。"),
+        user("Start at Riverside."),
+    ];
+    let series = [user("開始"), assistant("b-2")];
+    let id = |items: &[ContextItem]| rename::first_field(items, "開始", &aliases.identifiers);
+    let name = |items: &[ContextItem]| rename::reminder(items, &series, &aliases.subjects);
+    assert!(id(&history).unwrap().contains("Shot ID is \"b-2\""));
+    assert!(
+        name(&history)
+            .unwrap()
+            .contains("\"Art Crew\" is \"BlueSky\"")
+    );
+    history.push(user("取消ID和Art名稱。"));
+    assert!(id(&history).is_none() && name(&history).is_none());
+    history.pop();
+    history[0] = user(
+        "請依序回答Shot ID、鏡號、Art Crew Name、美術組名稱。我說「開始」就開始。請用純文字回答。",
+    );
+    assert!(id(&history).is_none() && name(&history).is_none());
+    history[0] =
+        user("請依序回答特效鏡號、美術組主管名稱、地點。我說「開始」就開始。請用純文字回答。");
+    assert!(id(&history).is_none() && name(&history).is_none());
+}
+
+#[test]
+fn invalid_aliases_are_rejected_before_mount_even_if_hints_are_off() {
+    use rah_api::Plugin;
+    let plugin = ContextPlugin::new("context");
+    for group in [
+        json!([["畫面"]]),
+        json!([["畫面", " "]]),
+        json!([["畫面", "壞\n標籤"]]),
+        json!([["畫面", "bad,field"]]),
+        json!([["畫面", "a".repeat(97)]]),
+        json!([["SHOT", "shot"]]),
+        json!([["畫面", "Shot"], ["鏡頭", "shot"]]),
+        json!([["專案團隊", "甲組"], ["project team", "乙組"]]),
+        json!([["project team", "實驗室"]]),
+    ] {
+        let config = json!({"continuation_aliases": {"subjects": group}});
+        let err = plugin.check_config(&config).unwrap_err();
+        assert!(
+            err.to_string().contains("continuation_aliases.subjects"),
+            "{err}"
+        );
+    }
 }
 
 #[test]
@@ -121,12 +240,12 @@ fn bilingual_renames_ignore_fences_and_require_matching_subjects() {
     ];
     let series = [user("begin"), assistant("Red")];
     history.push(user("範例：\n```\ndesign team 改名為 Fake。\n```"));
-    let hint = rename::reminder(&history, &series).unwrap();
+    let hint = rename_hint(&history, &series).unwrap();
     assert!(hint.contains("Blue-Sky") && !hint.contains("Fake"));
     history[2] = user("design group 改名為 Blue-Sky。");
-    assert!(rename::reminder(&history, &series).is_none());
+    assert!(rename_hint(&history, &series).is_none());
     history[2] = user("The  is now named Invalid.");
-    assert!(rename::reminder(&history, &series).is_none());
+    assert!(rename_hint(&history, &series).is_none());
 }
 
 #[test]
@@ -142,10 +261,10 @@ fn start_command_requires_consistent_repeated_field_updates() {
         assistant("Its new code is BAD."),
         new.clone(),
     ];
-    let note = rename::first_field(&history, "begin").unwrap();
+    let note = first_field(&history, "begin").unwrap();
     assert!(note.contains("\"X-2\"") && !note.contains("X-1") && !note.contains("BAD"));
-    assert!(rename::first_field(&history, "begin again").is_none());
-    assert!(rename::first_field(&history[1..], "begin").is_none());
+    assert!(first_field(&history, "begin again").is_none());
+    assert!(first_field(&history[1..], "begin").is_none());
     for later in [
         "The blue sample moved. Its new code is X-3.",
         "The green box moved. Its new code is X-3.",
@@ -154,7 +273,7 @@ fn start_command_requires_consistent_repeated_field_updates() {
     ] {
         let mut items = history.to_vec();
         items.push(user(later));
-        assert!(rename::first_field(&items, "begin").is_none(), "{later}");
+        assert!(first_field(&items, "begin").is_none(), "{later}");
     }
 }
 
@@ -205,7 +324,7 @@ fn uncertain_renames_do_not_reinforce_a_stale_value() {
     let older = user("We renamed the research lab group to River.");
     let latest = user("The research lab group is now named Sky.");
     let series = [user("start"), assistant("Blue")];
-    let note = |messages: &[ContextItem]| rename::reminder(messages, &series);
+    let note = |messages: &[ContextItem]| rename_hint(messages, &series);
     assert!(
         note(&[plan.clone(), older.clone(), latest.clone()])
             .unwrap()
@@ -662,6 +781,130 @@ fn structural_edits_reject_conflicts_and_invalid_targets() {
 }
 
 #[test]
+fn list_formats_keep_the_next_answer_through_a_lookup_and_correction() {
+    for (plan, start, question, edit) in [
+        (
+            "Please give me the values in the order shown:\n- Gate: Red\n- Desk: Blue\n- Hall: Gold\nWhen I say 'start list', begin. Plain text only. Never use tools for list. After the last value, reply DONE.",
+            "start list",
+            "What's the current Hall value?",
+            "Please set Hall to Teal and cancel Desk.",
+        ),
+        (
+            "請依序提供每個值。\n1. Gate：Red\n2. Desk：Blue\n3. Hall：Gold\n我說「開始清單」就開始。請用純文字回答。清單時請勿使用工具。全部給完後再問就只回覆 DONE。",
+            "開始清單",
+            "請問Hall的值是什麼？",
+            "請把 Hall 更正為 Teal，取消 Desk。",
+        ),
+        (
+            "请依次回答每个值。门口：Red，柜台：Blue，大厅：Gold。我说「开始清单」就开始。请用纯文本回答。清单时请勿使用工具。全部给完后再问就只回复 DONE。",
+            "开始清单",
+            "请问大厅的值是什么？",
+            "请将大厅改为Teal，取消柜台。",
+        ),
+    ] {
+        let mut history = vec![user(plan), assistant("OK"), user(start), assistant("Red")];
+        for (message, answer) in [(question, "Gold"), (edit, "OK")] {
+            history.push(user(message));
+            assert!(no_tools::requested(&history), "{message}");
+            history.push(assistant(answer));
+        }
+        assert_eq!(visible_replies(&history), Some((1, 2)));
+        for (input, expected, answer) in [
+            ("繼續", "Its current value is \"Teal\"", "Teal"),
+            ("next", "literal end value \"DONE\"", "DONE"),
+        ] {
+            history.push(user(input));
+            let mut items = history.clone();
+            plain_text::remind(&mut items);
+            super::hint_continuation(&mut items, Stage::BeforeTrim);
+            let Some(ContextItem::User { text }) = items.last() else {
+                unreachable!()
+            };
+            assert!(text.contains(expected), "{plan}: {text}");
+            assert!(!text.contains("Blue") && !text.contains("Gold"), "{text}");
+            history.push(assistant(answer));
+        }
+    }
+}
+
+#[test]
+fn single_block_lists_accept_consistent_markers_and_preserve_literal_values() {
+    let series = [user("begin"), assistant("Red")];
+    for list in [
+        "Give me the values in order: Gate: Red; Hall: b-22.",
+        "請依序回答每個值：Gate：Red、Hall：b-22。",
+        "Please give values in order, one per reply.\nGate: Red\r\nHall: b-22",
+        "Give values in order.\n* Gate: Red\n* Hall: b-22",
+        "Give values in order.\n• Gate: Red\n• Hall: b-22",
+        "Give values in order.\n1) Gate: Red\n2) Hall: b-22",
+    ] {
+        let plan = user(&format!("{list}\nWhen I say 'begin', start."));
+        let hint = sequence::reminder(&[plan], &series);
+        assert!(
+            hint.is_some_and(|note| note.contains("Its current value is \"b-22\"")),
+            "{list}"
+        );
+    }
+}
+
+#[test]
+fn malformed_or_ambiguous_lists_never_supply_a_partial_answer() {
+    let series = [user("begin"), assistant("Red")];
+    for list in [
+        "Gate: Red, Hall: Lake.v2.",
+        "Gate: Red, Hall: Blue. Desk: Gold, Exit: Grey.",
+        "Gate: Red, Hall: Blue。大廳：Gold。",
+        "Gate: Red, Hall: Blue\n- missing",
+        "- Gate: Red\n- Hall: Blue\n- missing",
+        "- Gate: Red\n- missing\n- Hall: Blue",
+        "1. Gate: Red\n3. Hall: Blue",
+        "1. Gate: Red\n2. Hall: Blue\n2. Desk: Gold",
+        "- Gate: Red\n2. Hall: Blue",
+        "Gate: Red\nHall: Blue\nAnother list\nDesk: Gold",
+        "- Gate: Red\n- gate: Blue",
+        "- Gate: Red\n- Hall: Blue or Green",
+        "- Gate: Red\n- Hall: 藍或綠",
+        "- Gate: Red\n- Hall: Blue\n-",
+        "Gate: Red\nHall: Blue\nDesk: ",
+        "```\nGate: Red, Hall: Blue\n```",
+    ] {
+        let plan = user(&format!(
+            "Give values in order.\n{list}\nWhen I say 'begin', start."
+        ));
+        assert!(sequence::reminder(&[plan], &series).is_none(), "{list}");
+    }
+    for directive in [
+        "Do not give values in order.",
+        "請不要依序提供每個值。",
+        "Give values in any order.",
+    ] {
+        let plan = user(&format!(
+            "{directive}\n- Gate: Red\n- Hall: Blue\nWhen I say 'begin', start."
+        ));
+        assert!(
+            sequence::reminder(&[plan], &series).is_none(),
+            "{directive}"
+        );
+    }
+}
+
+#[test]
+fn unsegmented_corrections_before_start_do_not_restore_old_list_values() {
+    let plan = user("Give values in order. Gate: Red, Hall: Blue. When I say 'begin', start.");
+    let series = [user("begin"), assistant("Red")];
+    for message in [
+        "把Hall改成Green。",
+        "請取消Hall。",
+        "Blue已經不是正確答案。",
+    ] {
+        assert!(
+            sequence::reminder(&[plan.clone(), user(message)], &series).is_none(),
+            "{message}"
+        );
+    }
+}
+
+#[test]
 fn natural_edits_preserve_the_position_and_apply_in_order() {
     let plan = user(
         "Give values in order. Gate: Iris, Desk: Elm, Bus: Birch. When I say 'start list', begin. Plain text only. Never use tools for list.",
@@ -708,6 +951,9 @@ fn natural_edits_do_not_apply_partial_or_unrelated_changes() {
         "Cancel Bus and change Gatehouse to Elm.",
         "Change Bus to Blue and open a file.",
         "Change Bus to two words.",
+        "Set Bus to Red and check the calendar.",
+        "請將Bus更正為紅或藍。",
+        "請問Bus的值是什麼？再往下。",
         "請取消 Bus 嗎？",
         "Reply only OK.",
     ] {
@@ -921,7 +1167,7 @@ fn before_trim_requires_a_complete_matching_sequence() {
     ];
     let prepare = |mut items: Vec<ContextItem>| {
         plain_text::remind(&mut items);
-        super::hint_continuation(&mut items, true);
+        super::hint_continuation(&mut items, Stage::BeforeTrim);
         let Some(ContextItem::User { text }) = items.pop() else {
             unreachable!()
         };
