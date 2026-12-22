@@ -138,7 +138,7 @@ pub fn fallback(kind: &str) -> Help {
             ),
             (
                 "restore_workspace",
-                "Reopen the last active workspace folder on startup (true).",
+                "Reopen the latest session with an available project on startup (true). Set false to use the configured root.",
             ),
             (
                 "approval_timeout_secs",

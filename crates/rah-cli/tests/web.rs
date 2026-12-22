@@ -37,7 +37,12 @@ config = { bind = "127.0.0.1:0" }
 /// Starts the Web UI over a configuration file with user keys, where the
 /// settings it saves are kept (ADR 0067).
 async fn start(name: &str, adjust: impl FnOnce(&mut Distribution)) -> Web {
-    start_in(TempDir::new(name), adjust).await
+    // These tests explicitly work in the fixture's workspace, like --root.
+    start_in(TempDir::new(name), |distribution| {
+        distribution.set_config("frontend-web", "restore_workspace", json!(false));
+        adjust(distribution);
+    })
+    .await
 }
 
 async fn start_in(dir: TempDir, adjust: impl FnOnce(&mut Distribution)) -> Web {
@@ -1272,7 +1277,7 @@ async fn the_workspace_is_browsed_and_switched_without_a_restart() {
 }
 
 #[tokio::test]
-async fn restarting_reopens_the_last_active_project() {
+async fn restarting_follows_the_latest_session_over_the_last_browsed_folder() {
     let web = start("web-reopen", |_| {}).await;
     let other = web.dir.0.join("other");
     std::fs::create_dir(&other).unwrap();
@@ -1286,6 +1291,14 @@ async fn restarting_reopens_the_last_active_project() {
         )
         .await;
     assert_eq!(opened["remembered"], true);
+    let session = web.json(web.post("/api/sessions")).await;
+    assert_eq!(session["workspace"], opened["root"]);
+    // A folder visited without starting a session should not win at startup.
+    web.json(
+        web.request(reqwest::Method::PUT, "/api/workspace")
+            .json(&json!({ "root": web.dir.workspace() })),
+    )
+    .await;
     web.kernel.shutdown().await.unwrap();
 
     let web = start_in(web.dir, |_| {}).await;
@@ -1315,7 +1328,13 @@ async fn restarting_reopens_the_last_active_project() {
     std::fs::remove_dir_all(other).unwrap();
     let web = start_in(web.dir, |_| {}).await;
     let workspace = web.json(web.get("/api/workspace")).await;
-    assert!(workspace["root"].as_str().unwrap().ends_with("workspace"));
+    assert!(workspace["root"].is_null(), "{workspace}");
+    assert_eq!(workspace["folders"], json!([]));
+    assert!(web.json(web.get("/api/status")).await["workspace"].is_null());
+    assert_eq!(
+        web.json(web.get("/api/git/changes")).await["repos"],
+        json!([])
+    );
     web.kernel.shutdown().await.unwrap();
 }
 
@@ -1600,6 +1619,54 @@ async fn git_changes_and_diffs_are_shown_and_branches_switched() {
     assert_eq!(switched["branch"], "side", "{switched}");
     let changes = web.json(web.get("/api/git/changes")).await;
     assert_eq!(changes["repos"][0]["branch"], "side", "{changes}");
+}
+
+#[tokio::test]
+async fn git_views_stay_inside_a_project_below_the_repository_root() {
+    let web = start("web-project-under-repo", |_| {}).await;
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=tester@example.com",
+            ])
+            .args(args)
+            .current_dir(&web.dir.0)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    let project = web.dir.workspace();
+    std::fs::write(project.join("inside.txt"), "before\n").unwrap();
+    git(&["add", "workspace/inside.txt"]);
+    git(&["commit", "-q", "-m", "project file"]);
+    std::fs::write(web.dir.0.join("outside.txt"), "unrelated").unwrap();
+    std::fs::write(project.join("inside.txt"), "after\n").unwrap();
+    std::fs::create_dir(project.join("src")).unwrap();
+    std::fs::write(project.join("src/a.rs"), "a").unwrap();
+    std::fs::write(project.join("src/b.rs"), "b").unwrap();
+
+    let status = web.json(web.get("/api/status")).await;
+    let root = &status["workspace"]["git"];
+    assert_eq!(root["changed"], 1, "{status}");
+    assert_eq!(root["untracked"], 2, "{status}");
+    let listing = web.json(web.get("/api/git/changes")).await;
+    let paths: Vec<_> = listing["repos"][0]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|change| change["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["inside.txt", "src/a.rs", "src/b.rs"]);
+    let diff = web.json(web.get("/api/git/diff?path=inside.txt")).await;
+    let patch = diff["text"].as_str().unwrap();
+    assert!(
+        patch.contains("+after") && !patch.contains("workspace/"),
+        "{patch}"
+    );
 }
 
 #[tokio::test]

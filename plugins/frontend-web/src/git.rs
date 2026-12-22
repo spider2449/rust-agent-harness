@@ -6,7 +6,7 @@
 //! entry. Every view takes the repository as `repo`, its folder relative to
 //! the workspace root (empty for the root).
 //!
-//! Every view is one `git` run through the `sandbox` service in the
+//! Every view runs `git` through the `sandbox` service in the
 //! repository's folder: a fixed argument vector, never a shell, with
 //! `--no-optional-locks` (no index writes), `--literal-pathspecs` (a path is
 //! only a path), `--no-ext-diff` and `--no-textconv` (no configured diff
@@ -65,6 +65,12 @@ async fn git(
     args: &[&str],
     stdout_bytes: usize,
 ) -> Result<GitOutput, ApiError> {
+    if crate::workspace::selected(shared).is_none() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Open a project before using Git.".into(),
+        ));
+    }
     let sandbox = shared.kernel.get(SANDBOX).ok_or_else(|| {
         ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -191,6 +197,9 @@ pub(crate) async fn nested_repos(root: &Path) -> Vec<String> {
 /// nested ones. Change paths are relative to the workspace root. Without any
 /// repository, `{error}`: a state to show, not a failed request.
 pub(crate) async fn changes(State(shared): State<AppState>) -> ApiResult {
+    if crate::workspace::selected(&shared).is_none() {
+        return Ok(Json(json!({ "repos": [] })));
+    }
     let root = repo_changes(&shared, String::new()).await?;
     let nested = match files::workspace_root(&shared).await {
         Ok(path) => nested_repos(&path).await,
@@ -224,6 +233,8 @@ async fn repo_changes(shared: &AppState, repo: String) -> Result<Value, ApiError
             "--branch",
             "-z",
             "--untracked-files=all",
+            "--",
+            ".",
         ],
         1024 * 1024,
     )
@@ -238,7 +249,25 @@ async fn repo_changes(shared: &AppState, repo: String) -> Result<Value, ApiError
     let (branch, mut changes) = parse_status(&output.stdout);
     let truncated = output.truncated || changes.len() > MAX_CHANGES;
     changes.truncate(MAX_CHANGES);
-    if !repo.is_empty() {
+    // A project can be a subdirectory of a larger work tree. The pathspec
+    // limits changes to this project, but -z still names them from Git's root.
+    if repo.is_empty()
+        && !changes.is_empty()
+        && tokio::fs::symlink_metadata(files::workspace_root(shared).await?.join(".git"))
+            .await
+            .is_err()
+    {
+        let output = git(shared, "", &["rev-parse", "--show-prefix"], 64 * 1024).await?;
+        let prefix = output.stdout.trim_end_matches(['\r', '\n']);
+        changes.retain_mut(|change| {
+            for key in ["path", "orig"] {
+                if let Some(path) = change[key].as_str() {
+                    change[key] = json!(path.strip_prefix(prefix));
+                }
+            }
+            change["path"].is_string()
+        });
+    } else if !repo.is_empty() {
         for change in &mut changes {
             for key in ["path", "orig"] {
                 if let Some(path) = change[key].as_str() {
@@ -399,7 +428,13 @@ pub(crate) async fn diff(
     if inner.is_empty() {
         return Err(ApiError(StatusCode::BAD_REQUEST, "no file named".into()));
     }
-    let base = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+    let base = [
+        "diff",
+        "--relative",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+    ];
     let with_head = [&base[..], &["HEAD", "--", inner]].concat();
     let output = match git(&shared, &repo, &with_head, MAX_PATCH).await {
         Ok(output) => output,

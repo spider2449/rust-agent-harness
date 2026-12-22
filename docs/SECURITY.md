@@ -477,10 +477,12 @@ Behind the same token and checks, and likewise unreachable from tools:
   and refuses stale edits. Another process can still change the tree or
   file between the final check and replacement. Manual saves are separate
   from model tools, their permission settings and their undo history.
-- `GET /api/status` runs one read-only `git status` in the workspace
-  through the `sandbox` service.
-- `GET /api/git/changes` and `/api/git/diff` each run one read-only `git`
-  command the same way: a fixed argument vector with `--no-optional-locks`
+- `GET /api/status` and `GET /api/git/changes` run read-only `git status`
+  through the `sandbox` service for the active project and its repositories.
+  Both limit the list to the project directory with `-- .`. For projects
+  inside a larger work tree, the changes view uses `git rev-parse --show-prefix`
+  to return project-relative paths. Without an open project, both skip Git.
+- The Git views, including `/api/git/diff`, use fixed arguments with `--no-optional-locks`
   (no index writes), `--literal-pathspecs` (no pathspec magic), and for
   diffs `--no-ext-diff` and `--no-textconv` (no configured diff programs).
   A path must pass the file browser's checks and is passed after `--`, so

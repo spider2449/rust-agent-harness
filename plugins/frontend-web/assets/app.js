@@ -215,7 +215,8 @@ function currentInfo() {
 
 async function loadSessions() {
   state.sessions = await api("/sessions");
-  state.sessions.sort((a, b) => (b.updated || b.created) - (a.updated || a.created));
+  const latest = (info) => Math.max(info.updated || 0, info.created);
+  state.sessions.sort((a, b) => latest(b) - latest(a) || b.created - a.created);
   renderSessions();
   renderHeader();
 }
@@ -410,7 +411,7 @@ function renderSessions() {
 // Before working in a session, use the folder it belongs to, so its history
 // and its tool calls refer to the same files.
 async function ensureWorkspace(info) {
-  if (!info?.workspace || !state.workspace || sameFolder(info.workspace, state.workspace)) return true;
+  if (!info?.workspace || sameFolder(info.workspace, state.workspace)) return true;
   try {
     const result = await api("/workspace", { method: "PUT", body: JSON.stringify({ root: info.workspace }) });
     state.workspaceInfo = result.workspace;
@@ -665,11 +666,11 @@ async function undoLast() {
     showNotice(error.message);
   }
   reloadFiles().catch(report);
-  if (git.loaded) loadGit();
   await loadChanges();
 }
 
 async function newSession() {
+  if (!state.workspace) return openWorkspacePicker({ startSession: true });
   const info = await api("/sessions", { method: "POST" });
   await openSession(info.id);
 }
@@ -1848,8 +1849,10 @@ function showPanel(view) {
     saveSidePrefs({ open: true, view });
   }
   selectTab(region, view);
-  if (view === "files" && !files.dirs.has("")) loadDir("").catch(treeError);
-  if (view === "files" && !git.loaded) loadGit();
+  if (view === "files" && state.workspace) {
+    if (!files.dirs.has("")) loadDir("").catch(treeError);
+    if (!git.loaded) loadGit();
+  }
   if (view === "plugins") loadPlugins().catch(report);
   if (views.has(view)) renderView(view);
 }
@@ -2186,18 +2189,21 @@ function folderQuery(folder) {
 }
 
 async function loadDir(path, folder = "") {
+  const workspace = state.workspace;
   const listing = await api(`/files?path=${encodeURIComponent(path)}${folderQuery(folder)}`);
+  if (workspace !== state.workspace) return;
   if (path === "" && !folder) files.root = listing.root;
   files.dirs.set(dirKey(folder, path), listing);
   renderTree();
 }
 
-// A turn may have changed files: reload the open folders and files.
+// A save, a turn or a branch switch can change the work tree. Start a
+// fresh Git read alongside the open folders and tabs, even mid-refresh.
 async function reloadFiles() {
-  if (!files.dirs.has("")) {
-    if (git.loaded) await loadGit();
-    return;
-  }
+  const hasTree = files.dirs.has("");
+  if (!hasTree && !git.loaded && !git.loading) return;
+  const changes = loadGit({ fresh: true });
+  if (!hasTree) return changes;
   const keys = [...files.expanded].filter((key) => files.dirs.has(key));
   files.dirs.clear();
   for (const key of keys) {
@@ -2212,7 +2218,7 @@ async function reloadFiles() {
   renderTree();
   for (const file of files.open) await readFile(file);
   renderFile();
-  await loadGit();
+  await changes;
 }
 
 // Keep unsaved tabs bound to the folder they came from, even if another
@@ -2233,10 +2239,13 @@ function resetFiles() {
   $("tree").replaceChildren();
   renderFile();
   git.loaded = false;
+  git.loading = null;
+  git.repos = [];
+  git.byPath.clear();
   git.collapsed.clear();
   git.collapsedDirs.clear();
   renderGit();
-  if (panelShown("files")) {
+  if (state.workspace && panelShown("files")) {
     loadDir("").catch(treeError);
     loadGit();
   }
@@ -2257,7 +2266,8 @@ function treeNodes(path, depth, folder = "") {
     item.setAttribute("role", "treeitem");
     const button = el("button");
     button.type = "button";
-    button.title = entry.path;
+    const change = !folder && !entry.dir && git.byPath.get(entry.path);
+    button.title = change ? changeTitle(change) : entry.path;
     button.dataset.path = entry.path;
     button.style.setProperty("--depth", depth);
     const open = entry.dir && files.expanded.has(key);
@@ -2266,8 +2276,9 @@ function treeNodes(path, depth, folder = "") {
     button.append(
       el("span", "caret", entry.dir ? (open ? "▾" : "▸") : ""),
       el("span", "icon-glyph", entry.dir ? "▣" : "▢"),
-      el("span", "", entry.name),
+      el("span", change ? "change-name" : "", entry.name),
     );
+    if (change) button.append(changeBadge(change));
     button.addEventListener("click", () => {
       if (!entry.dir) {
         openFile(entry.path, folder).catch(report);
@@ -2308,6 +2319,7 @@ function folderParam(folder) {
 
 function renderTreeHead() {
   const head = $("tree-root");
+  $("tree-refresh").disabled = !state.workspace;
   const info = state.workspaceInfo;
   if (severalFolders()) {
     head.textContent = info.name || "Workspace";
@@ -2373,7 +2385,8 @@ function renderTree() {
   renderTreeHead();
   const tree = $("tree");
   const scroll = tree.scrollTop;
-  tree.replaceChildren(...(severalFolders() ? workspaceFolders().map(folderNode) : treeNodes("", 0)));
+  if (!state.workspace) tree.replaceChildren();
+  else tree.replaceChildren(...(severalFolders() ? workspaceFolders().map(folderNode) : treeNodes("", 0)));
   tree.scrollTop = scroll;
 }
 
@@ -2732,7 +2745,8 @@ function renderFile() {
   const file = currentFile();
   $("edit-file").hidden = file?.kind !== "file" || !file.data?.editable || !!file.editor;
   if (!file) {
-    view.replaceChildren(el("div", "placeholder", "Choose a file to preview or edit."));
+    view.replaceChildren(el("div", "placeholder", state.workspace
+      ? "Choose a file to preview or edit." : "Open a session or folder to see its files."));
   } else if (file.error) {
     view.replaceChildren(el("div", "placeholder", file.error));
   } else if (!file.data) {
@@ -2769,36 +2783,54 @@ function renderFile() {
 // `focus` is the repository the user last worked with ("" for the root).
 const git = {
   loaded: false, loading: null, repos: [], error: null, signature: null, focus: null,
-  collapsed: new Set(), collapsedDirs: new Set(),
+  byPath: new Map(), collapsed: new Set(), collapsedDirs: new Set(),
 };
 
 const STATUS_NAMES = {
   M: "modified", A: "added", D: "deleted", R: "renamed", C: "copied", T: "type changed", U: "untracked", "!": "conflicted",
 };
 
-async function loadGit() {
-  if (git.loading) return git.loading;
-  git.loading = (async () => {
+async function readGit() {
+  try {
     // The other folders' branches come with the workspace.
     if (severalFolders()) await loadWorkspace();
-    try {
-      const listing = await api("/git/changes");
-      // Not a repository (or no Git): a state, not a failure.
-      if (listing.error) throw new Error(listing.error);
-      Object.assign(git, { repos: listing.repos, error: null });
-    } catch (error) {
-      Object.assign(git, { repos: [], error: error.message });
-    } finally {
-      git.loaded = true;
-      git.loading = null;
-    }
-    renderGit();
-  })();
-  return git.loading;
+    return await api("/git/changes");
+  } catch (error) {
+    return { error: error.message };
+  }
+}
+
+async function loadGit({ fresh = false } = {}) {
+  if (!state.workspace) return;
+  if (git.loading && !fresh) return git.loading;
+  const request = readGit();
+  git.loading = request;
+  const listing = await request;
+  // A save or a workspace switch can supersede a slow response.
+  if (git.loading !== request) return;
+  git.loading = null;
+  git.loaded = true;
+  git.repos = listing.repos || [];
+  git.error = listing.error || null;
+  git.byPath.clear();
+  for (const repo of git.repos) {
+    for (const change of repo.changes || []) git.byPath.set(change.path, change);
+  }
+  renderGit();
+  if (files.dirs.has("")) renderTree();
 }
 
 function branchLabel(branch) {
   return branch && branch !== "(detached)" ? `⎇ ${branch}` : branch ? "⎇ detached" : "";
+}
+
+function changeTitle(change) {
+  const name = STATUS_NAMES[change.status] || change.status;
+  return `${change.path}\n${name}${change.staged ? " (staged)" : ""}${change.orig ? `\nfrom ${change.orig}` : ""}`;
+}
+
+function changeBadge({ status }) {
+  return el("span", `badge-status status-${status === "!" ? "conflict" : status}`, status);
 }
 
 function changeItem(change, depth, repo) {
@@ -2808,12 +2840,11 @@ function changeItem(change, depth, repo) {
   button.dataset.path = change.path;
   const opens = change.status === "U" ? change.path : `diff:${change.path}`;
   if (files.current === opens) button.classList.add("open-file");
-  const name = STATUS_NAMES[change.status] || change.status;
-  button.title = `${change.path}\n${name}${change.staged ? " (staged)" : ""}${change.orig ? `\nfrom ${change.orig}` : ""}`;
+  button.title = changeTitle(change);
   button.style.setProperty("--depth", depth);
   button.append(
     el("span", "change-name", folderName(change.path)),
-    el("span", `badge-status status-${change.status === "!" ? "conflict" : change.status}`, change.status),
+    changeBadge(change),
   );
   // Untracked files have no diff: their content is the change.
   button.addEventListener("click", () => (change.status === "U" ? openFile(change.path) : openDiff(change.path, repo)).catch(report));
@@ -2984,6 +3015,8 @@ function otherFolderSection(folder) {
 
 function renderGit() {
   $("git-tree-view").setAttribute("aria-pressed", String(Boolean(state.prefs.git_tree_view)));
+  $("git-refresh").disabled = !state.workspace;
+  $("git-tree-view").disabled = !state.workspace;
   const others = workspaceFolders().filter((folder) => !folder.active);
   const several = git.repos.length > 1 || others.length > 0;
   const header = $("git-branch");
@@ -2991,6 +3024,10 @@ function renderGit() {
   header.textContent = only ? branchLabel(only.branch) : "";
   header.dataset.repo = only ? only.path : "";
   const body = $("git-body");
+  if (!state.workspace) {
+    body.replaceChildren();
+    return;
+  }
   const scroll = body.scrollTop;
   const sections = others.map(otherFolderSection);
   if (!git.loaded || git.error) {
@@ -4330,8 +4367,9 @@ async function loadStatus() {
   if (request < state.statusShown) return;
   state.statusShown = request;
   const workspace = status.workspace || {};
-  // Undefined until the first status: nothing has moved yet.
-  const moved = state.workspace !== undefined && !sameFolder(state.workspace, workspace.root) && (state.workspace || workspace.root);
+  // The first status selects the startup session's folder. Avoid loading
+  // the process directory while that selection is still unknown.
+  const moved = !sameFolder(state.workspace, workspace.root) && (state.workspace || workspace.root);
   state.workspace = workspace.root || null;
   if (moved) {
     resetFiles();
@@ -4339,7 +4377,9 @@ async function loadStatus() {
   }
   // Another window may have changed the folders or the name.
   const info = state.workspaceInfo;
-  if (moved || !info || (workspace.folders ?? 1) !== info.folders.length || (workspace.name || null) !== (info.name || null)) {
+  if (!state.workspace) {
+    state.workspaceInfo = null;
+  } else if (moved || !info || (workspace.folders ?? 1) !== info.folders.length || (workspace.name || null) !== (info.name || null)) {
     loadWorkspace().catch(() => {});
   }
   const several = (workspace.folders || 0) > 1;
@@ -4539,7 +4579,7 @@ function recentButton(entry) {
   if (typeof entry === "string") return folderButton(entry, entry, false, () => browse(entry));
   const label = `${entry.name || folderName(entry.folders[0])} (${entry.folders.length} ${entry.folders.length === 1 ? "folder" : "folders"})`;
   const item = folderButton(label, entry.folders.join("\n"), false, async () => {
-    if (await openRecent(entry)) $("workspace-dialog").close();
+    if (await openRecent(entry)) finishWorkspacePicker();
   });
   item.querySelector("button").prepend(el("span", "kind", "⧉"));
   return item;
@@ -4609,15 +4649,25 @@ async function browse(path) {
   $("ws-dirs").replaceChildren(...dirs);
 }
 
-async function openWorkspacePicker() {
+async function openWorkspacePicker({ startSession = false } = {}) {
   const recent = recentWorkspaces();
   $("ws-recent-block").hidden = recent.length === 0;
   $("ws-recent").replaceChildren(...recent.map(recentButton));
   await loadWorkspace();
   renderDialogWorkspace();
   $("ws-add").hidden = !state.workspaceInfo?.folders?.length;
-  $("workspace-dialog").showModal();
+  const dialog = $("workspace-dialog");
+  dialog.startSession = startSession;
+  $("ws-use").textContent = startSession ? "Start session here" : "Open folder";
+  dialog.showModal();
   await browse(state.workspace);
+}
+
+function finishWorkspacePicker() {
+  const dialog = $("workspace-dialog");
+  const start = dialog.open && dialog.startSession;
+  dialog.close();
+  if (start && state.workspace) newSession().catch(report);
 }
 
 // The dialog's buttons: open the folder alone (a new workspace, as VS
@@ -4625,7 +4675,7 @@ async function openWorkspacePicker() {
 async function pickerChange(button, body) {
   button.disabled = true;
   try {
-    if (await changeWorkspace(body, (error) => workspaceError(error.message))) $("workspace-dialog").close();
+    if (await changeWorkspace(body, (error) => workspaceError(error.message))) finishWorkspacePicker();
   } finally {
     button.disabled = false;
   }
@@ -4842,7 +4892,8 @@ async function start() {
     savePrefs("git_tree_view");
     renderGit();
   });
-  $("git-refresh").addEventListener("click", () => loadGit());
+  $("git-refresh").addEventListener("click", () => loadGit({ fresh: true }));
+  renderTree();
   renderFile();
   renderGit();
   $("refresh-plugins").addEventListener("click", () => loadPlugins().catch(report));
@@ -4876,10 +4927,10 @@ async function start() {
   try {
     await loadCatalog();
     await loadPlugins();
-    // The workspace decides which sessions are listed and opened first.
+    // The server has selected the latest available project or an explicit root.
     await loadStatus().catch(() => {});
     await loadSessions();
-    const first = state.sessions.find((info) => !state.workspace || sameFolder(info.workspace, state.workspace));
+    const first = state.sessions.find((info) => sameFolder(info.workspace, state.workspace));
     if (first) await openSession(first.id);
   } catch (error) {
     showNotice(error.message);

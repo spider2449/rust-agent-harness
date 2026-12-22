@@ -5,8 +5,9 @@
 //! where tools work. The file browser shows every folder, and source control
 //! reads the active folder through the sandbox (the others only show their
 //! checked-out branch, read from Git's `HEAD` file). The folders are kept in
-//! `storage` under the key `workspace`; when the active root is none of them
-//! (`rah --root` named another folder), the workspace is that folder alone.
+//! `storage` under the key `workspace`. The latest session selects the active
+//! folder at startup unless a root was explicitly requested. Without either,
+//! the workspace stays empty until the user opens a folder.
 //!
 //! `GET /api/workspace` describes the workspace. `PUT /api/workspace {root,
 //! folders, name}` makes `root` the active folder (asking the distribution's
@@ -26,7 +27,7 @@ use axum::{
     extract::{Query, State},
     http::StatusCode,
 };
-use rah_api::{admin::ADMIN, sandbox::SANDBOX, storage::STORAGE};
+use rah_api::{admin::ADMIN, sandbox::SANDBOX, session::SESSION, storage::STORAGE};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -89,17 +90,9 @@ pub(crate) async fn active_root(shared: &Shared) -> Option<String> {
     Some(plain(&canonical))
 }
 
-/// The stored folders, read from `storage` on first use.
+/// The last set of folders can still describe a multi-root session project.
 async fn stored(shared: &Shared) -> Folders {
-    if let Some(folders) = shared
-        .folders
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-    {
-        return folders;
-    }
-    let loaded = match shared.kernel.get(STORAGE) {
+    match shared.kernel.get(STORAGE) {
         Some(storage) => storage
             .get(shared.id.as_str(), STORED)
             .await
@@ -108,47 +101,76 @@ async fn stored(shared: &Shared) -> Folders {
             .and_then(|bytes| serde_json::from_slice::<Folders>(&bytes).ok())
             .unwrap_or_default(),
         None => Folders::default(),
+    }
+}
+
+/// Match the session list's order. Unavailable projects and old sessions
+/// without a folder cannot supply a root for file tools.
+async fn latest_project(shared: &Shared) -> Option<String> {
+    let mut sessions = shared.kernel.get(SESSION)?.list().await.ok()?;
+    sessions.sort_by_key(|info| std::cmp::Reverse((info.updated.max(info.created), info.created)));
+    let mut checked = std::collections::HashSet::new();
+    for path in sessions.into_iter().filter_map(|info| info.workspace) {
+        if Path::new(&path).is_absolute()
+            && checked.insert(path.clone())
+            && let Ok(root) = folder(&path).await
+            && same(&root, &path)
+        {
+            return Some(root);
+        }
+    }
+    None
+}
+
+/// Select the project before serving any file, Git or status requests.
+pub(crate) async fn open_last(shared: &Shared, restore: bool) {
+    let Some(active) = active_root(shared).await else {
+        return;
     };
+    let root = if restore {
+        let Some(project) = latest_project(shared).await else {
+            return;
+        };
+        if !same(&active, &project) {
+            let Some(admin) = shared.kernel.get(ADMIN) else {
+                return;
+            };
+            if let Err(error) = admin.set_workspace(Path::new(&project)).await {
+                shared.notices.emit(
+                    "restore-project",
+                    &format!("Cannot reopen {project}: {error}"),
+                );
+                return;
+            }
+        }
+        project
+    } else {
+        active
+    };
+    let saved = stored(shared).await;
+    let mut next = effective(&saved, Some(&root));
+    next.root = Some(root);
+    *shared
+        .folders
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(next);
+}
+
+pub(crate) fn selected(shared: &Shared) -> Option<Folders> {
     shared
         .folders
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get_or_insert(loaded)
         .clone()
 }
 
-/// Select the saved active folder before serving the first request. Older
-/// records with one folder also identify the active project unambiguously.
-pub(crate) async fn open_last(shared: &Shared, use_saved: bool) {
-    let Some(active) = active_root(shared).await else {
-        return;
-    };
-    let saved = stored(shared).await;
-    let previous = saved.root.as_deref().or(match saved.folders.as_slice() {
-        [only] => Some(only.as_str()),
-        _ => None,
-    });
-    if use_saved
-        && let Some(path) = previous
-        && saved.contains(path)
-        && !same(path, &active)
-        && Path::new(path).is_absolute()
-        && let Some(admin) = shared.kernel.get(ADMIN)
-        && admin.set_workspace(Path::new(path)).await.is_ok()
-    {
-        return;
-    }
-    let mut next = effective(&saved, Some(&active));
-    next.root = Some(active);
-    if next != saved {
-        remember(shared, &next).await;
-    }
-}
-
-/// The workspace as it is now, and the active root.
+/// A sandbox may have a startup directory without a project being open.
 pub(crate) async fn current(shared: &Shared) -> (Option<String>, Folders) {
+    let Some(selected) = selected(shared) else {
+        return (None, Folders::default());
+    };
     let root = active_root(shared).await;
-    let folders = effective(&stored(shared).await, root.as_deref());
+    let folders = effective(&selected, root.as_deref());
     (root, folders)
 }
 
@@ -248,7 +270,8 @@ async fn set_owned(shared: AppState, request: SetWorkspace) -> ApiResult {
     }
     let root = folder(root).await?;
     let _switch = shared.workspace_switch.lock().await;
-    let (active, workspace) = current(&shared).await;
+    let active = active_root(&shared).await;
+    let workspace = selected(&shared).unwrap_or_default();
     let mut next = match request.folders {
         Some(paths) => {
             if paths.len() > MAX_FOLDERS {
@@ -346,9 +369,7 @@ pub(crate) async fn readable_folder(
     let (root, workspace) = current(shared).await;
     let wanted = match folder.map(str::trim) {
         Some(folder) if !folder.is_empty() => folder.to_owned(),
-        _ => root.ok_or_else(|| {
-            unavailable("no workspace folder is set (no `sandbox` service)".into())
-        })?,
+        _ => root.ok_or_else(|| unavailable("Open a project to browse files.".into()))?,
     };
     let canonical = tokio::fs::canonicalize(&wanted)
         .await

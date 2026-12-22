@@ -272,16 +272,23 @@ free port, and says so.
   changes, the model, and the tool count; it names the loop, or that no
   policy guards tool calls, only when they are not the usual ones. Click
   the folder icon to open another folder or add one; like a multi-root workspace in
-  VS Code, tools and Git work in the active folder. Desktop and `rah web` reopen
-  the last active folder and its workspace on the next launch. An explicit
-  `--root` takes precedence. If the saved folder is unavailable, RAH opens
-  the normal startup folder. The right-hand panel shows files, Git changes
-  and diffs per repository, and a collapsible session activity log.
+  VS Code, tools and Git work in the active folder. Desktop and `rah web`
+  reopen the most recently updated session with an available project folder.
+  Its folder becomes active before the file tree and Git changes load.
+  If none is available, the workspace stays empty. Choose **New session**
+  to pick a project or open a folder directly. An explicit `--root` takes
+  precedence and limits automatic session selection to that folder.
+  The right-hand panel shows files, Git changes and diffs per repository,
+  and a collapsible session activity log.
 - **Editing files** works in any workspace folder. Open an existing UTF-8
   text file up to 512 KiB and click **Edit**. Use **Save** or **Ctrl+S**
   (**⌘S** on macOS) in the editor. **Done** returns to the preview.
-  A dot marks tabs with unsaved edits. Drafts stay in this window while you
-  switch tabs or refresh the tree. If the file changed on disk, saving stops
+  A dot marks tabs with unsaved edits. Saving refreshes the Git status
+  for the active folder. The file tree and **Source control** show the same
+  Git markers, including **M** for modified files and **U** for untracked
+  files. To see changes in another workspace folder, make it active.
+  Drafts stay in this window while you switch tabs or refresh the tree.
+  If the file changed on disk, saving stops
   and your draft stays open. Copy any changes you want to keep before using
   **Discard** to reload the file. Manual saves are outside the agent's undo
   history.

@@ -942,6 +942,15 @@ async fn relationship_graph_supports_inspection_filter_zoom_pan_and_expansion() 
 /// test's directory too).
 async fn start_with(name: &str, adjust: impl FnOnce(&mut Distribution, &TempDir)) -> Web {
     let dir = TempDir::new(name);
+    // The ordinary browser fixtures supply a project explicitly, like --root.
+    start_in(dir, |distribution, dir| {
+        distribution.set_config("frontend-web", "restore_workspace", json!(false));
+        adjust(distribution, dir);
+    })
+    .await
+}
+
+async fn start_in(dir: TempDir, adjust: impl FnOnce(&mut Distribution, &TempDir)) -> Web {
     // A configuration file, so settings saved in the page are kept (ADR 0067).
     let mut distribution = from_file(&dir);
     distribution.plugin.push(
@@ -2884,6 +2893,233 @@ async fn workspace_editor_preserves_drafts_and_detects_external_changes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn startup_is_empty_or_opens_the_most_recent_session_with_its_project() {
+    let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
+        eprintln!("skipped: set RAH_TEST_BROWSER to a Chromium-based browser to run this test");
+        return;
+    };
+    let _one = ONE_BROWSER.lock().await;
+    let dir = TempDir::new("web-browser-resume");
+    let project = dir.0.join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("work.txt"), "project file").unwrap();
+    std::fs::write(dir.workspace().join("unrelated.txt"), "startup file").unwrap();
+    let status = Command::new("git")
+        .args(["init", "-q", "-b", "topic"])
+        .current_dir(&project)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let web = start_in(dir, |_, _| {}).await;
+    let browser = Browser::launch(PathBuf::from(program), "web-browser-resume");
+    let mut page = browser.page().await;
+    page.call("Page.navigate", json!({ "url": web.url })).await;
+    page.wait("the page to connect", "connected()").await;
+    page.eval("showPanel('files'); true").await;
+    assert_eq!(
+        page.eval(
+            "!state.workspace && !state.current && !folderItems().length && \
+             !treeNames().length && !byId('git-body').textContent && !shown(byId('status-git')) && \
+             !requests.some(r => ['GET /api/files', 'GET /api/git/changes'].includes(r.what))"
+        )
+        .await,
+        true
+    );
+    page.screenshot("workspace-empty").await;
+    page.eval("byId('new-session').click(); true").await;
+    page.wait(
+        "the project picker",
+        "byId('workspace-dialog').open && byId('ws-path').value",
+    )
+    .await;
+    page.eval("byId('ws-cancel').click(); true").await;
+    assert_eq!(page.eval("api('/sessions')").await, json!([]));
+    page.eval("byId('new-session').click(); true").await;
+    page.wait(
+        "the reopened picker",
+        "byId('workspace-dialog').open && !shown(byId('ws-add'))",
+    )
+    .await;
+    page.eval(&format!(
+        "byId('ws-path').value = {}; byId('ws-use').click(); true",
+        json!(project)
+    ))
+    .await;
+    page.wait(
+        "a session in the chosen project",
+        "currentInfo()?.workspace.endsWith('project') && !!treeButton('work.txt')",
+    )
+    .await;
+    let recent = page.eval("state.current").await;
+    page.eval("api('/sessions/' + state.current + '/title', {method:'PUT', body: JSON.stringify({title:'Resume here'})})").await;
+    // A different project was browsed last and has a newer creation, but
+    // the first session was updated more recently. Avoid a wall-clock sleep.
+    page.eval(&format!(
+        "changeWorkspace({{root: {}}})",
+        json!(web.dir.workspace())
+    ))
+    .await;
+    page.eval("api('/sessions', {method:'POST'})").await;
+    page.call("Page.navigate", json!({"url": "about:blank"}))
+        .await;
+    web._kernel.shutdown().await.unwrap();
+    let log = web
+        .dir
+        .sessions()
+        .join(format!("{}.jsonl", recent.as_str().unwrap()));
+    std::fs::File::options()
+        .write(true)
+        .open(log)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+        .unwrap();
+
+    let web = start_in(web.dir, |_, _| {}).await;
+    page.call("Page.navigate", json!({ "url": web.url })).await;
+    page.wait(
+        "the latest session, its files and its Git branch",
+        "connected() && headTitle() === 'Resume here' && state.sessions.length === 2 && \
+         byId('status-root').textContent === 'project' && byId('tree-root').textContent === 'project' && \
+         treeNames().join() === 'work.txt' && byId('status-git').textContent === 'topic ● 1' && \
+         !!changeButton('work.txt') && !byId('input').disabled",
+    ).await;
+    assert_eq!(page.eval("state.current").await, recent);
+    page.screenshot("workspace-reopened").await;
+
+    // Once the latest project is gone the next available session wins.
+    page.call("Page.navigate", json!({"url": "about:blank"}))
+        .await;
+    web._kernel.shutdown().await.unwrap();
+    std::fs::rename(&project, web.dir.0.join("moved")).unwrap();
+    let web = start_in(web.dir, |_, _| {}).await;
+    page.call("Page.navigate", json!({ "url": web.url })).await;
+    page.wait(
+        "the next available session",
+        "connected() && currentInfo()?.workspace.endsWith('workspace') && \
+         treeNames().join() === 'unrelated.txt' && !changeButton('work.txt')",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_save_refreshes_git_even_during_an_older_refresh() {
+    let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
+        eprintln!("skipped: set RAH_TEST_BROWSER to a Chromium-based browser to run this test");
+        return;
+    };
+    let _one = ONE_BROWSER.lock().await;
+    let web = start("web-browser-save-git").await;
+    let workspace = web.dir.workspace();
+    std::fs::write(workspace.join("notes.txt"), "before\n").unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=tester@example.com",
+            ])
+            .args(args)
+            .current_dir(&workspace)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    };
+    git(&["init", "-q", "-b", "trunk"]);
+    git(&["add", "notes.txt"]);
+    git(&["commit", "-q", "-m", "add notes"]);
+
+    let browser = Browser::launch(PathBuf::from(program), "web-browser-save-git");
+    let mut page = browser.page().await;
+    page.call("Page.navigate", json!({ "url": web.url })).await;
+    page.wait("the page to connect", "connected()").await;
+    page.eval("showPanel('files'); true").await;
+    page.wait(
+        "a clean repository",
+        "treeButton('notes.txt') && byId('status-git').textContent === 'trunk' && \
+         byId('git-body').textContent.includes('No changes')",
+    )
+    .await;
+    page.eval("treeButton('notes.txt').click(); true").await;
+    page.wait("an editable file", "shown(byId('edit-file'))")
+        .await;
+    page.eval(
+        "byId('edit-file').click(); window.draft = document.activeElement; draft.select(); true",
+    )
+    .await;
+    page.call("Input.insertText", json!({"text": "after!\n"}))
+        .await;
+    assert_eq!(
+        page.eval(
+            "byId('status-git').textContent === 'trunk' && !changeButton('notes.txt') && \
+                   !treeButton('notes.txt').querySelector('.badge-status')"
+        )
+        .await,
+        true
+    );
+
+    // Hold a real, clean Git listing until the post-save one has arrived.
+    page.eval(
+        r#"{
+        const original = window.fetch;
+        window.fetch = async (path, options) => {
+            if (path !== '/api/git/changes') return original(path, options);
+            window.fetch = original;
+            const response = await original(path, options);
+            await new Promise(resolve => { window.releaseGit = resolve; });
+            return response;
+        };
+        window.oldGit = loadGit();
+        true
+    }"#,
+    )
+    .await;
+    page.wait("the pre-save Git response", "!!window.releaseGit")
+        .await;
+    page.eval("document.querySelector('.file-edit-bar [aria-label=\"Save\"]').click(); true")
+        .await;
+    page.wait(
+        "the post-save Git count",
+        "document.querySelector('.edit-state').textContent === 'Saved' && \
+         byId('status-git').textContent === 'trunk ● 1'",
+    )
+    .await;
+    page.wait(
+        "the post-save Git listing",
+        "changeButton('notes.txt')?.querySelector('.badge-status')?.textContent === 'M' && \
+         treeButton('notes.txt')?.querySelector('.badge-status')?.textContent === 'M'",
+    )
+    .await;
+    page.eval("releaseGit(); oldGit").await;
+    assert_eq!(page.eval("!!changeButton('notes.txt')").await, true);
+    page.screenshot("workspace-save-git").await;
+
+    page.eval("changeButton('notes.txt').click(); true").await;
+    page.wait(
+        "the saved diff",
+        "byId('file-view').textContent.includes('+after!')",
+    )
+    .await;
+    page.eval("treeButton('notes.txt').click(); true").await;
+    page.wait("the open editor", "shown(draft)").await;
+
+    // Saving the original contents again should clear the modification.
+    page.eval("draft.focus(); draft.select(); true").await;
+    page.call("Input.insertText", json!({"text": "before\n"}))
+        .await;
+    page.eval("draft.dispatchEvent(new KeyboardEvent('keydown', {key:'s', ctrlKey:true})); true")
+        .await;
+    page.wait(
+        "a clean working tree after the second save",
+        "document.querySelector('.edit-state').textContent === 'Saved' && \
+         byId('status-git').textContent === 'trunk' && !changeButton('notes.txt') && \
+         byId('git-body').textContent.includes('No changes') && \
+         treeButton('notes.txt') && !treeButton('notes.txt').querySelector('.badge-status')",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_workspace_of_several_folders_is_shown_in_the_browser() {
     let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
         eprintln!("skipped: set RAH_TEST_BROWSER to a Chromium-based browser to run this test");
@@ -2987,7 +3223,8 @@ async fn a_workspace_of_several_folders_is_shown_in_the_browser() {
         "byId('status-root').textContent.endsWith('other') && \
          byId('status-git').textContent.startsWith('side') && \
          state.workspaceInfo.folders.length === 2 && \
-         state.workspaceInfo.folders[1].active",
+         state.workspaceInfo.folders[1].active && \
+         !!treeButton('there.txt')?.querySelector('.status-U')",
     )
     .await;
     assert_eq!(

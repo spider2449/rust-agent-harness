@@ -93,6 +93,9 @@ fn provider(kernel: &KernelHandle, instance: Option<String>) -> Value {
 }
 
 async fn workspace(shared: &Shared) -> Value {
+    let Some(selected) = crate::workspace::selected(shared) else {
+        return Value::Null;
+    };
     let (kernel, stop) = (&shared.kernel, &shared.stop);
     let Some(sandbox) = kernel.get(SANDBOX) else {
         return Value::Null;
@@ -130,9 +133,10 @@ async fn workspace(shared: &Shared) -> Value {
         // The root is no repository, the folders below it hold some.
         Err(_) => json!({ "repos": repos }),
     };
-    let (_, folders) = crate::workspace::current(shared).await;
+    let root = root.map(|root| display_path(&root));
+    let folders = crate::workspace::effective(&selected, root.as_deref());
     json!({
-        "root": root.map(|root| display_path(&root)),
+        "root": root,
         "name": folders.name,
         "folders": folders.folders.len(),
         "git": git,
@@ -172,6 +176,9 @@ async fn git_status(
                 "status",
                 "--porcelain=v2",
                 "--branch",
+                "--untracked-files=all",
+                "--",
+                ".",
             ])
             .map(String::from)
             .collect(),

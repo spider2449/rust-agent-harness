@@ -15,7 +15,8 @@
 //! - `GET /api/info`: tools and whether a policy guards them.
 //! - `GET /api/status`: the workspace root and the Git state of each of its
 //!   repositories (through the `sandbox` service), the model and loop the
-//!   next turn uses, and whether a policy guards tools.
+//!   next turn uses, and whether a policy guards tools. The workspace is
+//!   null until a project is selected.
 //! - `GET /api/workspace`: the workspace's name and folders (a multi-root
 //!   workspace, as in VS Code); the active one is the `sandbox` service's
 //!   root, where tools work. `PUT /api/workspace {root, folders, name}` makes
@@ -223,7 +224,7 @@ pub(crate) struct Shared {
     pub workspace_switch: tokio::sync::Mutex<()>,
     /// Keep the read, merge, write and theme notification in order across windows.
     pub preference_writes: tokio::sync::Mutex<()>,
-    /// The workspace's folders, once read from `storage` (see [`workspace`]).
+    /// The open project's folders. None until a session or folder is selected.
     pub folders: std::sync::Mutex<Option<workspace::Folders>>,
 }
 

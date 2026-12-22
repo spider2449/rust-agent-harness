@@ -680,7 +680,7 @@ button.danger { color: var(--bad); border-color: var(--bad); }
 .git-body .count:empty { display: none; }
 .git-body .tree { overflow: visible; flex: none; padding-bottom: 0.285714rem; }
 .changes .change-folder { padding: 0.142857rem 0.714286rem; font-size: 0.857143rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.changes .change-name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.tree .change-name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
 .changes .change-directory button { padding-left: calc(0.571429rem + min(var(--depth, 0) * 1rem, 35%)); }
 .changes .change-directory > button { color: var(--muted); }
 .badge-status { flex: none; width: 1.4em; text-align: center; font: 600 0.785714rem/1.4 ui-monospace, Consolas, monospace; }
