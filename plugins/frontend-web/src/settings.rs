@@ -22,7 +22,7 @@ use rah_api::{
     PluginId, PluginStatus,
     admin::{ADMIN, AdminError, ConfigChange, ModelEffort, MountRequest, PluginAdmin},
     host::HostNotice,
-    storage::STORAGE,
+    storage::{KvStore, STORAGE},
     ui::{MAX_PANEL_ID_BYTES, ViewSpec, panels},
 };
 use serde::{Deserialize, Serialize};
@@ -364,7 +364,7 @@ async fn apply(
     )))
 }
 /// Preferences of the Web UI, shared by every browser on this `rah`
-/// (`GET|PUT /api/preferences`), stored under the key `preferences`: kept
+/// (`GET|PUT|PATCH /api/preferences`), stored under the key `preferences`: kept
 /// with the rest of the user's data instead of one browser's storage.
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -544,18 +544,40 @@ impl Preferences {
     }
 }
 
-/// `GET /api/preferences`; the defaults when nothing is stored.
-pub(crate) async fn preferences(State(shared): State<AppState>) -> ApiResult {
-    let stored = match shared.kernel.get(STORAGE) {
-        Some(storage) => storage
-            .get(shared.id.as_str(), PREFERENCES)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|bytes| serde_json::from_slice::<Preferences>(&bytes).ok()),
-        None => None,
+/// An absent entry starts with defaults. A failed read must never let a
+/// partial update overwrite the other preferences with defaults.
+async fn read_preferences(
+    shared: &Shared,
+    storage: Option<&dyn KvStore>,
+) -> Result<Preferences, ApiError> {
+    let Some(storage) = storage else {
+        return Ok(Preferences::default());
     };
-    Ok(Json(json!(stored.unwrap_or_default())))
+    let bytes = storage
+        .get(shared.id.as_str(), PREFERENCES)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not read preferences.".into(),
+            )
+        })?;
+    match bytes {
+        Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Invalid stored preferences.".into(),
+            )
+        }),
+        None => Ok(Preferences::default()),
+    }
+}
+
+pub(crate) async fn preferences(State(shared): State<AppState>) -> ApiResult {
+    let storage = shared.kernel.get(STORAGE);
+    Ok(Json(json!(
+        read_preferences(&shared, storage.as_deref()).await?
+    )))
 }
 
 /// `PUT /api/preferences`.
@@ -563,14 +585,49 @@ pub(crate) async fn set_preferences(
     State(shared): State<AppState>,
     Json(preferences): Json<Preferences>,
 ) -> ApiResult {
+    let _write = shared.preference_writes.lock().await;
+    let storage = shared.kernel.get(STORAGE);
+    write_preferences(&shared, storage.as_deref(), preferences, true).await
+}
+
+/// Each top-level field replaces that field in the latest stored copy.
+/// Deserializing the result keeps the same types and limits as PUT.
+pub(crate) async fn patch_preferences(
+    State(shared): State<AppState>,
+    Json(changes): Json<serde_json::Map<String, Value>>,
+) -> ApiResult {
+    let _write = shared.preference_writes.lock().await;
+    // One service handle for both operations, even if storage is remounted.
+    let storage = shared.kernel.get(STORAGE);
+    let mut merged = json!(read_preferences(&shared, storage.as_deref()).await?);
+    let notify_theme = changes.contains_key("theme");
+    for (key, value) in changes {
+        merged[key] = value;
+    }
+    let preferences = serde_json::from_value(merged)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error.to_string()))?;
+    write_preferences(&shared, storage.as_deref(), preferences, notify_theme).await
+}
+
+async fn write_preferences(
+    shared: &Shared,
+    storage: Option<&dyn KvStore>,
+    preferences: Preferences,
+    notify_theme: bool,
+) -> ApiResult {
     let preferences = preferences.checked()?;
-    let remembered = match (shared.kernel.get(STORAGE), serde_json::to_vec(&preferences)) {
+    let remembered = match (storage, serde_json::to_vec(&preferences)) {
         (Some(storage), Ok(bytes)) => storage
             .put(shared.id.as_str(), PREFERENCES, &bytes)
             .await
             .is_ok(),
         _ => false,
     };
+    if remembered && notify_theme {
+        shared
+            .approvals
+            .notify(json!({ "type": "theme", "theme": preferences.theme }));
+    }
     let mut reply = json!(preferences);
     reply["remembered"] = json!(remembered);
     Ok(Json(reply))

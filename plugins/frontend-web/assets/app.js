@@ -137,13 +137,23 @@ async function api(path, options = {}) {
   return body;
 }
 
-// Saves `state.prefs` on the server, once changes stop for a moment (a drag
-// saves once). Not remembered when the save fails; nothing depends on it.
+// Send only the settings this window changed. A full snapshot could undo
+// a theme selected in another window, even before its notification arrives.
+async function patchPrefs(changes, label) {
+  const result = await api("/preferences", { method: "PATCH", body: JSON.stringify(changes) });
+  if (!result.remembered) throw new Error(`${label} could not be saved. Please try again.`);
+}
+
+// Coalesce layout and navigation changes without dropping earlier fields.
 let prefsTimer = null;
-function savePrefs() {
+const changedPrefs = new Set();
+function savePrefs(...keys) {
+  for (const key of keys) changedPrefs.add(key);
   clearTimeout(prefsTimer);
   prefsTimer = setTimeout(() => {
-    api("/preferences", { method: "PUT", body: JSON.stringify(state.prefs) }).catch(() => {});
+    const changes = Object.fromEntries([...changedPrefs].map((key) => [key, state.prefs[key]]));
+    changedPrefs.clear();
+    patchPrefs(changes, "Preferences").catch(() => {});
   }, 300);
 }
 
@@ -243,7 +253,7 @@ function folderOpen(key, here, searching) {
 
 function toggleFolder(key, open) {
   folderChoices()[key] = open;
-  savePrefs();
+  savePrefs("folders");
   renderSessions();
 }
 
@@ -1671,7 +1681,7 @@ function sidePrefs() {
 
 function saveSidePrefs(change) {
   state.prefs.side = { ...sidePrefs(), ...change };
-  savePrefs();
+  savePrefs("side");
 }
 
 // ---- Layout -----------------------------------------------------------------
@@ -2622,11 +2632,28 @@ function currentTheme() {
   return THEMES.some(([id]) => id === state.prefs.theme) ? state.prefs.theme : "system";
 }
 
+let themeRevision = 0;
+let savingTheme = false;
+
 // `data-theme` picks a theme; without it the system decides (see app.css).
 function applyTheme() {
+  ++themeRevision;
   const theme = currentTheme();
   if (theme === "system") delete document.documentElement.dataset.theme;
   else document.documentElement.dataset.theme = theme;
+  const select = $("theme");
+  if (select) select.value = theme;
+}
+
+// Catch up on changes missed before connecting or during a disconnect.
+// A delayed read cannot supersede a newer selection or notification.
+async function refreshTheme() {
+  if (savingTheme) return;
+  const revision = themeRevision;
+  const { theme } = await api("/preferences");
+  if (revision !== themeRevision) return;
+  state.prefs.theme = theme;
+  applyTheme();
 }
 
 function currentUiScale() {
@@ -2642,7 +2669,7 @@ function toggleWrap() {
   const wrap = !state.prefs.wrap_files;
   state.prefs.wrap_files = wrap;
   state.prefs.wrap_activity = wrap;
-  savePrefs();
+  savePrefs("wrap_files", "wrap_activity");
   applyWrap();
   renderFile();
 }
@@ -3070,7 +3097,7 @@ function setupSplit({ handle, name, keys, step, size, bounds, apply, current, va
       return;
     }
     state.prefs.layout = { ...layout(), [name]: value };
-    savePrefs();
+    savePrefs("layout");
   };
   // The CSS limits (min and max sizes) hold a saved size that no longer fits.
   const saved = Number(stored ? stored.get() : layout()[name]);
@@ -3287,6 +3314,7 @@ function connect() {
     if ($("notice-text").textContent === NOT_CONNECTED) showNotice("");
     // A switch made while this window was not connected sent no notice here.
     loadGroups();
+    refreshTheme().catch(() => {});
     refreshStatus();
   });
   socket.addEventListener("message", (message) => {
@@ -3302,6 +3330,9 @@ function connect() {
       if (state.running) setBusyPhase(`Running ${busy.tool || "a tool"}…`);
     } else if (data.type === "groups") {
       loadGroups();
+    } else if (data.type === "theme") {
+      state.prefs.theme = data.theme ?? undefined;
+      applyTheme();
     } else if (data.type === "model_settings_changed") {
       refreshStatus();
     } else if (data.type === "layout") {
@@ -4423,7 +4454,7 @@ function rememberWorkspace(info) {
     ? { ...(info.name ? { name: info.name } : {}), folders, root: info.root }
     : info.root;
   state.prefs.recent_workspaces = [entry, ...recentWorkspaces().filter((item) => !sameRecent(item, entry))].slice(0, 8);
-  savePrefs();
+  savePrefs("recent_workspaces");
 }
 
 async function loadWorkspace() {
@@ -4808,7 +4839,7 @@ async function start() {
   setupLayout();
   $("git-tree-view").addEventListener("click", () => {
     state.prefs.git_tree_view = !state.prefs.git_tree_view;
-    savePrefs();
+    savePrefs("git_tree_view");
     renderGit();
   });
   $("git-refresh").addEventListener("click", () => loadGit());

@@ -394,11 +394,12 @@ handler decides is denied (ADR 0072).
 
 Behind the same token and checks, and likewise unreachable from tools:
 
-- `PUT /api/preferences` stores the UI's preferences in `storage` (key
-  `preferences`): the display setting, recent workspaces (paths the user
-  picked; at most 8), the folders open in the session list (at most 1000)
-  and the side panel layout. They change only how the page looks and what
-  the folder picker suggests.
+- `PUT /api/preferences` replaces the UI's preferences in `storage` (key
+  `preferences`). `PATCH` replaces only the supplied top-level fields. Both
+  validate the complete result, including display settings, recent workspaces
+  (at most 8), the folders open in the session list (at most 1000) and the
+  side panel layout. A successful theme save sends the theme name or
+  `null` for the system default to connected windows over the WebSocket.
 - `GET /api/layout` returns where the page places its panels: the mounted
   `ui-layout` provider's layout (ADR 0062), else the standard one. A layout
   is a list of known panel ids per column and carries no markup or code;

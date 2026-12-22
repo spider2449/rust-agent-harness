@@ -45,9 +45,9 @@
 //!   them in the configuration file through the `admin` service's `persist`
 //!   (ADR 0067; see [`settings`]). A reply says `remembered`, and why not in
 //!   `remember_error`.
-//!   `GET|PUT /api/preferences {raw_markdown, folders, recent_workspaces,
-//!   side, layout, git_tree_view, wrap_files, wrap_activity, theme}` keeps the UI's
-//!   preferences in `storage`, for every browser.
+//! - `GET|PUT /api/preferences` reads or replaces the UI's stored preferences.
+//!   `PATCH` replaces only the supplied top-level fields. Save a theme with
+//!   `{theme: "midnight"}` or follow the system with `{theme: null}`.
 //! - With an `admin` service: `GET /api/features` lists the distribution's
 //!   features (`{name, summary, enabled}`) and `PUT /api/features/{name}
 //!   {enabled}` turns one on or off now and keeps it in the configuration
@@ -98,7 +98,8 @@
 //!   input}`, `{type: "cancel"}`, `{type: "approval", id, approve, always,
 //!   command}`.
 //!   Server messages: `{type: "event", session, event}`, `approval_required`,
-//!   `approval_resolved`, `model_settings_changed`, `ui`, `error`.
+//!   `approval_resolved`, `model_settings_changed`, `{type: "theme", theme}`,
+//!   `ui`, `error`.
 //!
 //! The plugin answers `tool.approval` through connected browsers: with none
 //! connected it does not answer (a denial), and an unanswered request is
@@ -220,6 +221,8 @@ pub(crate) struct Shared {
     pub notices: rah_api::host::NoticeOnce,
     /// Orders workspace switches and file saves across clients.
     pub workspace_switch: tokio::sync::Mutex<()>,
+    /// Keep the read, merge, write and theme notification in order across windows.
+    pub preference_writes: tokio::sync::Mutex<()>,
     /// The workspace's folders, once read from `storage` (see [`workspace`]).
     pub folders: std::sync::Mutex<Option<workspace::Folders>>,
 }
@@ -285,6 +288,7 @@ impl Plugin for WebFrontendPlugin {
             spawner,
             notices: rah_api::host::NoticeOnce::new(scope.kernel(), scope.id().clone()),
             workspace_switch: tokio::sync::Mutex::new(()),
+            preference_writes: tokio::sync::Mutex::new(()),
             folders: std::sync::Mutex::new(None),
         });
         // What a plugin skips quietly but the user can act on (ADR 0057).
@@ -387,7 +391,9 @@ fn router(shared: AppState) -> Router {
         )
         .route(
             "/preferences",
-            get(settings::preferences).put(settings::set_preferences),
+            get(settings::preferences)
+                .put(settings::set_preferences)
+                .patch(settings::patch_preferences),
         )
         .route("/layout", get(layout::get))
         .route("/ui", get(views::list))

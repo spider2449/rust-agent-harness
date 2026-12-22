@@ -538,12 +538,8 @@ function displayForm() {
     box.disabled = true;
     settingsMessage("");
     try {
-      const result = await api("/preferences", {
-        method: "PUT",
-        body: JSON.stringify({ ...state.prefs, raw_markdown: box.checked }),
-      });
-      delete result.remembered;
-      state.prefs = { ...state.prefs, ...result };
+      await patchPrefs({ raw_markdown: box.checked }, "Markdown preference");
+      state.prefs.raw_markdown = box.checked;
       await loadTranscript();
       settingsMessage(box.checked ? "Replies are shown as Markdown source." : "Replies are shown formatted.");
     } catch (error) {
@@ -573,21 +569,29 @@ function displayForm() {
     select.append(option);
   }
   select.value = currentTheme();
+  select.disabled = savingTheme;
   select.addEventListener("change", async () => {
-    const before = currentTheme();
+    const before = state.prefs.theme;
+    savingTheme = true;
+    select.disabled = true;
     // Shown at once; kept on the server for every window on this rah.
     state.prefs.theme = select.value === "system" ? undefined : select.value;
     applyTheme();
+    const revision = themeRevision;
     settingsMessage("");
     try {
-      const result = await api("/preferences", { method: "PUT", body: JSON.stringify(state.prefs) });
-      delete result.remembered;
-      state.prefs = { ...state.prefs, ...result };
+      await patchPrefs({ theme: state.prefs.theme ?? null }, "Theme");
     } catch (error) {
-      state.prefs.theme = before === "system" ? undefined : before;
-      applyTheme();
-      select.value = before;
-      settingsMessage(error.message, true);
+      // Another window may have saved a newer theme while we waited.
+      if (revision === themeRevision) {
+        state.prefs.theme = before;
+        applyTheme();
+      }
+      if ($("settings-dialog").open) settingsMessage(error.message, true);
+      else showNotice(error.message);
+    } finally {
+      savingTheme = false;
+      if ($("theme")) $("theme").disabled = false;
     }
   });
   themes.append(select, el("small", "", "Follow the system, or pick a theme. It applies to every window of this rah, in the browser and on the desktop."));
@@ -610,10 +614,7 @@ function displayForm() {
     scale.disabled = true;
     settingsMessage("");
     try {
-      const result = await api("/preferences", { method: "PUT", body: JSON.stringify(state.prefs) });
-      if (!result.remembered) throw new Error("UI scale could not be saved. Please try again.");
-      delete result.remembered;
-      state.prefs = { ...state.prefs, ...result };
+      await patchPrefs({ ui_scale: state.prefs.ui_scale }, "UI scale");
     } catch (error) {
       state.prefs.ui_scale = before;
       applyUiScale();

@@ -226,6 +226,18 @@ impl Page {
         }
     }
 
+    /// Page.reload can return before navigation starts. The old document
+    /// may already satisfy every assertion about the saved preferences.
+    async fn reload(&mut self) {
+        self.eval("window.beforeReload = true").await;
+        self.call("Page.reload", json!({})).await;
+        self.wait(
+            "the new document to connect",
+            "!window.beforeReload && connected()",
+        )
+        .await;
+    }
+
     async fn send_message(&mut self, text: &str) {
         let text = serde_json::to_string(text).unwrap();
         self.eval(&format!(
@@ -1913,12 +1925,9 @@ async fn the_web_ui_works_in_a_real_browser() {
     assert_eq!(notices.as_array().unwrap().len(), 1, "notices: {notices:#}");
 
     // A reload keeps the token for the tab, without the fragment.
-    page.call("Page.reload", json!({})).await;
-    page.wait(
-        "the page to reconnect",
-        "connected() && entries().length > 0",
-    )
-    .await;
+    page.reload().await;
+    page.wait("the restored transcript", "entries().length > 0")
+        .await;
     assert_eq!(
         page.eval("document.querySelectorAll('#sessions li.session').length")
             .await,
@@ -2038,10 +2047,10 @@ async fn the_web_ui_works_in_a_real_browser() {
         .await;
     page.wait("the removed session plugin", "!rowOf('session-jsonl')")
         .await;
-    page.call("Page.reload", json!({})).await;
+    page.reload().await;
     page.wait(
         "the startup error after connecting",
-        "connected() && shown(byId('notice')) && \
+        "shown(byId('notice')) && \
          byId('notice-text').textContent.includes('no session service is mounted')",
     )
     .await;
@@ -2592,33 +2601,6 @@ async fn sessions_are_named_renamed_branched_exported_and_deleted_in_the_browser
          api('/preferences').then((p) => p.side?.activity_open === true)",
     )
     .await;
-    // A theme applies at once and is kept for every window.
-    page.eval(
-        "state.prefs.theme = 'midnight'; applyTheme(); \
-         api('/preferences', { method: 'PUT', body: JSON.stringify(state.prefs) }); true",
-    )
-    .await;
-    assert_eq!(
-        page.eval("document.documentElement.dataset.theme").await,
-        "midnight"
-    );
-    page.wait(
-        "the theme colours",
-        "getComputedStyle(document.body).backgroundColor === 'rgb(13, 18, 32)'",
-    )
-    .await;
-    page.wait(
-        "the saved theme",
-        "api('/preferences').then((p) => p.theme === 'midnight')",
-    )
-    .await;
-    page.eval("state.prefs.theme = undefined; applyTheme(); true")
-        .await;
-    assert_eq!(
-        page.eval("document.documentElement.dataset.theme === undefined")
-            .await,
-        true
-    );
     page.eval("treeButton('notes.txt').click(); true").await;
     page.wait(
         "a second tab",
@@ -2804,10 +2786,10 @@ async fn several_repositories_get_a_section_each_in_the_browser() {
         "api('/preferences').then((p) => p.git_tree_view === true)",
     )
     .await;
-    page.call("Page.reload", json!({})).await;
+    page.reload().await;
     page.wait(
         "the reloaded Git view",
-        "connected() && byId('git-tree-view').getAttribute('aria-pressed') === 'true'",
+        "byId('git-tree-view').getAttribute('aria-pressed') === 'true'",
     )
     .await;
 }
@@ -3223,6 +3205,137 @@ async fn settings_manage_skills_in_the_browser() {
         "byId('settings-body').textContent.includes('No local skills. Skills installed from repositories appear under Skill packages.')",
     )
     .await;
+    assert!(page.errors().is_empty());
+}
+
+async fn choose_theme(page: &mut Page, name: &str) {
+    page.eval(&format!(
+        "byId('theme').value = '{name}'; byId('theme').dispatchEvent(new Event('change')); true"
+    ))
+    .await;
+    page.wait("theme save to finish", "!byId('theme').disabled")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn theme_changes_reach_other_windows_and_preserve_file_contrast() {
+    let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
+        eprintln!("skipped: set RAH_TEST_BROWSER to run this test");
+        return;
+    };
+    let _one = ONE_BROWSER.lock().await;
+    let web = start("web-themes").await;
+    let first = Browser::launch(PathBuf::from(&program), "web-theme-first");
+    let second = Browser::launch(PathBuf::from(program), "web-theme-second");
+    let mut page = first.page().await;
+    let mut peer = second.page().await;
+    for window in [&mut page, &mut peer] {
+        window
+            .call("Page.navigate", json!({ "url": web.url }))
+            .await;
+        window.wait("the page to connect", "connected()").await;
+        window
+            .eval("openSettings('features').then(() => true)")
+            .await;
+    }
+    // Relative luminance of the actual token colors on the file background.
+    let low_contrast = r#"(() => {
+        const rgb = color => color.match(/\d+/g).map(Number);
+        const luminance = color => {
+            const [r,g,b] = rgb(color).map(n => n/255).map(v =>
+                v <= 0.04045 ? v/12.92 : ((v + 0.055)/1.055) ** 2.4);
+            return 0.2126*r + 0.7152*g + 0.0722*b;
+        };
+        const bg = luminance(getComputedStyle(byId('file-view')).backgroundColor);
+        const code = codeView('// comment\n#[test]\nfn run() { let n: i32 = 1; print!("ok"); }', 'test.rs');
+        code.append(codeView('key = 1', 'test.toml'));
+        byId('file-view').append(code);
+        const ratios = {};
+        for (const token of code.querySelectorAll('[class^="tok-"]')) {
+            const fg = luminance(getComputedStyle(token).color);
+            ratios[token.className] = (Math.max(bg,fg)+0.05)/(Math.min(bg,fg)+0.05);
+        }
+        code.remove();
+        return Object.keys(ratios).length === 8 && Object.values(ratios).every(r => r >= 4.5)
+            ? null : ratios;
+    })()"#;
+    for name in ["light", "dark", "sepia", "contrast", "midnight", "system"] {
+        choose_theme(&mut page, name).await;
+        peer.wait(
+            "the other window's theme and selector",
+            &format!(
+                "(document.documentElement.dataset.theme ?? 'system') === '{name}' && \
+                 byId('theme').value === '{name}'"
+            ),
+        )
+        .await;
+        assert_eq!(peer.eval(low_contrast).await, Value::Null, "{name}");
+        if name == "midnight" {
+            assert_eq!(
+                peer.eval("getComputedStyle(document.body).backgroundColor")
+                    .await,
+                "rgb(13, 18, 32)"
+            );
+            // Even a window that missed the notification must not write its
+            // stale theme back with the next unrelated preference.
+            peer.eval(
+                "state.prefs.theme = 'light'; applyTheme(); byId('wrap-files').click(); true",
+            )
+            .await;
+            peer.wait(
+                "Wrap to be stored",
+                "api('/preferences').then(p => p.wrap_files)",
+            )
+            .await;
+            assert_eq!(
+                peer.eval("api('/preferences').then(p => p.theme)").await,
+                name
+            );
+            peer.reload().await;
+            assert_eq!(
+                peer.eval("document.documentElement.dataset.theme").await,
+                name
+            );
+            peer.eval("openSettings('features').then(() => true)").await;
+        }
+    }
+    let stored = page.eval("api('/preferences')").await;
+    assert!(stored.get("theme").is_none());
+    assert_eq!(stored["wrap_files"], true);
+    assert!(page.errors().is_empty() && peer.errors().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn theme_save_failure_restores_the_selector_and_warns() {
+    let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
+        eprintln!("skipped: set RAH_TEST_BROWSER to run this test");
+        return;
+    };
+    let _one = ONE_BROWSER.lock().await;
+    let web = start_with("web-theme-failure", |distribution, _| {
+        assert!(distribution.set_config("storage-fs", "max_value_bytes", json!(1)));
+    })
+    .await;
+    let browser = Browser::launch(PathBuf::from(program), "web-theme-failure");
+    let mut page = browser.page().await;
+    page.call("Page.navigate", json!({ "url": web.url })).await;
+    page.wait("the page to connect", "connected()").await;
+    page.eval("openSettings('features').then(() => true)").await;
+    choose_theme(&mut page, "midnight").await;
+    assert_eq!(page.eval("byId('theme').value").await, "system");
+    assert_eq!(
+        page.eval("document.documentElement.hasAttribute('data-theme')")
+            .await,
+        false
+    );
+    assert_eq!(
+        page.eval(
+            "shown(byId('settings-message')) && \
+             byId('settings-message').textContent.includes('Theme could not be saved')"
+        )
+        .await,
+        true
+    );
     assert!(page.errors().is_empty());
 }
 

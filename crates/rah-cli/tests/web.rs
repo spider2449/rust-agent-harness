@@ -2253,6 +2253,52 @@ async fn settings_are_saved_rolled_back_when_invalid_and_restored_at_start() {
 }
 
 #[tokio::test]
+async fn preference_patches_merge_concurrent_changes_and_clear_the_theme() {
+    use reqwest::Method;
+    let web = start("web-preference-patches", |_| {}).await;
+    let patch = |changes: Value| {
+        web.request(Method::PATCH, "/api/preferences")
+            .json(&changes)
+    };
+    let read = || web.json(web.get("/api/preferences"));
+    web.json(patch(json!({"theme":"light", "ui_scale":125})))
+        .await;
+    let (theme, wrap) = tokio::join!(
+        web.json(patch(json!({"theme":"midnight"}))),
+        web.json(patch(json!({"wrap_files":true, "wrap_activity":true}))),
+    );
+    assert_eq!(theme["remembered"], true);
+    assert_eq!(wrap["remembered"], true);
+    let saved = read().await;
+    assert_eq!(saved["theme"], "midnight");
+    assert_eq!(saved["wrap_files"], true);
+    assert_eq!(saved["ui_scale"], 125);
+
+    for changes in [
+        json!({"theme":"Bad name", "wrap_files":false}),
+        json!({"unknown":null}),
+        json!({"ui_scale":201}),
+        json!({"side":{"extra":true}}),
+    ] {
+        assert_eq!(web.status(patch(changes)).await.0, 400);
+    }
+    assert_eq!(read().await, saved);
+    web.json(patch(json!({"theme":null, "wrap_files":false})))
+        .await;
+    let cleared = read().await;
+    assert!(cleared.get("theme").is_none());
+    assert!(cleared.get("wrap_files").is_none());
+    assert_eq!(cleared["wrap_activity"], true);
+    assert_eq!(cleared["ui_scale"], 125);
+
+    // Unreadable data must not be replaced with a partial set of preferences.
+    let path = web.dir.storage().join("frontend-web").join("preferences");
+    std::fs::write(&path, "invalid").unwrap();
+    assert_eq!(web.status(patch(json!({"theme":"dark"}))).await.0, 500);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "invalid");
+}
+
+#[tokio::test]
 async fn preferences_are_kept_bounded_and_survive_a_restart() {
     use reqwest::Method;
     let web = start("web-preferences", |_| {}).await;
