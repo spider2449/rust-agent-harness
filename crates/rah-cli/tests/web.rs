@@ -1353,10 +1353,13 @@ async fn workspace_files_are_listed_and_read_inside_the_workspace_only() {
         .json(web.get("/api/files/content?path=src%2Fmain.rs"))
         .await;
     assert_eq!(file["text"], "fn main() {}\n", "{file}");
+    assert_eq!(file["folder"], root["root"]);
+    assert_eq!(file["editable"], true, "{file}");
     assert_eq!(file["binary"], false);
     assert_eq!(file["truncated"], false);
     let blob = web.json(web.get("/api/files/content?path=blob.bin")).await;
     assert_eq!(blob["binary"], true, "{blob}");
+    assert_eq!(blob["editable"], false);
     assert_eq!(blob["text"], "");
 
     // Nothing outside the workspace, however it is named.
@@ -1379,6 +1382,119 @@ async fn workspace_files_are_listed_and_read_inside_the_workspace_only() {
     assert_eq!(status, 400, "a folder is not a file");
     let (status, _) = web.status(web.get("/api/files?path=missing")).await;
     assert_eq!(status, 400);
+}
+
+#[tokio::test]
+async fn workspace_editor_saves_only_the_complete_original_in_its_own_folder() {
+    use reqwest::Method;
+    let web = start("web-file-save", |_| {}).await;
+    let workspace = web.dir.workspace();
+    let file = workspace.join("note.txt");
+    let original = "\u{feff}第一行\r\n";
+    std::fs::write(&file, original).unwrap();
+    let view = web.json(web.get("/api/files/content?path=note.txt")).await;
+    assert_eq!(view["text"], original);
+    let save = |text: &str| {
+        web.request(Method::PUT, "/api/files/content").json(&json!({
+            "folder": view["folder"], "path": view["path"], "original": view["text"], "text": text,
+        }))
+    };
+    // Two editors saving the same version cannot both win, even for edits
+    // of exactly the same byte length.
+    let a = "\u{feff}第二行\r\n";
+    let b = "\u{feff}第三行\r\n";
+    let ((first, _), (second, _)) = tokio::join!(web.status(save(a)), web.status(save(b)));
+    assert!(matches!((first, second), (200, 409) | (409, 200)));
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        if first == 200 { a } else { b }
+    );
+    assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 1);
+
+    // A stale tab must never write the same relative name in a new workspace.
+    let other = web.dir.0.join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("note.txt"), original).unwrap();
+    std::fs::write(&file, original).unwrap();
+    web.json(
+        web.request(Method::PUT, "/api/workspace")
+            .json(&json!({"root": other})),
+    )
+    .await;
+    assert_eq!(web.status(save("wrong folder")).await.0, 400);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    assert_eq!(
+        std::fs::read_to_string(other.join("note.txt")).unwrap(),
+        original
+    );
+    web.kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn workspace_editor_rejects_unsafe_paths_and_lossy_previews() {
+    use reqwest::Method;
+    let web = start("web-file-readonly", |_| {}).await;
+    let workspace = web.dir.workspace();
+    let folder = web.json(web.get("/api/files")).await["root"].clone();
+    let save = |path: &str, original: &str, text: &str| {
+        web.request(Method::PUT, "/api/files/content").json(&json!({
+            "folder": folder, "path": path, "original": original, "text": text,
+        }))
+    };
+    std::fs::write(web.dir.0.join("outside.txt"), "before").unwrap();
+    for name in [".git", ".rah", "src"] {
+        std::fs::create_dir(workspace.join(name)).unwrap();
+        std::fs::write(workspace.join(name).join("data"), "before").unwrap();
+    }
+    for path in [
+        "../outside.txt",
+        ".git/data",
+        ".rah/data",
+        "src",
+        "missing",
+        "src/data:stream",
+    ] {
+        assert!(
+            (400..500).contains(&web.status(save(path, "before", "after")).await.0),
+            "{path}"
+        );
+    }
+    assert!(!workspace.join("missing").exists());
+    assert_eq!(
+        std::fs::read_to_string(web.dir.0.join("outside.txt")).unwrap(),
+        "before"
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("src/data", workspace.join("link")).unwrap();
+        assert_eq!(web.status(save("link", "before", "after")).await.0, 403);
+    }
+    for bytes in [vec![0, 1], vec![0xff], vec![b'x'; 512 * 1024 + 1]] {
+        let file = workspace.join("bad.txt");
+        std::fs::write(&file, &bytes).unwrap();
+        let view = web.json(web.get("/api/files/content?path=bad.txt")).await;
+        assert_eq!(view["editable"], false);
+        assert_eq!(
+            web.status(save("bad.txt", view["text"].as_str().unwrap(), "bad"))
+                .await
+                .0,
+            409
+        );
+        assert_eq!(std::fs::read(file).unwrap(), bytes);
+    }
+    for invalid in ["a\0b".to_owned(), "x".repeat(512 * 1024 + 1)] {
+        assert_eq!(
+            web.status(save("src/data", "before", &invalid)).await.0,
+            400
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("src/data")).unwrap(),
+        "before"
+    );
+    assert_eq!(web.status(save("src/data", "before", "")).await.0, 200);
+    assert_eq!(std::fs::read(workspace.join("src/data")).unwrap(), b"");
+    web.kernel.shutdown().await.unwrap();
 }
 
 #[tokio::test]

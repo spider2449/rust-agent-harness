@@ -6,8 +6,8 @@
 //! UI's, so a change there reaches the browser and the desktop alike; this
 //! binary only owns the window and the process lifetime (ADR 0046).
 //!
-//! Closing the window shuts the kernel down. A plugin asking to exit closes
-//! the window.
+//! Closing the window shuts the kernel down after the page has had a chance
+//! to cancel the close. A plugin asking to exit closes the window.
 
 // A release build is a GUI program without a console window on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -212,6 +212,7 @@ fn run(args: Args) -> Result<(), String> {
             .send_event(UserEvent::Exit(exit.code));
     });
     let page_proxy = event_loop.create_proxy();
+    let close_proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()
         .with_title(TITLE)
         .with_window_icon(window_icon())
@@ -265,7 +266,24 @@ fn run(args: Args) -> Result<(), String> {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => 0,
+            } => {
+                // Dropping a WebView bypasses the browser's beforeunload
+                // prompt. Let the page cancel without blocking the event loop.
+                let proxy = close_proxy.clone();
+                if let Some((view, _)) = &shown
+                    && view.evaluate_script_with_callback(
+                        "window.dispatchEvent(new Event('rah:beforeclose', {cancelable: true}))",
+                        move |result| {
+                            if result != "false" {
+                                let _ = proxy.send_event(UserEvent::Exit(0));
+                            }
+                        },
+                    ).is_ok()
+                {
+                    return;
+                }
+                0
+            }
             Event::UserEvent(UserEvent::Exit(code)) => code,
             Event::UserEvent(UserEvent::Activate) => {
                 if let Some((_, window)) = &shown {

@@ -457,15 +457,25 @@ Behind the same token and checks, and likewise unreachable from tools:
 - `GET /api/fs/dirs` lists the subdirectory names of any host directory the
   user's account can read, for the folder picker. It returns no file names
   or contents.
-- `GET /api/files` and `GET /api/files/content` show the user the current
-  workspace (the `sandbox` service's root), read-only: one directory's
-  entries (without `.git`) or the first 512 KiB of one file. Paths are
-  relative names only; absolute paths, drives, `:` streams and `..` are
+- `GET /api/files` and `GET /api/files/content` show a directory listing
+  (without `.git`) or the first 512 KiB of a file in a workspace folder.
+  The active folder is the default. Paths are relative names only.
+  Absolute paths, drives, `:` streams and `..` are
   refused, and the canonical result must stay inside the canonical root, so
   a link leading outside is refused too. The UI shows file contents as text
   only, like model output: syntax highlighting splits them into text nodes
   inside spans with fixed class names, never HTML. A tool call's `path` argument can open the view,
   but only through these same checks.
+- `PUT /api/files/content` is a manual editor save. The user must explicitly
+  save in the UI. The endpoint requires the original workspace folder, a
+  relative file path, the exact original text and the new text. It accepts
+  existing writable regular files up to 512 KiB of UTF-8 without NUL bytes,
+  excluding links, paths through links, and `.git` and `.rah` entries.
+  The frontend serializes saves with workspace changes, checks the original
+  bytes before replacing the file with a staged copy in the same directory,
+  and refuses stale edits. Another process can still change the tree or
+  file between the final check and replacement. Manual saves are separate
+  from model tools, their permission settings and their undo history.
 - `GET /api/status` runs one read-only `git status` in the workspace
   through the `sandbox` service.
 - `GET /api/git/changes` and `/api/git/diff` each run one read-only `git`

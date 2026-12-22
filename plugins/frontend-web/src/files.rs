@@ -1,13 +1,13 @@
-//! The workspace file browser: read-only views of the workspace for the
-//! local user, who already holds the access token.
+//! The workspace file browser and text editor for the local user.
 //!
 //! `GET /api/files?folder=&path=` lists one directory of a workspace folder
 //! and `GET /api/files/content?folder=&path=` returns the start of one file
 //! as text. `folder` is one of the workspace's folders (see
 //! [`crate::workspace`]), the active one (the `sandbox` service's root) when
 //! it is missing. Paths are relative to that folder and must stay inside it:
-//! absolute paths, `..` and links leading outside are refused. Nothing here
-//! writes, and no tool can reach these routes.
+//! absolute paths, `..` and links leading outside are refused. A save names
+//! the original folder explicitly, even if it was active. No tool can reach
+//! these routes.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -19,7 +19,7 @@ use axum::{
 use rah_api::sandbox::SANDBOX;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{ApiError, ApiResult, AppState};
 
@@ -27,6 +27,8 @@ use crate::{ApiError, ApiResult, AppState};
 const MAX_ENTRIES: usize = 2000;
 /// The most bytes of a file one read returns.
 const MAX_BYTES: u64 = 512 * 1024;
+/// Two complete texts, each byte potentially escaped as \uXXXX, plus paths.
+pub(crate) const MAX_SAVE_BODY: usize = 2 * 6 * MAX_BYTES as usize + 16 * 1024;
 /// Never listed: Git's own data is not workspace content.
 const HIDDEN: &[&str] = &[".git"];
 
@@ -89,46 +91,163 @@ pub(crate) async fn list(
     })))
 }
 
-/// `{path, size, text, truncated, binary}`. A file with a NUL byte in what
-/// was read is binary and returns no text.
+/// A preview can follow links inside the workspace and show lossy text.
+/// Only a complete, lossless view of a writable file can be edited.
 pub(crate) async fn content(
     State(shared): State<AppState>,
     Query(query): Query<FileQuery>,
 ) -> ApiResult {
     let root = crate::workspace::readable_folder(&shared, query.folder.as_deref()).await?;
     let relative = query.path.unwrap_or_default();
-    let path = resolve(&root, &relative).await?;
-    let file = tokio::fs::File::open(&path)
+    let (path, metadata) = regular_file(&root, &relative).await?;
+    let mut bytes = read_bytes(&path)
         .await
         .map_err(|error| bad_request(&relative, error))?;
-    let metadata = file
-        .metadata()
-        .await
-        .map_err(|error| bad_request(&relative, error))?;
-    if !metadata.is_file() {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            format!("`{relative}` is not a file"),
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|error| bad_request(&relative, error))?;
+    let truncated = metadata.len() > MAX_BYTES || bytes.len() as u64 > MAX_BYTES;
+    bytes.truncate(MAX_BYTES as usize);
     let binary = bytes.contains(&0);
+    let editable = !binary
+        && !truncated
+        && bytes.len() as u64 == metadata.len()
+        && std::str::from_utf8(&bytes).is_ok()
+        && writable(&root, &relative, &path, &metadata);
     let text = if binary {
         String::new()
     } else {
         String::from_utf8_lossy(&bytes).into_owned()
     };
     Ok(Json(json!({
+        "folder": crate::workspace::plain(&root),
         "path": normalize(&relative),
         "size": metadata.len(),
         "text": text,
-        "truncated": metadata.len() > MAX_BYTES,
+        "truncated": truncated,
         "binary": binary,
+        "editable": editable,
     })))
+}
+
+async fn regular_file(
+    root: &Path,
+    relative: &str,
+) -> Result<(PathBuf, std::fs::Metadata), ApiError> {
+    let path = resolve(root, relative).await?;
+    let metadata = tokio::fs::metadata(&path)
+        .await
+        .map_err(|error| bad_request(relative, error))?;
+    if !metadata.is_file() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("`{relative}` is not a file"),
+        ));
+    }
+    Ok((path, metadata))
+}
+
+async fn read_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(path)
+        .await?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    Ok(bytes)
+}
+
+/// Require the file's own name, excluding links, aliases and state directories.
+fn writable(root: &Path, relative: &str, path: &Path, metadata: &std::fs::Metadata) -> bool {
+    !metadata.permissions().readonly()
+        && relative.trim() == relative
+        && relative == normalize(relative)
+        && root.join(relative) == path
+        && relative.split('/').all(|part| {
+            let name = part.trim_end_matches(['.', ' ']);
+            !name.eq_ignore_ascii_case(".git") && !name.eq_ignore_ascii_case(".rah")
+        })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SaveFile {
+    folder: String,
+    path: String,
+    original: String,
+    text: String,
+}
+
+/// Keep the original file intact if staging or validation fails.
+struct Staged(PathBuf);
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn stage(path: &Path, text: &str, _metadata: &std::fs::Metadata) -> std::io::Result<Staged> {
+    let temporary = path.with_file_name(format!(".rah-edit-{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = tokio::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&temporary).await?;
+    let staged = Staged(temporary);
+    file.write_all(text.as_bytes()).await?;
+    file.flush().await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = _metadata.permissions().mode() & 0o777;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
+            .await?;
+    }
+    file.sync_all().await?;
+    Ok(staged)
+}
+
+/// Serialize saves with other browser saves and workspace changes. Compare
+/// exact bytes just before replacement, including the BOM and line endings.
+pub(crate) async fn save(State(shared): State<AppState>, Json(edit): Json<SaveFile>) -> ApiResult {
+    if [&edit.original, &edit.text]
+        .iter()
+        .any(|text| text.len() as u64 > MAX_BYTES || text.contains('\0'))
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Only UTF-8 text up to 512 KiB without NUL bytes can be saved.".into(),
+        ));
+    }
+    let _switch = shared.workspace_switch.lock().await;
+    let root = crate::workspace::readable_folder(&shared, Some(&edit.folder)).await?;
+    if edit.folder != crate::workspace::plain(&root) {
+        return Err(outside(&edit.path));
+    }
+    let (path, metadata) = regular_file(&root, &edit.path).await?;
+    if !writable(&root, &edit.path, &path, &metadata) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "This file is read-only.".into(),
+        ));
+    }
+    let io_error = |error| bad_request(&edit.path, error);
+    let staged = stage(&path, &edit.text, &metadata)
+        .await
+        .map_err(io_error)?;
+    let (current, metadata) = regular_file(&root, &edit.path).await?;
+    if current != path
+        || metadata.permissions().readonly()
+        || metadata.len() != edit.original.len() as u64
+        || read_bytes(&path).await.map_err(io_error)? != edit.original.as_bytes()
+    {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "File changed on disk. Copy your edits before discarding them to reload.".into(),
+        ));
+    }
+    tokio::fs::rename(&staged.0, &path)
+        .await
+        .map_err(io_error)?;
+    Ok(Json(json!({ "size": edit.text.len() })))
 }
 
 pub(crate) async fn workspace_root(shared: &AppState) -> Result<PathBuf, ApiError> {

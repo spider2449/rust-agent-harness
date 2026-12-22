@@ -2497,7 +2497,7 @@ async fn sessions_are_named_renamed_branched_exported_and_deleted_in_the_browser
          !byId('input').disabled && entries().length > 0",
     )
     .await;
-    // Its files, folders first, and a read-only view of one.
+    // Its files, folders first, and a highlighted preview.
     page.wait(
         "the workspace files",
         "byId('tree-root').textContent === 'workspace' && \
@@ -2517,7 +2517,7 @@ async fn sessions_are_named_renamed_branched_exported_and_deleted_in_the_browser
         .await;
     page.wait(
         "the diff",
-        "document.querySelector('#file-tabs .file-tab.current')?.dataset.key === 'diff:docs/guide.md' && \
+        "!shown(byId('edit-file')) && document.querySelector('#file-tabs .file-tab.current')?.dataset.key === 'diff:docs/guide.md' && \
          [...byId('file-view').querySelectorAll('.tok-inserted')].some((s) => s.textContent === '+line two')",
     )
     .await;
@@ -2636,7 +2636,7 @@ async fn sessions_are_named_renamed_branched_exported_and_deleted_in_the_browser
     page.wait(
         "no open files",
         "document.querySelectorAll('#file-tabs .file-tab').length === 0 && \
-         byId('file-view').textContent.includes('read-only')",
+         byId('file-view').textContent.includes('Choose a file') && !shown(byId('edit-file'))",
     )
     .await;
     // The activity log lists the session's turns in brief.
@@ -2813,6 +2813,95 @@ async fn several_repositories_get_a_section_each_in_the_browser() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn workspace_editor_preserves_drafts_and_detects_external_changes() {
+    let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
+        eprintln!("skipped: set RAH_TEST_BROWSER to a Chromium-based browser to run this test");
+        return;
+    };
+    let _one = ONE_BROWSER.lock().await;
+    let web = start("web-browser-edit").await;
+    let workspace = web.dir.workspace();
+    let file = workspace.join("notes.txt");
+    std::fs::write(&file, "\u{feff}First\r\nSecond\r\n").unwrap();
+    std::fs::write(workspace.join("blob.bin"), [0, 1, 2]).unwrap();
+    let browser = Browser::launch(PathBuf::from(program), "web-browser-edit");
+    let mut page = browser.page().await;
+    page.call("Page.navigate", json!({ "url": web.url })).await;
+    page.wait("the page to connect", "connected()").await;
+    page.eval("showPanel('files'); true").await;
+    page.wait("the workspace", "!!treeButton('notes.txt')")
+        .await;
+    page.eval("treeButton('notes.txt').click(); true").await;
+    page.wait("an editable file", "shown(byId('edit-file'))")
+        .await;
+    page.screenshot("file-preview").await;
+    assert_eq!(
+        page.eval("byId('edit-file').click(); window.draft = document.activeElement; \
+                   draft.value === 'First\\nSecond\\n' && document.querySelector('.file-edit-bar [aria-label=\"Save\"]').disabled").await,
+        true
+    );
+    page.eval("draft.select(); true").await;
+    page.call("Input.insertText", json!({"text": "你好\nSecond\n"}))
+        .await;
+    page.wait(
+        "unsaved changes",
+        "!!document.querySelector('.file-tab.dirty')",
+    )
+    .await;
+    page.screenshot("file-editor").await;
+    page.eval("byId('wrap-files').click(); treeButton('blob.bin').click(); true")
+        .await;
+    page.wait(
+        "a binary file without editing",
+        "!shown(byId('edit-file')) && byId('file-view').textContent.includes('Binary file')",
+    )
+    .await;
+    page.eval(
+        "window.confirm = () => false; byId('close-all').click(); \
+               document.querySelector('.file-tab.dirty').click(); reloadFiles()",
+    )
+    .await;
+    assert_eq!(
+        page.eval("shown(draft) && draft.value === '你好\\nSecond\\n' && draft.wrap === 'soft'")
+            .await,
+        true
+    );
+    let can_close = "window.dispatchEvent(new Event('rah:beforeclose', {cancelable: true}))";
+    assert_eq!(page.eval(can_close).await, false);
+    assert_eq!(
+        page.eval(
+            "draft.focus(); !draft.dispatchEvent(new KeyboardEvent('keydown', \
+                   {key:'s', ctrlKey:true, cancelable:true, bubbles:true}))"
+        )
+        .await,
+        true
+    );
+    page.wait("the save", "document.querySelector('.edit-state').textContent === 'Saved' && !document.querySelector('.file-tab.dirty')").await;
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "\u{feff}你好\r\nSecond\r\n"
+    );
+    assert_eq!(page.eval(can_close).await, true);
+
+    // An external write and refresh must not silently rebase the draft.
+    page.eval("draft.select(); true").await;
+    page.call("Input.insertText", json!({"text": "my draft"}))
+        .await;
+    std::fs::write(&file, "outside edit").unwrap();
+    page.eval("reloadFiles()").await;
+    page.eval("document.querySelector('.file-edit-bar [aria-label=\"Save\"]').click(); true")
+        .await;
+    page.wait("the conflict", "document.querySelector('.file-note')?.textContent.includes('changed on disk') && draft.value === 'my draft'").await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "outside edit");
+    page.eval("window.confirm = () => true; document.querySelector('.file-edit-bar .ghost').click(); true").await;
+    page.wait(
+        "the current file",
+        "shown(byId('edit-file')) && byId('file-view').textContent.includes('outside edit')",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_workspace_of_several_folders_is_shown_in_the_browser() {
     let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
         eprintln!("skipped: set RAH_TEST_BROWSER to a Chromium-based browser to run this test");
@@ -2875,6 +2964,33 @@ async fn a_workspace_of_several_folders_is_shown_in_the_browser() {
         "byId('file-view').textContent.includes('the second folder')",
     )
     .await;
+    // The same relative name and contents in the active folder must not
+    // redirect an edit made in the second folder.
+    std::fs::write(workspace.join("there.txt"), "the second folder").unwrap();
+    page.eval(
+        "byId('edit-file').click(); window.draft = document.activeElement; draft.select(); true",
+    )
+    .await;
+    page.call("Input.insertText", json!({"text": "saved in other"}))
+        .await;
+    page.eval("document.querySelector('.file-edit-bar [aria-label=\"Save\"]').click(); true")
+        .await;
+    page.wait(
+        "a save to the other folder",
+        "document.querySelector('.edit-state').textContent === 'Saved'",
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(other.join("there.txt")).unwrap(),
+        "saved in other"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("there.txt")).unwrap(),
+        "the second folder"
+    );
+    page.eval("draft.focus(); draft.select(); true").await;
+    page.call("Input.insertText", json!({"text": "pending edit"}))
+        .await;
     // Source control names its branch and offers to make it active.
     page.wait(
         "the other folder in source control",
@@ -2892,6 +3008,14 @@ async fn a_workspace_of_several_folders_is_shown_in_the_browser() {
          state.workspaceInfo.folders[1].active",
     )
     .await;
+    assert_eq!(
+        page.eval(
+            "shown(draft) && draft.value === 'pending edit' && \
+        document.querySelector('.file-tab.dirty').dataset.key === 'there.txt'"
+        )
+        .await,
+        true
+    );
     // The picker remembers the workspace, with its folders.
     page.wait(
         "the remembered workspace",

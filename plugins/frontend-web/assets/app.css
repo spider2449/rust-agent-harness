@@ -720,13 +720,30 @@ button.danger { color: var(--bad); border-color: var(--bad); }
   border-bottom: 0.142857rem solid transparent; color: var(--muted);
 }
 .file-tab-list .file-tab.current { color: var(--text); border-bottom-color: var(--accent); }
+.file-tab-list .file-tab.dirty::before { content: ""; flex: none; width: 0.5rem; height: 0.5rem; background: var(--accent); border-radius: 50%; }
 .file-tab-list .file-tab button { border: none; background: none; color: var(--muted); padding: 0 0.285714rem; font-size: 0.785714rem; }
 .file-tab-list .file-tab button:hover { color: var(--bad); }
 .file-tabs > button { font-size: 0.857143rem; padding: 1px 0.571429rem; margin-bottom: 0.285714rem; border: none; }
+#edit-file { min-height: 2rem; gap: 0.285714rem; padding: 0.357143rem; }
+#edit-file:hover { background: var(--tool); }
 .viewer-pane { --view-ratio: 0.75; }
 .file-view { flex: var(--view-ratio) 1 0; min-height: 5.714286rem; overflow: auto; background: var(--bg); }
 .file-view .placeholder, .file-view .file-note { padding: 0.857143rem; color: var(--muted); font-size: 0.928571rem; }
 .file-view .file-note { padding: 0.285714rem 0.857143rem; border-bottom: 1px solid var(--line); background: var(--warn-bg); color: var(--warn); font-size: 0.857143rem; }
+.file-editor { height: 100%; display: flex; flex-direction: column; }
+.file-editor textarea {
+  flex: 1; min-height: 3rem; width: 100%; resize: none; border: none; border-radius: 0;
+  font: 0.857143rem/1.5 ui-monospace, Consolas, monospace; tab-size: 4;
+  padding: 0.571429rem 0.857143rem; color: var(--text); background: var(--bg);
+}
+.file-editor textarea:focus-visible { outline-offset: -0.142857rem; }
+.file-editor .file-note { overflow-wrap: anywhere; }
+.file-edit-bar {
+  display: flex; align-items: center; gap: 0.428571rem; flex-wrap: wrap;
+  padding: 0.428571rem; border-top: 1px solid var(--line); background: var(--panel); font-size: 0.857143rem;
+}
+.file-edit-bar .edit-state { color: var(--muted); margin-right: auto; padding-left: 0.285714rem; }
+.file-edit-bar button { padding: 0.285714rem 0.571429rem; }
 .code { display: flex; min-width: max-content; }
 .code pre { margin: 0; padding: 0.571429rem 0; white-space: pre; word-break: normal; font: 0.857143rem/1.5 ui-monospace, Consolas, monospace; }
 .code .gutter { padding: 0.571429rem 0.714286rem 0.571429rem 0.857143rem; text-align: right; color: var(--muted); user-select: none; border-right: 1px solid var(--line); position: sticky; left: 0; background: var(--bg); }

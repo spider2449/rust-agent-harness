@@ -25,9 +25,10 @@
 //!   whether each is a Git repository) for the folder picker.
 //! - With a `sandbox` service: `GET /api/files?folder=&path=` lists one
 //!   directory of a workspace folder (the active one without `folder`) and
-//!   `GET /api/files/content?folder=&path=` returns the start of one file,
-//!   for the read-only file browser. Paths are relative to the folder and
-//!   cannot leave it. `GET /api/git/changes` (per
+//!   `GET /api/files/content?folder=&path=` returns the start of one file.
+//!   `PUT /api/files/content` saves an existing editable file if the original
+//!   still matches. Paths are relative to the folder and cannot leave it.
+//!   `GET /api/git/changes` (per
 //!   repository: the root's and those in folders below it) and
 //!   `/api/git/diff?repo=&path=` are read-only Git views of the workspace
 //!   (`git` runs through the `sandbox` service). `GET /api/git/branches?repo=`
@@ -217,7 +218,7 @@ pub(crate) struct Shared {
     /// Notices about changes that hold only until the next start, once per
     /// reason.
     pub notices: rah_api::host::NoticeOnce,
-    /// Orders workspace switches and their storage writes across clients.
+    /// Orders workspace switches and file saves across clients.
     pub workspace_switch: tokio::sync::Mutex<()>,
     /// The workspace's folders, once read from `storage` (see [`workspace`]).
     pub folders: std::sync::Mutex<Option<workspace::Folders>>,
@@ -349,7 +350,12 @@ fn router(shared: AppState) -> Router {
         .route("/workspace", get(workspace::get).put(workspace::set))
         .route("/fs/dirs", get(workspace::list))
         .route("/files", get(files::list))
-        .route("/files/content", get(files::content))
+        .route(
+            "/files/content",
+            get(files::content)
+                .put(files::save)
+                .layer(axum::extract::DefaultBodyLimit::max(files::MAX_SAVE_BODY)),
+        )
         .route("/git/changes", get(git::changes))
         .route("/git/diff", get(git::diff))
         .route("/git/branches", get(git::branches))

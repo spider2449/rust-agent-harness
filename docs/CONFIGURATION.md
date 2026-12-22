@@ -275,9 +275,16 @@ free port, and says so.
   VS Code, tools and Git work in the active folder. Desktop and `rah web` reopen
   the last active folder and its workspace on the next launch. An explicit
   `--root` takes precedence. If the saved folder is unavailable, RAH opens
-  the normal startup folder. The right-hand panel shows
-  the files read-only, Git changes and diffs per repository, and an activity
-  log of the session, folded until opened.
+  the normal startup folder. The right-hand panel shows files, Git changes
+  and diffs per repository, and a collapsible session activity log.
+- **Editing files** works in any workspace folder. Open an existing UTF-8
+  text file up to 512 KiB and click **Edit**. Use **Save** or **Ctrl+S**
+  (**⌘S** on macOS) in the editor. **Done** returns to the preview.
+  A dot marks tabs with unsaved edits. Drafts stay in this window while you
+  switch tabs or refresh the tree. If the file changed on disk, saving stops
+  and your draft stays open. Copy any changes you want to keep before using
+  **Discard** to reload the file. Manual saves are outside the agent's undo
+  history.
 - **Settings** sets the model, the system prompt, the **Permissions** (the
   same four modes as `permissions`, plus a choice per tool under
   *Advanced*, and web search), the **Features** (one switch each, applied

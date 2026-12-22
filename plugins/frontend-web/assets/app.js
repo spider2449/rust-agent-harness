@@ -1651,7 +1651,7 @@ function showApproval(request) {
 
 // ---- Workspace panel --------------------------------------------------------
 
-// The right-hand panel: the workspace's files (read-only), the files opened
+// The right-hand panel: the workspace's files, the files opened
 // from them, and an activity log of the open session; or the plugins.
 const files = {
   root: null,
@@ -1660,7 +1660,7 @@ const files = {
   expanded: new Set([""]),
   // With several workspace folders: whether the active one is folded.
   collapsedActive: false,
-  // Open files in tab order: {path, data, error}.
+  // Open files in tab order, each with its own optional editor.
   open: [],
   current: null,
 };
@@ -2205,14 +2205,20 @@ async function reloadFiles() {
   await loadGit();
 }
 
-// The workspace moved: start over in the new folder.
+// Keep unsaved tabs bound to the folder they came from, even if another
+// window moved the workspace. They can be copied or saved back there later.
 function resetFiles() {
   files.root = null;
   files.dirs.clear();
   files.expanded = new Set([""]);
   files.collapsedActive = false;
-  files.open = [];
-  files.current = null;
+  const current = currentFile();
+  files.open = files.open.filter(hasPendingEdit);
+  for (const file of files.open) {
+    file.folder = file.data.folder === state.workspace ? "" : file.data.folder;
+    file.key = dirKey(file.folder, file.path);
+  }
+  files.current = files.open.includes(current) ? current.key : files.open[0]?.key || null;
   renderTreeHead();
   $("tree").replaceChildren();
   renderFile();
@@ -2369,10 +2375,17 @@ const TAB_SOURCES = {
 };
 
 async function readFile(file) {
+  // A refresh (including one already in flight) must never replace an
+  // editor's original text, which the server compares at save time.
+  if (file.editor) return;
+  const request = ++file.read;
   try {
-    file.data = await api(TAB_SOURCES[file.kind](file));
+    const data = await api(TAB_SOURCES[file.kind](file));
+    if (file.editor || request !== file.read) return;
+    file.data = data;
     file.error = null;
   } catch (error) {
+    if (file.editor || request !== file.read) return;
     file.data = null;
     file.error = error.message;
   }
@@ -2382,9 +2395,10 @@ async function openTab(kind, path, label, extra = {}) {
   const key = kind === "file" ? dirKey(extra.folder || "", path) : `${kind}:${path}`;
   let file = files.open.find((open) => open.key === key);
   if (!file) {
-    file = { key, kind, path, label, data: null, error: null, ...extra };
+    file = { key, kind, path, label, data: null, error: null, read: 0, ...extra };
     files.open.push(file);
     await readFile(file);
+    if (!files.open.includes(file)) return;
   }
   files.current = key;
   if (!panelShown("files")) showPanel("files");
@@ -2406,7 +2420,7 @@ function openDiff(path, repo) {
 
 function closeFile(key) {
   const index = files.open.findIndex((file) => file.key === key);
-  if (index < 0) return;
+  if (index < 0 || !canDiscard([files.open[index]])) return;
   files.open.splice(index, 1);
   if (files.current === key) files.current = files.open[Math.min(index, files.open.length - 1)]?.key || null;
   renderFile();
@@ -2415,11 +2429,128 @@ function closeFile(key) {
 }
 
 function closeAllFiles() {
+  if (!canDiscard(files.open)) return;
   files.open = [];
   files.current = null;
   renderFile();
   renderTree();
   renderGit();
+}
+
+function currentFile() {
+  return files.open.find((file) => file.key === files.current);
+}
+
+function hasPendingEdit(file) {
+  return file.editor?.dirty || file.editor?.saving;
+}
+
+function canDiscard(tabs) {
+  if (tabs.some((file) => file.editor?.saving)) {
+    showTransientNotice("Wait for the file to finish saving.");
+    return false;
+  }
+  const dirty = tabs.filter(hasPendingEdit);
+  if (!dirty.length) return true;
+  const name = dirty.length === 1 ? dirty[0].path : `${dirty.length} files`;
+  return window.confirm(`Discard unsaved changes to ${name}?`);
+}
+
+// Textareas expose LF even for Windows files. Keep the BOM out of the
+// editing surface and restore each line ending, including a mixed file's.
+function fileText(original, value) {
+  if (original.includes("\r")) {
+    const endings = original.match(/\r\n?|\n/g);
+    let line = 0;
+    value = value.replace(/\n/g, () => endings[line++] || endings[0]);
+  }
+  return original.startsWith("\uFEFF") ? "\uFEFF" + value : value;
+}
+
+function editFile() {
+  const file = currentFile();
+  if (file?.kind !== "file" || !file.data?.editable || file.editor) return;
+  const node = el("div", "file-editor");
+  const input = el("textarea");
+  input.setAttribute("aria-label", `Edit ${file.path}`);
+  input.spellcheck = false;
+  input.autocapitalize = "off";
+  input.setAttribute("autocorrect", "off");
+  input.value = file.data.text.replace(/^\uFEFF/, "");
+  const note = el("div", "file-note");
+  note.setAttribute("role", "alert");
+  const bar = el("div", "file-edit-bar");
+  const status = el("span", "edit-state");
+  status.setAttribute("role", "status");
+  const done = el("button", "ghost");
+  const save = el("button");
+  setButtonIcon(save, "save", "Save", true);
+  save.title = "Save (Ctrl+S / ⌘S)";
+  bar.append(status, done, save);
+  node.append(input, note, bar);
+
+  const editor = { node, input, base: input.value, dirty: false, saving: false, saved: false };
+  file.editor = editor;
+  function update() {
+    const dirty = input.value !== editor.base;
+    if (dirty !== editor.dirty) {
+      editor.dirty = dirty;
+      renderFileTabs();
+    }
+    save.disabled = editor.saving || !dirty;
+    done.disabled = editor.saving;
+    done.textContent = dirty ? "Discard" : "Done";
+    status.textContent = editor.saving ? "Saving…" : dirty ? "Unsaved" : editor.saved ? "Saved" : "UTF-8";
+    note.hidden = !note.textContent;
+  }
+
+  async function saveFile() {
+    if (editor.saving || !editor.dirty) return;
+    const value = input.value;
+    const { folder, path, text: original } = file.data;
+    const text = fileText(original, value);
+    editor.saving = true;
+    note.textContent = "";
+    update();
+    try {
+      const result = await api("/files/content", {
+        method: "PUT", body: JSON.stringify({ folder, path, original, text }),
+      });
+      if (!Number.isInteger(result.size)) throw new Error("Save could not be confirmed. Check the file on disk.");
+      // Typing can continue while the request is pending.
+      file.data = { ...file.data, text, size: result.size };
+      editor.base = value;
+      editor.saved = true;
+      refreshStatus();
+      reloadFiles().catch(report);
+    } catch (error) {
+      note.textContent = error.message;
+    } finally {
+      editor.saving = false;
+      update();
+    }
+  }
+
+  input.addEventListener("input", update);
+  input.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.keyCode === 229 || event.altKey || event.shiftKey) return;
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+      event.preventDefault();
+      if (!event.repeat) saveFile();
+    }
+  });
+  save.addEventListener("click", saveFile);
+  done.addEventListener("click", async () => {
+    if (!canDiscard([file])) return;
+    file.editor = null;
+    file.data = null;
+    renderFile();
+    await readFile(file);
+    if (file === currentFile()) renderFile();
+  });
+  update();
+  renderFile();
+  input.focus();
 }
 
 // File contents are untrusted text: shown as text nodes and token spans
@@ -2537,6 +2668,11 @@ function fileTab(file) {
   tab.setAttribute("role", "tab");
   tab.setAttribute("aria-selected", String(current));
   tab.title = file.kind === "file" ? (file.folder ? `${file.folder}: ${file.path}` : file.path) : `${file.label}: ${file.path}`;
+  if (file.editor?.dirty) {
+    tab.classList.add("dirty");
+    tab.title += " (unsaved)";
+    tab.setAttribute("aria-label", `${file.label}, unsaved`);
+  }
   tab.dataset.key = file.key;
   const close = el("button", "", "✕");
   close.type = "button";
@@ -2556,17 +2692,29 @@ function fileTab(file) {
   return tab;
 }
 
+function renderFileTabs() {
+  $("file-tabs").replaceChildren(...files.open.map(fileTab));
+  $("close-all").hidden = !files.open.length;
+}
+
 function renderFile() {
   // The status line shows the branch of the open file's repository.
   renderGitStatus();
-  $("file-tabs").replaceChildren(...files.open.map(fileTab));
-  $("close-all").hidden = !files.open.length;
+  renderFileTabs();
   const view = $("file-view");
-  const file = files.open.find((open) => open.key === files.current);
+  const file = currentFile();
+  $("edit-file").hidden = file?.kind !== "file" || !file.data?.editable || !!file.editor;
   if (!file) {
-    view.replaceChildren(el("div", "placeholder", "Choose a file to view it here (read-only)."));
+    view.replaceChildren(el("div", "placeholder", "Choose a file to preview or edit."));
   } else if (file.error) {
     view.replaceChildren(el("div", "placeholder", file.error));
+  } else if (!file.data) {
+    view.replaceChildren(el("div", "placeholder", "Loading…"));
+  } else if (file.editor) {
+    const { node, input } = file.editor;
+    const wrap = state.prefs.wrap_files ? "soft" : "off";
+    if (input.wrap !== wrap) input.wrap = wrap;
+    if (view.firstChild !== node) view.replaceChildren(node);
   } else if (file.kind === "file" && file.data.binary) {
     view.replaceChildren(el("div", "placeholder", `Binary file, ${file.data.size} bytes: not shown.`));
   } else if (file.kind !== "file" && !file.data.text) {
@@ -2576,6 +2724,8 @@ function renderFile() {
     if (file.data.truncated) {
       const size = file.kind === "file" ? ` ${file.data.size}-byte` : "";
       parts.push(el("div", "file-note", `Showing the start of this${size} ${file.kind === "file" ? "file" : "diff"}.`));
+    } else if (file.kind === "file" && !file.data.editable) {
+      parts.push(el("div", "file-note", "Read-only preview. Editing requires a writable UTF-8 file at its original path."));
     }
     parts.push(codeView(file.data.text, file.kind === "file" ? file.path : "view.diff"));
     view.replaceChildren(...parts);
@@ -3038,7 +3188,7 @@ function clock() {
 }
 
 // Tool arguments are untrusted: shown as text, and a `path` among them only
-// opens the read-only view, which the server keeps inside the workspace.
+// opens the preview. Editing and saving require separate user actions.
 function logActivity(text, kind, when, path) {
   const log = $("activity");
   const following = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
@@ -4638,6 +4788,17 @@ async function start() {
   $("side-close").addEventListener("click", hideSide);
   $("notice-close").addEventListener("click", () => showNotice(""));
   $("tree-refresh").addEventListener("click", () => reloadFiles().catch(report));
+  setButtonIcon($("edit-file"), "edit", "Edit", true);
+  $("edit-file").addEventListener("click", editFile);
+  window.addEventListener("rah:beforeclose", (event) => {
+    if (!canDiscard(files.open)) event.preventDefault();
+  });
+  window.addEventListener("beforeunload", (event) => {
+    if (files.open.some(hasPendingEdit)) {
+      event.preventDefault();
+      event.returnValue = true;
+    }
+  });
   $("close-all").addEventListener("click", closeAllFiles);
   $("wrap-files").addEventListener("click", toggleWrap);
   applyWrap();
