@@ -161,3 +161,62 @@ async fn long_sessions_are_summarized_before_the_window_applies() {
     assert!(!stored.is_empty());
     assert!(dir.storage().join("context-compact").is_dir());
 }
+
+#[tokio::test]
+async fn old_tool_output_is_shortened_before_compaction_measures_history() {
+    let dir = TempDir::new("compact-tool-output");
+    let mut distribution = headless(&dir);
+    distribution.plugin.push(PluginSpec {
+        kind: "context-compact".into(),
+        id: None,
+        config: json!({"trigger_chars": 5_000, "keep_chars": 100}),
+        bind: Default::default(),
+    });
+    let result = |id: &str| ContextItem::ToolResult {
+        call_id: id.into(),
+        output: rah_protocol::ToolOutput {
+            content: vec![rah_protocol::ToolContent::Text("x".repeat(50_000))],
+            is_error: false,
+        },
+    };
+    let call = |id: &str| ContextItem::ToolCall {
+        call_id: id.into(),
+        name: rah_protocol::ToolName::new("repo.read-file"),
+        arguments: json!({"path": "a.txt"}),
+    };
+    let user = |text: &str| ContextItem::User { text: text.into() };
+    let old = vec![
+        user("read it"),
+        call("1"),
+        result("1"),
+        user("next"),
+        user("last"),
+    ];
+    let is_summary = |item: &ContextItem| matches!(item, ContextItem::System { text } if text.starts_with("Summary of the "));
+
+    let kernel = kernel(&distribution).await;
+    let shape = |items: Vec<ContextItem>| {
+        let handle = kernel.handle();
+        async move {
+            handle
+                .waterfall::<ModelBeforeRequest>(ModelRequest {
+                    items,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .items
+        }
+    };
+    let shaped = shape(old.clone()).await;
+    assert!(!shaped.iter().any(is_summary), "{shaped:#?}");
+    let history = &shaped[shaped.len() - old.len()..];
+    assert_eq!(
+        (&history[..2], &history[3..]),
+        (&old[..2], &old[3..]),
+        "messages and calls are unchanged"
+    );
+    let size = serde_json::to_string(&history[2]).unwrap().len();
+    assert!((1_000..1_500).contains(&size), "{size}");
+    kernel.shutdown().await.unwrap();
+}

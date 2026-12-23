@@ -514,6 +514,112 @@ async fn an_overflow_retries_with_shorter_current_turn_results() {
     ));
 }
 
+fn text_result(id: &str, text: &str, is_error: bool) -> ContextItem {
+    ContextItem::ToolResult {
+        call_id: id.into(),
+        output: ToolOutput {
+            content: vec![ToolContent::Text(text.into())],
+            is_error,
+        },
+    }
+}
+
+#[test]
+fn only_large_results_before_the_previous_turn_are_shortened() {
+    let large = "\u{6f22}".repeat(1_000);
+    let mut skill = call("skill");
+    if let ContextItem::ToolCall { name, .. } = &mut skill {
+        *name = ToolName::new(tool_selection::SKILL_TOOL);
+    }
+    let items = vec![
+        user("one"),
+        skill,
+        text_result("skill", &large, false),
+        call("1"),
+        text_result("1", &large, true),
+        call("2"),
+        text_result("2", "small", false),
+        assistant(&large),
+        user("two"),
+        call("3"),
+        text_result("3", &large, false),
+        ContextItem::UserGuidance {
+            text: "still the same turn".into(),
+        },
+        user("current"),
+        call("4"),
+        text_result("4", &large, false),
+    ];
+    // With only one earlier turn, everything stays.
+    let mut previous = items[..9].to_vec();
+    shorten_earlier_results(&mut previous, 100, 1);
+    assert_eq!(previous, items[..9]);
+
+    let mut shaped = items.clone();
+    shorten_earlier_results(&mut shaped, 100, 1);
+    let ContextItem::ToolResult { call_id, output } = &shaped[4] else {
+        panic!("{shaped:#?}");
+    };
+    assert_eq!(call_id, "1");
+    assert!(output.is_error);
+    let part = "\u{6f22}".repeat(16);
+    assert_eq!(
+        output.content,
+        vec![ToolContent::Text(format!(
+            "{part}\n[2904 {EARLIER_RESULT}\n{part}"
+        ))]
+    );
+    for index in (0..items.len()).filter(|index| *index != 4) {
+        assert_eq!(shaped[index], items[index], "item {index}");
+    }
+
+    // Shortened turns keep their shape, so the prompt prefix is stable.
+    let mut next = items;
+    next.push(user("three"));
+    shorten_earlier_results(&mut next, 100, 1);
+    assert_eq!(next[..10], shaped[..10]);
+    assert_ne!(next[10], shaped[10]);
+    let before = next.clone();
+    shorten_earlier_results(&mut next, 100, 1);
+    assert_eq!(next, before);
+}
+
+#[test]
+fn previews_keep_whole_lines_from_the_start_and_the_end() {
+    let lines: Vec<String> = (0..100).map(|n| format!("line {n}: 12345")).collect();
+    let mut output = ToolOutput {
+        content: vec![ToolContent::Text(format!("{}\n", lines.join("\n")))],
+        is_error: false,
+    };
+    preview_tool_result(&mut output, 100);
+    let [ToolContent::Text(text)] = output.content.as_slice() else {
+        panic!("{output:?}");
+    };
+    assert!(text.starts_with("line 0: 12345\n"), "{text}");
+    assert!(text.ends_with("line 99: 12345\n"), "{text}");
+    for line in text.lines().filter(|line| !line.contains(EARLIER_RESULT)) {
+        assert!(lines.iter().any(|whole| whole == line), "{line}");
+    }
+}
+
+#[test]
+fn earlier_results_are_shortened_in_stable_groups() {
+    let large = "x".repeat(1_100 + EARLIER_RESULT_NOTE_BYTES);
+    let mut items = Vec::new();
+    let mut shortened = Vec::new();
+    // Each turn can save 1,000 bytes, so three turns make a group.
+    for turn in 0..9 {
+        let id = turn.to_string();
+        items.extend([user(&id), call(&id), text_result(&id, &large, false)]);
+        let mut shaped = items.clone();
+        shorten_earlier_results(&mut shaped, 100, 2_500);
+        let count = shaped.iter().zip(&items).filter(|(a, b)| a != b).count();
+        assert_eq!(shaped[count * 3..], items[count * 3..]);
+        shortened.push(count);
+    }
+    assert_eq!(shortened, [0, 0, 0, 0, 3, 3, 3, 6, 6]);
+}
+
 #[test]
 fn images_are_sent_in_the_current_turn_only_and_count_a_fixed_size() {
     let items = vec![

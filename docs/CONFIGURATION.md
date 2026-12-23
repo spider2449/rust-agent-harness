@@ -559,6 +559,16 @@ date and how `shell.exec` runs programs
 estimated bytes) of recent history. It always keeps the current turn, even
 when that turn alone exceeds a limit. The complete session stays on disk.
 
+Tool results from before the previous turn are shortened to `earlier_result_bytes`
+(1,000) each: whole lines from the start and the end, with a note of how much
+was omitted between them. Changing old
+context makes the provider process everything after it again, so RAH waits
+until this removes at least 40,000 bytes and then shortens whole turns together. User and
+assistant messages, tool arguments, loaded skills and everything in the
+current and previous turns are sent as they are, subject to the limits above. This happens
+before `context-compact` measures the history, so large old results no longer
+trigger a summary on their own. Set it to `0` to send earlier results in full.
+
 Once history needs trimming, `window_step_items` (default 40) groups the
 oldest items so consecutive requests can reuse the same beginning. For
 example, with four small items per turn the default window drops ten

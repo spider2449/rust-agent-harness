@@ -19,6 +19,11 @@
 //! - Images in tool results are sent only in the current turn. Earlier ones
 //!   are replaced by a short text, and each counts as [`IMAGE_CHARS`]
 //!   characters in the window.
+//! - `earlier_result_bytes`: Tool results from before the previous turn are
+//!   shortened to this size, in groups of at least 40,000 bytes to keep the
+//!   prompt prefix stable, before compaction measures the history. The
+//!   current and previous turns and loaded skills stay whole, as does the
+//!   session log. Zero disables it.
 //! - Large paginated results retain a bounded prefix of their items, with
 //!   newer pages given priority. The session log keeps the complete pages.
 //! - After a context overflow, a smaller history window and shorter tool
@@ -38,11 +43,11 @@
 //!
 //! Configuration (all optional): `{ "system": "...", "environment": true,
 //! "max_items": 200, "window_step_items": 40,
-//! "max_chars": 200000, "memory_dir": ".rah/memory",
+//! "max_chars": 200000, "earlier_result_bytes": 1000, "memory_dir": ".rah/memory",
 //! "max_memory_bytes": 16384 }`.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -69,6 +74,15 @@ pub use memory::workspace_file_name;
 const DEFAULT_MAX_ITEMS: usize = 200;
 const DEFAULT_WINDOW_STEP: usize = 40;
 const DEFAULT_MAX_CHARS: usize = 200_000;
+const DEFAULT_EARLIER_RESULT_BYTES: usize = 1_000;
+// After hooks that read saved results (todo 25, continuation 24, selection 12),
+// before compaction (10) measures and summarizes the history.
+const EARLIER_RESULTS_PRIORITY: i32 = 11;
+/// Shorten earlier results only when this many bytes go at once.
+const EARLIER_RESULTS_STEP: usize = 40_000;
+const EARLIER_RESULT: &str = "bytes of earlier tool output omitted here. If they are needed, look them up again with a read-only tool. Do not repeat an action to see its output.]";
+/// Room for the omission note, so shortening never makes a result longer.
+const EARLIER_RESULT_NOTE_BYTES: usize = EARLIER_RESULT.len() + 32;
 const PAGE_ITEMS_BYTES: usize = 3 * 1024;
 const ALL_PAGE_ITEMS_BYTES: usize = 8 * 1024;
 const OVERFLOW_HISTORY_BYTES: usize = 16_000;
@@ -120,6 +134,7 @@ pub struct ContextConfig {
     pub max_items: Option<usize>,
     pub window_step_items: Option<usize>,
     pub max_chars: Option<usize>,
+    pub earlier_result_bytes: Option<usize>,
     pub memory_file: Option<PathBuf>,
     pub memory_dir: Option<PathBuf>,
     pub max_memory_bytes: Option<u64>,
@@ -186,6 +201,24 @@ impl Plugin for ContextPlugin {
                 tool_selection::drop_optional(&mut request);
                 request
             });
+        }
+        let earlier_result_bytes = config
+            .earlier_result_bytes
+            .unwrap_or(DEFAULT_EARLIER_RESULT_BYTES);
+        if earlier_result_bytes > 0 {
+            scope.hook_waterfall::<ModelBeforeRequest, _, _>(
+                EARLIER_RESULTS_PRIORITY,
+                move |mut request| {
+                    remove_repeated_tool_json(&mut request.items);
+                    earlier_images_as_text(&mut request.items);
+                    shorten_earlier_results(
+                        &mut request.items,
+                        earlier_result_bytes,
+                        EARLIER_RESULTS_STEP,
+                    );
+                    std::future::ready(request)
+                },
+            );
         }
         if let Some(reader) = memory.clone() {
             scope.hook_waterfall::<ModelBeforeRequest, _, _>(
@@ -358,6 +391,82 @@ fn earlier_images_as_text(history: &mut [ContextItem]) {
             }
         }
     }
+}
+
+/// Keep a short preview of large tool results from before the previous turn,
+/// which follow-up questions refer to. Changing an old item makes providers
+/// process everything after it again, so results are shortened in groups of
+/// whole turns, once that removes at least `step` bytes. The groups depend on
+/// the history alone: they stay the same as it grows, and so does the prefix.
+fn shorten_earlier_results(items: &mut [ContextItem], max_bytes: usize, step: usize) {
+    let Some((previous_turn, _)) = items
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, item)| matches!(item, ContextItem::User { .. }))
+        .nth(1)
+    else {
+        return;
+    };
+    let mut skills = HashSet::new();
+    let (mut group, mut removable) = (Vec::new(), 0usize);
+    for index in 0..=previous_turn {
+        match &items[index] {
+            ContextItem::User { .. } if removable >= step => {
+                for index in group.drain(..) {
+                    if let ContextItem::ToolResult { output, .. } = &mut items[index] {
+                        preview_tool_result(output, max_bytes);
+                    }
+                }
+                removable = 0;
+            }
+            ContextItem::ToolCall { call_id, name, .. } => {
+                // Loaded skills are instructions that later turns follow.
+                // Providers can reuse call IDs, so forget other calls.
+                if name.as_str() == tool_selection::SKILL_TOOL {
+                    skills.insert(call_id.clone());
+                } else {
+                    skills.remove(call_id);
+                }
+            }
+            item @ ContextItem::ToolResult { call_id, .. } if !skills.contains(call_id) => {
+                let excess =
+                    size(item).saturating_sub(max_bytes.saturating_add(EARLIER_RESULT_NOTE_BYTES));
+                if excess > 0 {
+                    removable += excess;
+                    group.push(index);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Keep the start and the end of a result, where warnings and outcomes are.
+/// Cut between lines when possible: half a number would look like a value.
+fn preview_tool_result(output: &mut ToolOutput, max_bytes: usize) {
+    let text = output
+        .content
+        .iter()
+        .map(|content| match content {
+            ToolContent::Text(text) => text.clone(),
+            ToolContent::Json(value) => value.to_string(),
+            ToolContent::Image(image) => describe_image(image),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let half = max_bytes / 2;
+    let head = &text[..text.floor_char_boundary(half)];
+    let head = head.rfind('\n').map_or(head, |end| &head[..end]);
+    let tail = &text[text.ceil_char_boundary(text.len().saturating_sub(half))..];
+    let tail = match tail.trim_end().find('\n') {
+        Some(end) => &tail[end + 1..],
+        None => tail,
+    };
+    let omitted = text.len() - head.len() - tail.len();
+    output.content = vec![ToolContent::Text(format!(
+        "{head}\n[{omitted} {EARLIER_RESULT}\n{tail}"
+    ))];
 }
 
 /// Some tools return a JSON value alongside an equivalent text representation.
@@ -629,6 +738,7 @@ impl ContextPlugin {
   "max_items": 200,
   "window_step_items": 40,
   "max_chars": 200000,
+  "earlier_result_bytes": 1000,
   "tool_catalog_bytes": 24000,
   "tool_preload": {},
   "memory_dir": "memory",

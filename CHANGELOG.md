@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Shorten large tool output from before the previous turn to
+  `earlier_result_bytes` (1000) in `context-default` once that saves 40,000
+  bytes. Grouping keeps the prompt prefix reusable between cuts. The current
+  and previous turns, loaded skills and the saved session stay complete. Set
+  it to `0` for the previous behavior.
 - Rework the Web and Desktop layout: the header now holds the session title
   and actions, tool records and record buttons are more compact, and the
   message box is a single surface. The open file fills the space of a folded

@@ -13,7 +13,7 @@ use rah_protocol::{
 use serde_json::{Value, json};
 
 const MAX_SELECTED: usize = 8;
-const EAGER_TOOL: &str = "skills.load";
+pub(super) const SKILL_TOOL: &str = "skills.load";
 
 pub(super) struct SelectTools(pub KernelHandle);
 
@@ -149,7 +149,7 @@ fn retain_selected(
         .map(str::to_owned)
         .collect();
     keep.insert(TOOL_SELECTION_NAME.into());
-    keep.insert(EAGER_TOOL.into());
+    keep.insert(SKILL_TOOL.into());
     keep.extend(selected.pop().unwrap_or_default());
 
     // Match ASCII identifiers even next to CJK text. A mention can only
@@ -334,14 +334,14 @@ mod tests {
         ];
         let mut unrelated = request.clone();
         shape(&mut unrelated, budget, &rules);
-        assert_eq!(names(&unrelated), [TOOL_SELECTION_NAME, EAGER_TOOL]);
+        assert_eq!(names(&unrelated), [TOOL_SELECTION_NAME, SKILL_TOOL]);
         request.items.push(ContextItem::UserGuidance {
             text: "查看BLENDER場景".into(),
         });
         shape(&mut request, budget, &rules);
         assert_eq!(
             names(&request),
-            [TOOL_SELECTION_NAME, EAGER_TOOL, "scene.read"]
+            [TOOL_SELECTION_NAME, SKILL_TOOL, "scene.read"]
         );
         assert_eq!(request.tools[0], unrelated.tools[0]);
         drop_optional(&mut request);
@@ -361,7 +361,7 @@ mod tests {
             names(&request),
             [
                 TOOL_SELECTION_NAME,
-                EAGER_TOOL,
+                SKILL_TOOL,
                 "scene.edit",
                 "scene.rig",
                 "scene.render"
@@ -499,7 +499,7 @@ mod tests {
         shape(&mut mandatory, 1, &Preloads::new());
         assert_eq!(
             names(&mandatory),
-            [TOOL_SELECTION_NAME, EAGER_TOOL, "scene.rig", "scene.render"]
+            [TOOL_SELECTION_NAME, SKILL_TOOL, "scene.rig", "scene.render"]
         );
         let budget =
             json_bytes(&mandatory.tools).unwrap() + 1 + json_bytes(&request.tools[3]).unwrap();
@@ -512,7 +512,7 @@ mod tests {
             names(&request),
             [
                 TOOL_SELECTION_NAME,
-                EAGER_TOOL,
+                SKILL_TOOL,
                 "scene.edit",
                 "scene.rig",
                 "scene.render"
@@ -535,7 +535,7 @@ mod tests {
             names(&request),
             [
                 TOOL_SELECTION_NAME,
-                EAGER_TOOL,
+                SKILL_TOOL,
                 "scene.read",
                 "scene.edit",
                 "scene.rig",
@@ -548,7 +548,7 @@ mod tests {
             names(&filtered),
             [
                 TOOL_SELECTION_NAME,
-                EAGER_TOOL,
+                SKILL_TOOL,
                 "scene.read",
                 "scene.rig",
                 "scene.render"

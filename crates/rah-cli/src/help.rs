@@ -93,6 +93,10 @@ pub fn fallback(kind: &str) -> Help {
                 "Newest history characters sent to the model (200000).",
             ),
             (
+                "earlier_result_bytes",
+                "Shorten each tool result from before the previous turn to this size (1000), once that saves 40,000 bytes. The current and previous turns, loaded skills and the saved session stay complete. Zero keeps full results.",
+            ),
+            (
                 "memory_dir",
                 "Project memory directory, one file per workspace. The default global file is global.md in this directory.",
             ),
