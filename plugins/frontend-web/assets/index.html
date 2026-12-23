@@ -9,10 +9,26 @@
 </head>
 <body class="app-shell">
   <header class="bar">
-    <button id="toggle-left" type="button" aria-controls="left" aria-expanded="true" data-icon="panels" title="Hide left panel" aria-label="Hide left panel">☰</button>
-    <strong class="brand"><img class="logo" src="/logo.svg" alt="" width="20" height="20">RAH</strong>
+    <div class="bar-start">
+      <button id="toggle-left" type="button" aria-controls="left" aria-expanded="true" data-icon="panels" title="Hide left panel" aria-label="Hide left panel">☰</button>
+      <strong class="brand"><img class="logo" src="/logo.svg" alt="" width="20" height="20"><span class="brand-name">RAH</span></strong>
+    </div>
+    <div id="session-head" class="session-head" hidden>
+      <h1 id="session-title" title="Double-click to rename"></h1>
+      <span class="head-actions">
+        <button id="session-undo" type="button" class="ghost" hidden>Undo</button>
+        <details id="session-menu" class="session-menu">
+          <summary class="ghost" title="Rename, export or delete this session" aria-label="Session actions">⋯</summary>
+          <div class="menu-items" role="menu">
+            <button id="session-rename" type="button" class="ghost" role="menuitem">Rename</button>
+            <button id="export-md" type="button" class="ghost" role="menuitem" title="Save as Markdown">Export Markdown</button>
+            <button id="export-json" type="button" class="ghost" role="menuitem" title="Save as JSON">Export JSON</button>
+            <button id="session-delete" type="button" class="ghost danger" role="menuitem">Delete</button>
+          </div>
+        </details>
+      </span>
+    </div>
     <span id="connection" class="badge bad" title="This window lost its link to the local RAH process; it retries automatically" hidden>connecting</span>
-    <span class="spacer"></span>
     <div class="bar-actions">
       <button id="open-settings" type="button" aria-label="Settings" title="Settings">
         <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -39,7 +55,7 @@
     <nav id="left" class="sidebar" aria-label="Sessions">
       <div id="left-tabs" class="tabs side-tabs" role="tablist" hidden></div>
       <div id="sessions-panel" class="sessions-panel" role="tabpanel" aria-label="Sessions">
-        <button id="new-session" type="button" data-icon="plus" title="New session" aria-label="New session">New session</button>
+        <button id="new-session" type="button" data-icon="plus" data-label title="New session" aria-label="New session">New session</button>
         <input id="session-search" type="search" maxlength="256" placeholder="Search titles and messages" aria-label="Search titles and messages">
         <ul id="sessions" class="sessions"></ul>
       </div>
@@ -47,21 +63,6 @@
     <div id="sessions-splitter" class="vsplit" role="separator" aria-orientation="vertical" aria-label="Resize the session list" tabindex="0" title="Drag to resize"></div>
 
     <section class="conversation" aria-label="Conversation">
-      <div id="session-head" class="session-head" hidden>
-        <h1 id="session-title" title="Double-click to rename"></h1>
-        <span class="head-actions">
-          <button id="session-undo" type="button" class="ghost" hidden>Undo</button>
-          <details id="session-menu" class="session-menu">
-            <summary class="ghost" title="Rename, export or delete this session" aria-label="Session actions">⋯</summary>
-            <div class="menu-items" role="menu">
-              <button id="session-rename" type="button" class="ghost" role="menuitem">Rename</button>
-              <button id="export-md" type="button" class="ghost" role="menuitem" title="Save as Markdown">Export Markdown</button>
-              <button id="export-json" type="button" class="ghost" role="menuitem" title="Save as JSON">Export JSON</button>
-              <button id="session-delete" type="button" class="ghost danger" role="menuitem">Delete</button>
-            </div>
-          </details>
-        </span>
-      </div>
       <div id="notice" class="notice" hidden>
         <span id="notice-text" class="notice-text"></span>
         <button id="notice-close" type="button" class="ghost icon" data-icon="close" title="Dismiss" aria-label="Dismiss">✕</button>
@@ -115,9 +116,9 @@
           <div id="pane-splitter" class="splitter" role="separator" aria-orientation="horizontal" aria-label="Resize files and source control" tabindex="0" title="Drag to resize"></div>
           <div class="git-section" aria-label="Source control">
             <div class="pane-head">
-              <span class="pane-title">Source control</span>
+              <span class="pane-title" title="Source control">Git</span>
               <button id="git-branch" type="button" class="git-branch" aria-haspopup="listbox" title="Switch branch"></button>
-              <button id="git-tree-view" type="button" class="ghost icon" aria-label="Changes tree view" aria-controls="git-body" aria-pressed="false" title="Toggle Changes tree view">Tree</button>
+              <button id="git-tree-view" type="button" class="ghost icon" data-icon="tree" title="Changes tree view" aria-label="Changes tree view" aria-controls="git-body" aria-pressed="false">Tree</button>
               <button id="git-refresh" type="button" class="ghost icon" data-icon="refresh" title="Reload the Git state" aria-label="Reload the Git state">⟳</button>
             </div>
             <div id="git-body" class="git-body"></div>

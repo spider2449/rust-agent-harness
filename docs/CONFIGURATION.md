@@ -284,7 +284,7 @@ free port, and says so.
   text file up to 512 KiB and click **Edit**. Use **Save** or **Ctrl+S**
   (**⌘S** on macOS) in the editor. **Done** returns to the preview.
   A dot marks tabs with unsaved edits. Saving refreshes the Git status
-  for the active folder. The file tree and **Source control** show the same
+  for the active folder. The file tree and the **Git** list show the same
   Git markers, including **M** for modified files and **U** for untracked
   files. To see changes in another workspace folder, make it active.
   Drafts stay in this window while you switch tabs or refresh the tree.

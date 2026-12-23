@@ -5094,12 +5094,52 @@ async fn left_panel_and_transcript_entries_collapse_independently() {
             .await,
         true
     );
+    // The right column gives way once the page notices the narrow window.
+    page.wait("the left drawer alone", "!shown(byId('side'))")
+        .await;
     page.eval("byId('toggle-left').click(); true").await;
     assert_eq!(
         page.eval("!shown(byId('left')) && shown(byId('input'))")
             .await,
         true
     );
+    // On a narrow window the columns are drawers, one open at a time.
+    let drawers = "[shown(byId('left')), shown(byId('side'))]";
+    page.eval("byId('toggle-side').click(); true").await;
+    assert_eq!(page.eval(drawers).await, json!([false, true]));
+    page.eval("byId('toggle-left').click(); true").await;
+    assert_eq!(page.eval(drawers).await, json!([true, false]));
+    page.eval("sessionItems()[0].click(); true").await;
+    page.wait(
+        "the drawer to close for the chosen session",
+        "!shown(byId('left')) && !byId('input').disabled",
+    )
+    .await;
+    // The header holds the session's title and actions, all within reach.
+    assert_eq!(
+        page.eval(
+            "byId('session-head').closest('header.bar') !== null \
+             && byId('open-help').getBoundingClientRect().right <= innerWidth \
+             && byId('session-title').getBoundingClientRect().width > 0"
+        )
+        .await,
+        true
+    );
+    page.eval("byId('session-menu').open = true; true").await;
+    page.wait(
+        "the session menu inside the window",
+        "(() => { const box = document.querySelector('#session-menu .menu-items').getBoundingClientRect(); return box.width > 0 && box.left >= 0 && box.right <= innerWidth; })()",
+    )
+    .await;
+    page.eval("byId('session-menu').open = false; true").await;
+    // A wide window brings the right column back.
+    page.call(
+        "Emulation.setDeviceMetricsOverride",
+        json!({"width":1280,"height":800,"deviceScaleFactor":1,"mobile":false}),
+    )
+    .await;
+    page.wait("the right column again", "shown(byId('side'))")
+        .await;
     assert!(page.errors().is_empty(), "{:?}", page.errors());
     web._kernel.shutdown().await.unwrap();
 }

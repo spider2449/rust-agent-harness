@@ -61,6 +61,7 @@ const ACTION_ICONS = {
   "gauge": "M3 18a10 10 0 1 1 18 0H3Zm9-4 5-6",
   "chip": "M5 5h14v14H5ZM9 9h6v6H9ZM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3",
   "tools": "M14 4a6 6 0 0 0-3 7L3 19l2 2 8-8a6 6 0 0 0 8-7l-4 4-3-3 4-4a6 6 0 0 0-4 1Z",
+  "tree": "M4 4h7v4H4ZM13 10h7v4h-7ZM13 17h7v4h-7ZM7 8v11h6M7 12h6",
   "plus": "M12 5v14M5 12h14",
   "close": "m6 6 12 12M18 6 6 18",
   "refresh": "M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 11-2l3 4M4 15l3 4a7 7 0 0 0 11-2",
@@ -599,6 +600,8 @@ function awaitTitle() {
 }
 
 async function openSession(id) {
+  // The session list is a drawer over the conversation on a narrow window.
+  if (narrowLayout.matches && panelRegion("sessions") === "left") setLeftOpen(false);
   if (state.current !== id) {
     $("side-question-dialog").close();
     resetComposerHistory();
@@ -1697,10 +1700,14 @@ const PANELS = {
   files: { label: "Workspace", node: () => $("files-view"), button: "toggle-side" },
   plugins: { label: "Plugins", node: () => $("plugins-panel") },
 };
-const layout = { left: [], right: [], rightOpen: null, leftOpen: !matchMedia("(max-width: 54.285714rem)").matches };
+// Below this width (as in app.css) the columns are drawers over the
+// conversation, and only one of them is open at a time.
+const narrowLayout = matchMedia("(max-width: 54.285714rem)");
+const layout = { left: [], right: [], rightOpen: null, leftOpen: !narrowLayout.matches };
 
 function setLeftOpen(open) {
   layout.leftOpen = open;
+  if (open && narrowLayout.matches && layout.left.length > 0) setSideHidden(true);
   const visible = open && layout.left.length > 0;
   $("left").hidden = !visible;
   $("sessions-splitter").hidden = !visible;
@@ -1710,6 +1717,24 @@ function setLeftOpen(open) {
   toggle.setAttribute("aria-label", visible ? "Hide left panel" : "Show left panel");
   toggle.title = toggle.getAttribute("aria-label");
 }
+
+// Shows or hides the right column without changing the saved choice.
+function setSideHidden(hidden) {
+  $("side").hidden = hidden;
+  $("toggle-side").setAttribute("aria-expanded", String(!hidden));
+}
+
+// Entering the narrow layout keeps the left drawer when both columns are
+// open; leaving it brings the right column back where the user had it open.
+narrowLayout.addEventListener("change", () => {
+  if (narrowLayout.matches) {
+    if (!$("left").hidden) setSideHidden(true);
+  } else if (sidePrefs().open && $("side").hidden) {
+    const view = preferredSideView();
+    if (view) showPanel(view);
+  }
+});
+
 const REGIONS = {
   left: { box: () => $("left"), tabs: () => $("left-tabs") },
   right: { box: () => $("side"), tabs: () => $("side-tabs") },
@@ -1774,8 +1799,7 @@ function applyLayout(given) {
   $("left-tabs").hidden = layout.left.length < 2;
   setLeftOpen(layout.leftOpen);
   if (layout.right.length === 0) {
-    $("side").hidden = true;
-    side.setAttribute("aria-expanded", "false");
+    setSideHidden(true);
   }
   selectLeft();
 }
@@ -1844,8 +1868,8 @@ function showPanel(view) {
   if (!region) return;
   if (region === "left") setLeftOpen(true);
   if (region === "right") {
-    $("side").hidden = false;
-    $("toggle-side").setAttribute("aria-expanded", "true");
+    if (narrowLayout.matches) setLeftOpen(false);
+    setSideHidden(false);
     saveSidePrefs({ open: true, view });
   }
   selectTab(region, view);
@@ -2079,8 +2103,7 @@ function viewForm(entry, node) {
 }
 
 function hideSide() {
-  $("side").hidden = true;
-  $("toggle-side").setAttribute("aria-expanded", "false");
+  setSideHidden(true);
   saveSidePrefs({ open: false });
 }
 
@@ -4856,7 +4879,15 @@ async function start() {
   // The session menu closes once an item is chosen, on Escape, and on a
   // click elsewhere.
   const sessionMenu = $("session-menu");
-  sessionMenu.querySelector(".menu-items").addEventListener("click", () => { sessionMenu.open = false; });
+  const sessionMenuItems = sessionMenu.querySelector(".menu-items");
+  sessionMenuItems.addEventListener("click", () => { sessionMenu.open = false; });
+  // It opens towards the right, or towards the left where that would not fit.
+  sessionMenu.addEventListener("toggle", () => {
+    sessionMenu.classList.remove("align-end");
+    if (sessionMenu.open && sessionMenuItems.getBoundingClientRect().right > window.innerWidth) {
+      sessionMenu.classList.add("align-end");
+    }
+  });
   sessionMenu.addEventListener("keydown", (event) => {
     if (event.key === "Escape") sessionMenu.open = false;
   });
@@ -4923,7 +4954,7 @@ async function start() {
   await loadLayout();
   await loadGroups();
   const view = preferredSideView();
-  if (view && (sidePrefs().open ?? layout.rightOpen ?? window.innerWidth >= 1100)) showPanel(view);
+  if (view && !narrowLayout.matches && (sidePrefs().open ?? layout.rightOpen ?? window.innerWidth >= 1100)) showPanel(view);
   try {
     await loadCatalog();
     await loadPlugins();
@@ -4939,7 +4970,8 @@ async function start() {
 }
 
 for (const button of document.querySelectorAll("button[data-icon]")) {
-  setButtonIcon(button, button.dataset.icon, button.getAttribute("aria-label"));
+  // `data-label` keeps the label beside the icon.
+  setButtonIcon(button, button.dataset.icon, button.getAttribute("aria-label"), button.hasAttribute("data-label"));
 }
 
 start();

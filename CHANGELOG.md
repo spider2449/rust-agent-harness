@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Rework the Web and Desktop layout: the header now holds the session title
+  and actions, tool records and record buttons are more compact, and the
+  message box is a single surface. The open file fills the space of a folded
+  activity log.
+- On a narrow window, open the session list and the workspace one at a time
+  and close the session list once a session is chosen. The workspace shows
+  files and changes above the open file on phone-sized screens.
 - Configure equivalent identifier and subject names with
   `continuation_aliases` in `context-default`. The optional
   `continuation_hint` reminder can use these spellings to track corrections.
