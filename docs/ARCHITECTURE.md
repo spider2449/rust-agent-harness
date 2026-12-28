@@ -173,8 +173,8 @@ Implemented:
   output of completed `write` tools through `tool.after_invoke`; servers
   start through `sandbox`, ADR 0048);
   `context-compact` (enabled by default in user configurations: summarizes
-  history beyond a size limit with the model before `context-default` applies
-  its window; summaries are cached by
+  history beyond a size limit with the model and consults the optional
+  `history-window` service before a window cut. Summaries are cached by
   the history prefix they cover, and kept in `storage` when it is mounted);
   `storage-fs` (the `storage` service as one file per entry under
   `storage` in the data directory, mounted by every preset; `rah` resolves
@@ -182,7 +182,8 @@ Implemented:
   `--data-dir` or `RAH_HOME` says otherwise);
   `context-default` (system prompt, a built-in agent prompt when none is
   set, and the operating system, workspace, date and `shell.exec` usage
-  appended to it, ADR 0065; sliding history window, duplicate JSON removal and
+  appended to it, ADR 0065. Provides `history-window` with the model capacity
+  and the active history limits. Handles sliding history, duplicate JSON removal and
   a paginated item budget in model-facing tool results, and on-demand tool
   schemas above the preset's catalog size threshold. `tools.select` takes
   exact names from the index and applies to the current turn. The selection

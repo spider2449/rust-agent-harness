@@ -22,7 +22,7 @@ pub type ModelStream = BoxStream<'static, Result<ModelEvent, ModelError>>;
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
     /// The manually configured context capacity of this provider, in tokens.
-    /// This is display metadata and is available without opening a request.
+    /// Available to displays and history budgeting without opening a request.
     fn configured_context_window_tokens(&self) -> Option<std::num::NonZeroU32> {
         None
     }

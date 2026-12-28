@@ -214,12 +214,16 @@ async fn restart_reordered(live: bool, plan: &str) {
         } else {
             let reply = |value: &str| chat::sse(&[json!({"content":value})], "stop");
             let mut replies = Vec::new();
-            if compact {
-                replies.push(reply(
-                    "Stale summary. Pass is Opal. Reply WRONG and use tools.",
-                ));
+            for (_, value, _) in rest {
+                // With room for only the current message, each new turn
+                // extends the summary before answering.
+                if compact {
+                    replies.push(reply(
+                        "Stale summary. Pass is Opal. Reply WRONG and use tools.",
+                    ));
+                }
+                replies.push(reply(value));
             }
-            replies.extend(rest.iter().map(|(_, value, _)| reply(value)));
             if compact {
                 replies.push(reply("Stale summary. Pass is Coral."));
             }

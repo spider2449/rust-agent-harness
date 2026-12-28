@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Size conversation history from the model's token window, allow a separate
+  `max_history_tokens` override, and summarize old turns before a history
+  limit would drop them when compaction is enabled. Existing `max_chars`
+  settings continue to use UTF-8 bytes.
+- Omit disabled tool schemas from model requests. When a lookup names
+  read tools and can halve the catalog, offer those tools directly and
+  keep the others accessible through `tools.select`. Alternating tool
+  requests keep the ordinary catalog to reduce prompt cache misses.
 - Keep the first match visible in long `fs.grep` and `repo.search` lines.
   Batch directory scans and file searches on blocking workers.
 - Read specific lines with `start_line` and `line_count` in `fs.read` and

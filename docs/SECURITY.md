@@ -82,6 +82,12 @@ The policy decides each call from its own configuration only:
   and refuses to start instead of running unguarded (ADR 0059), and a changed
   configuration (Web UI Settings or the Plugins panel) that is refused
   leaves the running policy and its configuration in place.
+- The model request omits tools disabled by an explicit decision or
+  denied by their assigned and declared levels. Tools requiring approval
+  stay visible except for the catalog selector, which must be allowed.
+  This filter only reduces the size of requests. `ToolInvoker` checks
+  calls independently through the normal hooks, including calls to
+  omitted tools. The registry and permission assignments are unchanged.
 - `Ask` needs a `tool.approval` handler; without one it is a denial.
   `frontend-cli` shows the call and its arguments on the terminal and
   approves only an explicit `y` or `yes`. End of input or any other answer

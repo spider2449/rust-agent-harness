@@ -3,7 +3,9 @@
 //!
 //! The plugin attaches to `model.before_request` at priority 10, before
 //! `context-default` (priority 0), so it sees the whole history. While the
-//! history is within the configured trigger the request passes unchanged. Above it,
+//! history fits both the trigger and the active history window it passes unchanged.
+//! When the window alone would trim history, summarize just the evicted turns.
+//! Above the configured trigger,
 //! the oldest items are summarized through the `model` service (one
 //! tool-free request per chunk of at most `chunk_chars`, without
 //! `model.before_request` hooks) until the newest `keep_chars` remain, and
@@ -38,7 +40,7 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, PoisonError, Weak},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -46,8 +48,12 @@ use futures::StreamExt;
 use rah_api::{
     CancellationToken, KernelHandle, Plugin, PluginError, PluginId, PluginManifest, Scope,
     async_trait,
+    history::{
+        ContextCapacity, HISTORY_WINDOW, HistoryBudget, HistoryLimits, ITEM_FRAMING_TOKENS,
+        estimated_tokens,
+    },
     hooks::{ModelBeforeRequest, ModelOverflow},
-    model::{MODEL, ModelProvider, json_bytes},
+    model::{MODEL, json_bytes},
     storage::STORAGE,
     tools::describe_image,
 };
@@ -55,15 +61,11 @@ use rah_protocol::{ContextItem, ModelEvent, ModelRequest, ToolContent};
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_TRIGGER_CHARS: usize = 60_000;
-const ESTIMATED_BYTES_PER_TOKEN: u128 = 2;
-const ITEM_FRAMING_BYTES: usize = 24;
-const CAPACITY_REFRESH: Duration = Duration::from_secs(60);
 const DEFAULT_KEEP_CHARS: usize = 20_000;
 const DEFAULT_CHUNK_CHARS: usize = 40_000;
 const DEFAULT_MAX_SUMMARY_CHARS: usize = 6_000;
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
-/// What one image counts for, as in `context-default`.
-const IMAGE_CHARS: usize = 4_000;
+pub use rah_api::history::item_bytes as size;
 /// How much of one tool call's arguments a transcript shows.
 const ARGUMENT_CHARS: usize = 500;
 /// How much of one tool result a transcript shows.
@@ -151,7 +153,7 @@ impl Plugin for CompactPlugin {
                     .max(1),
             },
             trigger_percent: config.trigger_percent,
-            detected_capacity: tokio::sync::Mutex::new(None),
+            capacity: ContextCapacity::default(),
             timeout: Duration::from_secs(
                 config.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1),
             ),
@@ -295,7 +297,7 @@ struct Compactor {
     kernel: KernelHandle,
     limits: Limits,
     trigger_percent: Option<u8>,
-    detected_capacity: tokio::sync::Mutex<Option<DetectedCapacity>>,
+    capacity: ContextCapacity,
     timeout: Duration,
     model: Option<String>,
     instructions: String,
@@ -308,39 +310,50 @@ struct Compactor {
     stop: CancellationToken,
 }
 
-struct DetectedCapacity {
-    provider: Weak<dyn ModelProvider>,
-    tokens: Option<u64>,
-    checked: Instant,
-}
-
 impl Compactor {
     async fn compact(&self, request: ModelRequest) -> ModelRequest {
-        let mut limits = self.limits;
-        if let Some(budget) = self.percent_budget(&request).await {
-            let system_bytes: usize = request.items[..leading_system(&request.items)]
-                .iter()
-                .map(size)
-                .sum();
-            let tool_bytes = json_bytes(&request.tools).unwrap_or_default();
-            limits.trigger_chars = budget.saturating_sub(system_bytes.saturating_add(tool_bytes));
-            limits.keep_chars = limits.keep_chars.min(limits.trigger_chars / 2);
+        let history = &request.items[leading_system(&request.items)..];
+        if !history.iter().skip(1).any(is_user) {
+            return request;
         }
-        self.compact_under(request, limits).await
+        let window = self.history_limits(&request).await;
+        let trigger = if let Some(budget) = self.percent_budget(window) {
+            let system = &request.items[..leading_system(&request.items)];
+            let available = budget.saturating_sub(estimated_input_tokens(system, &request));
+            HistoryBudget::Tokens(available)
+        } else {
+            HistoryBudget::Bytes(self.limits.trigger_chars)
+        };
+        self.compact_under(request, self.limits, trigger, window)
+            .await
     }
 
-    async fn percent_budget(&self, request: &ModelRequest) -> Option<usize> {
-        let percent = self.trigger_percent?;
-        let capacity = self.context_capacity(request).await?;
-        let bytes = u128::from(capacity) * u128::from(percent) * ESTIMATED_BYTES_PER_TOKEN / 100;
-        Some(usize::try_from(bytes).unwrap_or(usize::MAX))
+    async fn history_limits(&self, request: &ModelRequest) -> Option<HistoryLimits> {
+        if let Some(window) = self.kernel.get(HISTORY_WINDOW) {
+            return Some(window.limits(request).await);
+        }
+        // A distribution can mount the compactor without a history window.
+        self.trigger_percent?;
+        Some(HistoryLimits {
+            max_items: usize::MAX,
+            budget: HistoryBudget::Bytes(usize::MAX),
+            capacity_tokens: self
+                .capacity
+                .tokens(&self.kernel, request, &self.stop)
+                .await,
+        })
+    }
+
+    fn percent_budget(&self, window: Option<HistoryLimits>) -> Option<usize> {
+        let tokens = u128::from(window?.capacity_tokens?) * u128::from(self.trigger_percent?) / 100;
+        Some(usize::try_from(tokens).unwrap_or(usize::MAX))
     }
 
     async fn fit_assembled_request(&self, request: ModelRequest) -> ModelRequest {
-        let Some(budget) = self.percent_budget(&request).await else {
+        let Some(budget) = self.percent_budget(self.history_limits(&request).await) else {
             return request;
         };
-        let before = assembled_size(&request);
+        let before = estimated_input_tokens(&request.items, &request);
         if before <= budget {
             return request;
         }
@@ -351,39 +364,9 @@ impl Compactor {
             .waterfall::<ModelOverflow>(request.clone())
             .await
         {
-            Ok(smaller) if assembled_size(&smaller) < before => smaller,
+            Ok(smaller) if estimated_input_tokens(&smaller.items, &smaller) < before => smaller,
             _ => request,
         }
-    }
-
-    async fn context_capacity(&self, request: &ModelRequest) -> Option<u64> {
-        // The provider's capacity describes its default model.
-        if request.model.is_some() {
-            return None;
-        }
-        let provider = self.kernel.get(MODEL)?;
-        if let Some(tokens) = provider.configured_context_window_tokens() {
-            return Some(u64::from(tokens.get()));
-        }
-        let mut cached = self.detected_capacity.lock().await;
-        let provider_ref = Arc::downgrade(&provider);
-        if let Some(entry) = cached.as_ref()
-            && entry.provider.ptr_eq(&provider_ref)
-            && entry.checked.elapsed() < CAPACITY_REFRESH
-        {
-            return entry.tokens;
-        }
-        let tokens = provider
-            .status(self.stop.child_token())
-            .await
-            .detected_context_window_tokens
-            .filter(|tokens| *tokens > 0);
-        *cached = Some(DetectedCapacity {
-            provider: provider_ref,
-            tokens,
-            checked: Instant::now(),
-        });
-        tokens
     }
 
     /// The provider said the request does not fit (ADR 0052): summarize
@@ -398,31 +381,78 @@ impl Compactor {
             keep_chars: keep,
             ..self.limits
         };
-        self.compact_under(request, limits).await
+        self.compact_under(
+            request,
+            limits,
+            HistoryBudget::Bytes(limits.trigger_chars),
+            None,
+        )
+        .await
     }
 
-    async fn compact_under(&self, request: ModelRequest, limits: Limits) -> ModelRequest {
+    async fn compact_under(
+        &self,
+        request: ModelRequest,
+        limits: Limits,
+        trigger: HistoryBudget,
+        window: Option<HistoryLimits>,
+    ) -> ModelRequest {
         let split = leading_system(&request.items);
         let history = &request.items[split..];
-        let sizes: Vec<usize> = history.iter().map(size).collect();
-        if sizes.iter().sum::<usize>() <= limits.trigger_chars {
+        let minimum = window.map_or(0, |w| w.first_retained(history));
+        let costs: Vec<_> = history.iter().map(|item| trigger.cost(item)).collect();
+        let over_trigger = |summary: Option<&Summary>| {
+            let covered = summary.map_or(0, |s| s.items);
+            let summary_cost = summary.map_or(0, |s| match trigger {
+                HistoryBudget::Bytes(_) => s.text.len(),
+                HistoryBudget::Tokens(_) => s.text.len().div_ceil(2) + ITEM_FRAMING_TOKENS,
+            });
+            costs[covered..]
+                .iter()
+                .sum::<usize>()
+                .saturating_add(summary_cost)
+                > trigger.limit()
+        };
+        let needs_more = |summary: Option<&Summary>| {
+            summary.map_or(0, |s| s.items) < minimum || over_trigger(summary)
+        };
+        if !needs_more(None) {
             return request;
         }
         let hashes = prefix_hashes(history);
         let mut best = self.cache.best(history, &hashes);
-        if self.needs_more(limits, &sizes, best.as_ref()) {
+        if needs_more(best.as_ref()) {
             let _one_at_a_time = self.summarizing.lock().await;
             best = self.cache.best(history, &hashes);
-            if self.needs_more(limits, &sizes, best.as_ref()) {
+            if needs_more(best.as_ref()) {
                 let covered = best.as_ref().map_or(0, |summary| summary.items);
                 if let Some(found) = self.cache.best_stored(history, &hashes, covered).await {
                     best = Some(found);
                 }
             }
             let from = hashes[best.as_ref().map_or(0, |summary| summary.items)];
-            if self.needs_more(limits, &sizes, best.as_ref()) && !self.failed_recently(from) {
+            if needs_more(best.as_ref()) && !self.failed_recently(from) {
+                let cut = if over_trigger(best.as_ref()) {
+                    let start = best.as_ref().map_or(0, |s| s.items);
+                    let sizes: Vec<_> = history.iter().map(size).collect();
+                    // keep_chars is a byte limit. Independently reserve half
+                    // the remaining token budget for summary and growth.
+                    let keep_from = match trigger {
+                        HistoryBudget::Bytes(_) => minimum,
+                        HistoryBudget::Tokens(tokens) => HistoryLimits {
+                            max_items: usize::MAX,
+                            budget: HistoryBudget::Tokens(tokens / 2),
+                            capacity_tokens: None,
+                        }
+                        .first_retained(history)
+                        .max(minimum),
+                    };
+                    choose_cut(history, &sizes, start, limits.keep_chars).map(|n| n.max(keep_from))
+                } else {
+                    Some(minimum)
+                };
                 match self
-                    .extend(limits, history, &sizes, &hashes, best.clone())
+                    .extend(limits, history, cut, &hashes, best.clone())
                     .await
                 {
                     Extension::Done(longer) => {
@@ -438,12 +468,6 @@ impl Compactor {
             Some(summary) => apply(request, split, &summary),
             None => request,
         }
-    }
-
-    /// Whether the history after `summary` is still above the trigger.
-    fn needs_more(&self, limits: Limits, sizes: &[usize], summary: Option<&Summary>) -> bool {
-        let (covered, text) = summary.map_or((0, 0), |summary| (summary.items, summary.text.len()));
-        sizes[covered..].iter().sum::<usize>() + text > limits.trigger_chars
     }
 
     fn failed_recently(&self, from: u64) -> bool {
@@ -465,12 +489,12 @@ impl Compactor {
         &self,
         limits: Limits,
         history: &[ContextItem],
-        sizes: &[usize],
+        cut: Option<usize>,
         hashes: &[u64],
         base: Option<Summary>,
     ) -> Extension {
         let start = base.as_ref().map_or(0, |summary| summary.items);
-        let Some(cut) = choose_cut(history, sizes, start, limits.keep_chars) else {
+        let Some(cut) = cut else {
             return Extension::NothingToCut;
         };
         let mut text = base.map(|summary| summary.text);
@@ -557,45 +581,12 @@ fn leading_system(items: &[ContextItem]) -> usize {
         .unwrap_or(items.len())
 }
 
-pub fn size(item: &ContextItem) -> usize {
-    match item {
-        ContextItem::System { text }
-        | ContextItem::User { text }
-        | ContextItem::UserGuidance { text }
-        | ContextItem::Assistant { text } => text.len(),
-        ContextItem::ToolCall { arguments, .. } => json_bytes(arguments).unwrap_or_default(),
-        ContextItem::ToolResult { output, .. } => output
-            .content
-            .iter()
-            .map(|content| match content {
-                ToolContent::Text(text) => text.len(),
-                ToolContent::Json(value) => json_bytes(value).unwrap_or_default(),
-                ToolContent::Image(_) => IMAGE_CHARS,
-            })
-            .sum(),
-    }
-}
-
-fn assembled_size(request: &ModelRequest) -> usize {
-    let item_bytes = request.items.iter().map(|item| {
-        let metadata = match item {
-            ContextItem::ToolCall { call_id, name, .. } => call_id.len() + name.as_str().len(),
-            ContextItem::ToolResult { call_id, .. } => call_id.len(),
-            _ => 0,
-        };
-        // Tool output can contain token-dense source, logs or structured data.
-        let content = match item {
-            ContextItem::ToolResult { .. } => size(item).saturating_mul(2),
-            _ => size(item),
-        };
-        content
-            .saturating_add(metadata)
-            .saturating_add(ITEM_FRAMING_BYTES)
-    });
-    item_bytes.fold(
-        json_bytes(&request.tools).unwrap_or_default(),
-        usize::saturating_add,
-    )
+fn estimated_input_tokens(items: &[ContextItem], request: &ModelRequest) -> usize {
+    let tools = json_bytes(&request.tools).unwrap_or_default().div_ceil(2);
+    items
+        .iter()
+        .map(estimated_tokens)
+        .fold(tools, usize::saturating_add)
 }
 
 /// `hashes[n]` identifies `history[..n]`: FNV-1a over each item's JSON, so it

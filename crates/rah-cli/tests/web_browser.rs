@@ -3701,7 +3701,7 @@ async fn settings_change_the_model_assistant_tools_and_loop_in_the_browser() {
     .await;
     page.screenshot("settings-assistant").await;
     page.eval(&format!(
-        "{{ document.querySelector('#settings-body textarea').value = 'Be brief.'; {}; true }}",
+        "{{ document.querySelector('#settings-body textarea').value = 'Be brief.'; byId('assistant-history-tokens').value = '32768'; {}; true }}",
         save("Save assistant")
     ))
     .await;
@@ -3716,6 +3716,9 @@ async fn settings_change_the_model_assistant_tools_and_loop_in_the_browser() {
         )
         .await;
     assert_eq!(context["system"], "Be brief.", "{context}");
+    assert_eq!(context["max_history_tokens"], 32768, "{context}");
+    assert!(context.get("max_chars").is_none());
+    assert!(context.get("max_items").is_none());
     assert!(context["memory_dir"].is_string(), "{context}");
 
     // Permissions: one mode for every tool (the base's is `full`), and a
@@ -3753,10 +3756,10 @@ async fn settings_change_the_model_assistant_tools_and_loop_in_the_browser() {
         "byId('settings-message').textContent === 'Permissions saved.'",
     )
     .await;
-    page.send_message("hello").await;
+    page.send_message(r#"/call echo {"text":"hello"}"#).await;
     page.wait(
-        "the turned-off tool",
-        "idle() && transcript().includes('turned off in the policy')",
+        "the disabled tool to be absent from the model catalog",
+        "idle() && transcript().includes('is not offered')",
     )
     .await;
     let policy = page

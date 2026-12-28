@@ -24,6 +24,10 @@
 //!   Allow: it never overrides a `decisions` entry or a denial, and a call
 //!   that matches no rule is judged as before.
 //!
+//! - Before catalog selection, the model offer omits tools disabled by an
+//!   assignment's effective level or an explicit deny. The invocation hook
+//!   still decides every call, including calls absent from the offer.
+//!
 //! - `approve` lets the host run chosen tools without asking (ADR 0054). It
 //!   lists exact tool names, no patterns. Like `commands`, it only turns an
 //!   Ask into an Allow: a `decisions` entry, a missing assignment or a denied
@@ -93,11 +97,7 @@ impl Plugin for PolicyAuthorityPlugin {
         let policy = std::sync::Arc::new(Policy::new(config)?);
         let request_policy = policy.clone();
         scope.hook_waterfall::<ModelBeforeRequest, _, _>(15, move |mut request| {
-            // If selection needs approval, keep the normal catalog available.
-            request.tools.retain(|tool| {
-                tool.name.as_str() != TOOL_SELECTION_NAME
-                    || matches!(request_policy.decide(tool), ToolDecision::Allow)
-            });
+            request.tools.retain(|tool| request_policy.offers(tool));
             async move { request }
         });
         scope.hook_bail::<ToolBeforeInvoke, _, _>(POLICY_PRIORITY, move |request| {
@@ -307,6 +307,22 @@ impl Policy {
     /// The host assignment for a tool name, if any.
     pub fn assignment(&self, name: &str) -> Option<PermissionLevel> {
         self.assignments.get(name)
+    }
+
+    /// Keep the offer stable across inputs, including command-specific approvals.
+    /// Unconfigured tools still surface the missing-assignment diagnostic on use.
+    fn offers(&self, tool: &ToolDefinition) -> bool {
+        let name = tool.name.as_str();
+        match self.decide(tool) {
+            ToolDecision::Allow => true,
+            // A selector needing approval cannot replace the ordinary catalog.
+            ToolDecision::Ask { .. } => name != TOOL_SELECTION_NAME,
+            ToolDecision::Deny { .. } => {
+                name != TOOL_SELECTION_NAME
+                    && self.assignment(name).is_none()
+                    && self.decisions.get(name).is_none()
+            }
+        }
     }
 
     /// Decides one call: [`Policy::decide`] for its tool, except that an

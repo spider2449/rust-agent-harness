@@ -6,10 +6,13 @@ mod common;
 use common::{TempDir, headless, kernel, new_session, reply, turn};
 use rah_api::{
     CancellationToken, Kernel, PluginId,
+    hooks::ModelBeforeRequest,
     tools::{Invocation, ToolInvoker},
 };
-use rah_cli::{BootError, Distribution, PRESETS, boot};
-use rah_protocol::{ToolCall, ToolCallId, ToolContent, ToolInput, ToolName};
+use rah_cli::{BootError, Distribution, PRESETS, Permissions, boot};
+use rah_protocol::{
+    ContextItem, ModelRequest, ToolCall, ToolCallId, ToolContent, ToolInput, ToolName,
+};
 use serde_json::json;
 
 #[test]
@@ -115,6 +118,66 @@ async fn the_presets_allow_the_built_in_file_tools_without_asking() {
             "{tool}"
         );
     }
+}
+
+#[tokio::test]
+async fn read_only_policy_filters_schemas_and_index_without_bypassing_invocation() {
+    let dir = TempDir::new("policy-model-offer");
+    let mut distribution = headless(&dir);
+    distribution.set_permissions(Permissions::ReadOnly).unwrap();
+    let kernel = kernel(&distribution).await;
+    let handle = kernel.handle();
+    let invoker = ToolInvoker::new(handle.clone());
+    let offer = |text: &str| ModelRequest {
+        items: vec![ContextItem::User { text: text.into() }],
+        tools: invoker.definitions(),
+        ..Default::default()
+    };
+    let regular = handle
+        .waterfall::<ModelBeforeRequest>(offer("Check the files."))
+        .await
+        .unwrap();
+    let names: Vec<_> = regular.tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(names.contains(&"fs.read") && names.contains(&"repo.diff"));
+    assert!(!names.contains(&"shell.exec") && !names.contains(&"repo.create-file"));
+    let focused = handle
+        .waterfall::<ModelBeforeRequest>(offer("Use fs.read for a.txt."))
+        .await
+        .unwrap();
+    let selector = focused
+        .tools
+        .iter()
+        .find(|t| t.name.as_str() == "tools.select")
+        .unwrap();
+    assert_eq!(
+        selector.input_schema["properties"]["names"]["items"]["enum"],
+        json!(names)
+    );
+    assert!(focused.tools.iter().any(|t| t.name.as_str() == "fs.read"));
+    assert!(!focused.tools.iter().any(|t| t.name.as_str() == "repo.diff"));
+    assert!(
+        invoker
+            .definitions()
+            .iter()
+            .any(|t| t.name.as_str() == "repo.create-file")
+    );
+    let outcome = invoker
+        .invoke(
+            Invocation {
+                session: new_session(&handle).await,
+                call: ToolCall {
+                    id: ToolCallId::new(),
+                    name: ToolName::new("repo.create-file"),
+                    input: ToolInput(json!({"path":"a.txt","content":"blocked"})),
+                },
+                cancel: CancellationToken::new(),
+            },
+            || panic!("a denied call must not start"),
+        )
+        .await;
+    assert!(!outcome.authorized && outcome.output.is_error);
+    assert!(!dir.workspace().join("a.txt").exists());
+    kernel.shutdown().await.unwrap();
 }
 
 #[tokio::test]

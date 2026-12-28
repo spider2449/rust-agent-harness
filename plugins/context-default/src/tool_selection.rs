@@ -1,4 +1,4 @@
-//! Keep full tool schemas out of large requests until the model selects them.
+//! Offer schemas on demand for large catalogs and focused read requests.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -22,7 +22,7 @@ impl Tool for SelectTools {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: ToolName::new(TOOL_SELECTION_NAME),
-            description: "Call this function first to load tools by catalog ID. Only the function definitions in this request are callable. Earlier selections may remain available until the next user turn. Select missing tools again and wait for their definitions.".into(),
+            description: "Call functions already defined in this request directly. Select only missing functions by catalog ID and wait for their definitions before calling them. Selections expire on a new user turn.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -79,7 +79,11 @@ pub(super) fn shape(request: &mut ModelRequest, budget: usize, rules: &Preloads)
         return;
     };
     let mut selector = request.tools.remove(index);
-    if json_bytes(&request.tools).is_ok_and(|bytes| bytes <= budget) {
+    let fitting_size = json_bytes(&request.tools)
+        .ok()
+        .filter(|bytes| *bytes <= budget);
+    if fitting_size.is_some() && !user_messages(&request.items, turn).any(|text| text.contains('.'))
+    {
         return;
     }
 
@@ -92,7 +96,7 @@ pub(super) fn shape(request: &mut ModelRequest, budget: usize, rules: &Preloads)
     );
 
     request.tools.insert(0, selector);
-    retain_selected(request, turn, selected, budget, rules);
+    retain_selected(request, turn, selected, budget, rules, fitting_size);
 }
 
 /// Drop optional schemas before overflow recovery shortens the history.
@@ -110,7 +114,100 @@ pub(super) fn drop_optional(request: &mut ModelRequest) {
         .iter()
         .rposition(|item| matches!(item, ContextItem::User { .. }));
     let selected = selection_history(&mut request.items, turn);
-    retain_selected(request, turn, selected, 0, &Preloads::new());
+    retain_selected(request, turn, selected, 0, &Preloads::new(), None);
+}
+
+fn user_messages(items: &[ContextItem], turn: Option<usize>) -> impl Iterator<Item = &str> + Clone {
+    let current = turn.map_or(&[][..], |start| &items[start..]);
+    current.iter().filter_map(|item| match item {
+        ContextItem::User { text } | ContextItem::UserGuidance { text } => Some(text.as_str()),
+        _ => None,
+    })
+}
+
+fn named_tools(
+    items: &[ContextItem],
+    turn: Option<usize>,
+    available: &HashMap<&str, &ToolDefinition>,
+    limit: usize,
+) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for token in user_messages(items, turn).flat_map(|text| {
+        text.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '.' | '_' | '-'))
+    }) {
+        // A period can end a sentence. Prefer the exact spelling if both exist.
+        let name = if available.contains_key(token) {
+            token
+        } else {
+            token.trim_end_matches('.')
+        };
+        if name != TOOL_SELECTION_NAME && available.contains_key(name) {
+            names.insert(name.to_owned());
+            if names.len() == limit {
+                break;
+            }
+        }
+    }
+    names
+}
+
+/// Switching the offer also invalidates the prefix of the next request.
+/// Focus a fitting catalog on a fresh lookup or a repeated set of reads.
+/// Keep a steady full catalog when users alternate between different tools.
+fn focused_lookup(
+    items: &[ContextItem],
+    turn: Option<usize>,
+    available: &HashMap<&str, &ToolDefinition>,
+    named: &HashSet<String>,
+) -> bool {
+    if named.is_empty()
+        || named.len() > MAX_SELECTED
+        || named.iter().any(|name| {
+            !name.contains('.')
+                || !available
+                    .get(name.as_str())
+                    .is_some_and(|tool| tool.permission == PermissionLevel::Read)
+        })
+    {
+        return false;
+    }
+    let earlier = &items[..turn.unwrap_or_default()];
+    let previous = earlier
+        .iter()
+        .rposition(|item| matches!(item, ContextItem::User { .. }));
+    previous.is_none() || named_tools(earlier, previous, available, MAX_SELECTED + 1) == *named
+}
+
+/// Include sibling reads as a group when cheap, so looking up another file
+/// does not require an extra selection round. Count the actual serialized
+/// size including the index, skills and preloads before accepting either set.
+fn fit_read_group(
+    tools: &[ToolDefinition],
+    keep: &mut HashSet<String>,
+    related: &HashSet<String>,
+    full: usize,
+) -> bool {
+    let fits = |names: &HashSet<String>| {
+        let offered: Vec<_> = tools
+            .iter()
+            .filter(|tool| names.contains(tool.name.as_str()))
+            .collect();
+        json_bytes(&offered).is_ok_and(|bytes| bytes <= full / 2)
+    };
+    let mut group = keep.clone();
+    for tool in tools {
+        if tool.permission == PermissionLevel::Read
+            && let Some((ns, _)) = tool.name.as_str().rsplit_once('.')
+            && related.contains(ns)
+        {
+            group.insert(tool.name.to_string());
+        }
+    }
+    if fits(&group) {
+        *keep = group;
+        return true;
+    }
+    group.len() != keep.len() && fits(keep)
 }
 
 // Accept a release year attached to a product name, e.g. Maya2025.
@@ -129,25 +226,27 @@ fn retain_selected(
     mut selected: Vec<Vec<String>>,
     budget: usize,
     rules: &Preloads,
+    fitting_size: Option<usize>,
 ) {
-    let current = turn.map_or(&[][..], |start| &request.items[start..]);
-    let messages = current.iter().filter_map(|item| match item {
-        ContextItem::User { text } | ContextItem::UserGuidance { text } => Some(text),
-        _ => None,
-    });
-    let names = messages.clone().flat_map(|text| {
-        text.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '.' | '_' | '-'))
-    });
+    let messages = user_messages(&request.items, turn);
     let available: HashMap<_, _> = request
         .tools
         .iter()
         .map(|tool| (tool.name.as_str(), tool))
         .collect();
-    let mut keep: HashSet<String> = names
-        .filter(|name| *name != TOOL_SELECTION_NAME && available.contains_key(name))
-        .take(MAX_SELECTED)
-        .map(str::to_owned)
-        .collect();
+    let limit = MAX_SELECTED + usize::from(fitting_size.is_some());
+    let mut keep = named_tools(&request.items, turn, &available, limit);
+    if fitting_size.is_some() && !focused_lookup(&request.items, turn, &available, &keep) {
+        request.tools.remove(0);
+        return;
+    }
+    let related: HashSet<_> = if fitting_size.is_some() {
+        keep.iter()
+            .filter_map(|name| name.rsplit_once('.').map(|(ns, _)| ns.to_owned()))
+            .collect()
+    } else {
+        HashSet::new()
+    };
     keep.insert(TOOL_SELECTION_NAME.into());
     keep.insert(SKILL_TOOL.into());
     keep.extend(selected.pop().unwrap_or_default());
@@ -207,6 +306,12 @@ fn retain_selected(
                 keep.insert(name);
             }
         }
+    }
+    if let Some(full) = fitting_size
+        && !fit_read_group(&request.tools, &mut keep, &related, full)
+    {
+        request.tools.remove(0);
+        return;
     }
     request
         .tools
@@ -554,6 +659,114 @@ mod tests {
                 "scene.render"
             ]
         );
+    }
+
+    #[test]
+    fn named_read_uses_a_smaller_index_but_can_load_another_tool() {
+        let mut original = catalog();
+        original.tools[1].description.clear();
+        original.tools[2].description.clear();
+        original.tools[3].permission = PermissionLevel::Write;
+        original.items.push(ContextItem::User {
+            text: "請用 `scene.read` 讀取這個值。".into(),
+        });
+        let mut lookup = original.clone();
+        let size = json_bytes(&original.tools[1..]).unwrap();
+        shape(&mut lookup, size, &Preloads::new());
+        assert_eq!(
+            names(&lookup),
+            [TOOL_SELECTION_NAME, SKILL_TOOL, "scene.read"]
+        );
+        assert!(json_bytes(&lookup.tools).unwrap() <= size / 2);
+        assert_eq!(
+            lookup.tools[0].input_schema["properties"]["names"]["items"]["enum"],
+            json!(["skills.load", "scene.read", "scene.edit"])
+        );
+        assert_eq!(lookup.items, original.items);
+
+        original.items.extend([
+            ContextItem::ToolCall {
+                call_id: "select".into(),
+                name: ToolName::new(TOOL_SELECTION_NAME),
+                arguments: json!({"names":["scene.edit"]}),
+            },
+            ContextItem::ToolResult {
+                call_id: "select".into(),
+                output: ToolOutput {
+                    content: vec![ToolContent::Json(json!({"selected_tools":["scene.edit"]}))],
+                    is_error: false,
+                },
+            },
+        ]);
+        shape(&mut original, size, &Preloads::new());
+        assert_eq!(names(&original), [SKILL_TOOL, "scene.read", "scene.edit"]);
+        assert_eq!(original.tools[2].permission, PermissionLevel::Write);
+    }
+
+    #[test]
+    fn repeated_reads_offer_siblings_but_alternating_requests_keep_the_full_catalog() {
+        let mut original = catalog();
+        original.tools[1].description.clear();
+        original.tools[2].description.clear();
+        original.tools[3].permission = PermissionLevel::Write;
+        let mut sibling = original.tools[2].clone();
+        sibling.name = ToolName::new("scene.list");
+        original.tools.push(sibling);
+        let user = |text: &str| ContextItem::User { text: text.into() };
+        let request = |items| {
+            let mut request = original.clone();
+            request.items = items;
+            shape(&mut request, usize::MAX, &Preloads::new());
+            request
+        };
+        let lookup = user("Call scene.read.");
+        let first = request(vec![lookup.clone()]);
+        assert_eq!(
+            names(&first),
+            [TOOL_SELECTION_NAME, SKILL_TOOL, "scene.read", "scene.list"]
+        );
+        let repeated = request(vec![lookup.clone(), lookup.clone()]);
+        assert_eq!(repeated.tools, first.tools);
+        let alternating = request(vec![user("Check it"), lookup.clone(), user("scene.list")]);
+        assert_eq!(alternating.tools, original.tools[1..]);
+        let after_ordinary = request(vec![user("Check it"), lookup]);
+        assert_eq!(after_ordinary.tools, original.tools[1..]);
+    }
+
+    #[test]
+    fn fitting_catalog_stays_whole_for_mixed_unnamed_or_low_savings_requests() {
+        let mut original = catalog();
+        original.tools[3].permission = PermissionLevel::Write;
+        original.items.push(ContextItem::User {
+            text: "Use scene.read.".into(),
+        });
+        let mut low_savings = original.clone();
+        shape(&mut low_savings, usize::MAX, &Preloads::new());
+        assert_eq!(low_savings.tools, original.tools[1..]);
+        original.tools[1].description.clear();
+        original.tools[2].description.clear();
+        for item in [
+            ContextItem::User {
+                text: "Check the file.".into(),
+            },
+            ContextItem::User {
+                text: "Use scene.read_more".into(),
+            },
+            ContextItem::User {
+                text: "Use scene.edit and scene.read".into(),
+            },
+            ContextItem::UserGuidance {
+                text: "Then use scene.edit".into(),
+            },
+        ] {
+            let mut request = original.clone();
+            request.items.push(item);
+            request.items.push(ContextItem::Assistant {
+                text: "scene.read".into(),
+            });
+            shape(&mut request, usize::MAX, &Preloads::new());
+            assert_eq!(request.tools, original.tools[1..]);
+        }
     }
 
     #[test]

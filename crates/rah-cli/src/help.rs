@@ -66,7 +66,11 @@ pub fn fallback(kind: &str) -> Help {
             ),
             (
                 "max_items",
-                "Limit on recent history items (200). The current turn is always kept.",
+                "Override the automatic history item limit (200 with unknown capacity). The current turn is always kept.",
+            ),
+            (
+                "max_history_tokens",
+                "History budget in estimated tokens. Defaults to the model context window. Omit max_chars when set.",
             ),
             (
                 "continuation_hint",
@@ -82,7 +86,7 @@ pub fn fallback(kind: &str) -> Help {
             ),
             (
                 "tool_catalog_bytes",
-                "Offer tool schemas on demand above this JSON size. Presets use 24000; zero disables selection.",
+                "Offer schemas on demand above this JSON size (24000 in presets) or when named read lookups can save at least half the catalog. Zero disables selection.",
             ),
             (
                 "tool_preload",
@@ -90,7 +94,7 @@ pub fn fallback(kind: &str) -> Help {
             ),
             (
                 "max_chars",
-                "Newest history characters sent to the model (200000).",
+                "Legacy history limit in UTF-8 bytes. With no capacity or explicit limit, RAH uses 200000 bytes.",
             ),
             (
                 "earlier_result_bytes",

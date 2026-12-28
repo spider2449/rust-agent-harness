@@ -66,6 +66,33 @@ async fn an_unavailable_selector_leaves_the_regular_tool_offer_intact() {
 }
 
 #[test]
+fn model_offer_respects_effective_levels_and_explicit_decisions() {
+    let policy = parse(json!({
+        "allow":["none", "read"], "ask":[],
+        "tools":{"repo.*":"read", "repo.write":"write", "shell.exec":"execute", "tools.select":"read"},
+        "decisions":{"repo.secret":"deny", "repo.confirm":"ask", "repo.permitted":"allow", "off.*":"deny"},
+        "commands":[["git","status"]]
+    }));
+    use PermissionLevel::{Execute, None, Read, Write};
+    for (name, level, offered) in [
+        ("repo.status", Read, true),
+        ("repo.delete", Write, false),
+        ("repo.write", None, false),
+        ("repo.secret", Read, false),
+        ("repo.confirm", Write, true),
+        ("repo.permitted", Execute, true),
+        ("off.tool", None, false),
+        ("shell.exec", Execute, false),
+        (TOOL_SELECTION_NAME, Read, true),
+    ] {
+        assert_eq!(policy.offers(&definition(name, level)), offered, "{name}");
+    }
+    let ask = parse(json!({"tools":{"tools.select":"write", "shell.exec":"execute"}}));
+    assert!(ask.offers(&definition("shell.exec", Execute)));
+    assert!(!ask.offers(&definition(TOOL_SELECTION_NAME, Read)));
+}
+
+#[test]
 fn assigned_levels_map_to_allow_ask_and_deny() {
     let policy = parse(json!({
         "allow": ["none", "read"],

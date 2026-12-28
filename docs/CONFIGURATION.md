@@ -584,9 +584,32 @@ lookups. Each tool call still passes through the normal policy checks.
 
 ### History window
 
-`context-default` keeps up to `max_items` (200) and `max_chars` (200,000
-estimated bytes) of recent history. It always keeps the current turn, even
-when that turn alone exceeds a limit. The complete session stays on disk.
+`context-default` uses the model's context window in tokens. A configured
+`context_window_tokens` takes precedence over the provider's detected
+capacity. Requests for a different model do not inherit this capacity.
+With unknown capacity and no overrides, the fallback is 200 items and
+200,000 UTF-8 bytes. The current turn stays intact even when it exceeds
+the history window. The session log keeps the complete history.
+
+Set **History limit (estimated tokens)** in the assistant settings or use
+`max_history_tokens` to override just the history budget. For example,
+this leaves space outside the history for other input on a larger model.
+
+```toml
+[[plugin]]
+use = "context-default"
+config = { max_history_tokens = 32768 }
+```
+
+The legacy `max_chars` override still counts UTF-8 bytes. Choose either
+`max_history_tokens` or `max_chars`. An explicit `max_items` independently
+limits messages, tool calls and results. Otherwise the item ceiling follows
+the token window, allowing at least one item and counting at least 12
+tokens of framing per item. When the compactor is mounted it tries to
+summarize complete turns before the window omits them, even below the
+normal compaction trigger. If only the window is exceeded it summarizes
+just the turns that would be lost. Without compaction, or if summarizing
+fails, the window still bounds the request.
 
 For `shell.exec`, `context-default` limits each stdout and stderr preview to
 `shell_output_bytes` (4,096 bytes each, including JSON escaping), starting
@@ -613,7 +636,7 @@ it. These previews run before `context-compact` measures the history.
 
 Once history needs trimming, `window_step_items` (default 40) groups the
 oldest items so consecutive requests can reuse the same beginning. For
-example, with four small items per turn the default window drops ten
+example, with four small items per turn the fallback window drops ten
 complete turns together, then grows again for nine turns. This reduces
 how often a provider must process a new prefix. Set `window_step_items = 20`
 to drop five such turns at a time and keep more history after each cut.
@@ -1090,6 +1113,13 @@ memory block to make room for the active turn.
 
 ### Request size
 
+Before sizing the catalog, `policy-authority` omits tools explicitly
+disabled by a decision or by the effective permission level of an assigned
+tool. For example, a read-only session normally skips the write and
+execution schemas. Tools requiring confirmation remain available.
+`tools.select` itself must be allowed without confirmation. An unassigned
+tool with no decision still reports a missing assignment if requested.
+
 Presets use `tool_catalog_bytes = 24000` in `context-default`. When the
 serialized catalog exceeds that threshold, the request offers a name index
 in `tools.select`, any explicitly named tools and `skills.load` when mounted.
@@ -1099,10 +1129,21 @@ Earlier selections from the same turn stay available, newest first, while
 the offered schemas and name index fit within `tool_catalog_bytes`. Overflow
 recovery drops these extra schemas. A new user turn clears the selections.
 The percentage budget counts the offered schemas after selection. Tool selection and
-execution use the normal tool policy. Set `tool_catalog_bytes = 0` to send the
-complete catalog on tool-capable requests.
+execution use the normal tool policy. Set `tool_catalog_bytes = 0` to
+disable selection and send the full policy-filtered catalog.
 
-For large catalogs, `context-default` can also offer read-only tools before
+When a catalog fits, RAH can still use the index for a lookup naming
+read tools such as `fs.read`. The user must name only qualified read tools
+(up to eight distinct names), on the first turn or with the same set as
+the previous turn. Changing the set keeps the ordinary catalog available
+so alternating requests can reuse the prompt prefix. The smaller offer
+must save at least half the serialized catalog, including the index,
+preloads and selected schemas. Other read tools with the same prefix
+(such as `fs.list` and `fs.grep`) join the offer if they fit together
+within that limit. A task needing a deferred tool may take an extra
+selection round.
+
+With selection enabled, `context-default` can also offer read-only tools before
 the model selects them. The presets look for these keywords in the current
 user message or follow-up guidance and offer the available tools.
 
@@ -1147,12 +1188,15 @@ conversation with the model once it passes `trigger_chars`, keeping the
 newest `keep_chars`. To trigger at a percentage of the model's context window,
 enter a whole number from 1 to 100 in **Settings → Features & display →
 Compact at context usage (%)**, or set `trigger_percent` in the
-`context-compact` plugin configuration. RAH estimates usage at two UTF-8 bytes
-per token. A final check includes system messages, message framing, and the
-tool definitions selected for the request. It budgets tool output at one byte
-per token and can shorten large results before sending. Provider templates
-and tokenizers determine the actual count. Compaction prefers the manually
-configured model window and can also use the provider's detected window.
+`context-compact` plugin configuration. The percentage applies to model
+capacity, independently of a smaller history override. For 262,144 tokens
+and an 80% trigger the budget is 209,715 estimated input tokens. The
+history window and compactor use the same estimate, rounding each message
+up at two UTF-8 bytes per token, counting tool output at one byte per token
+and including message framing and call metadata. The percentage check also
+counts system text and the selected tool definitions. A final check can
+shorten large results before sending. Provider templates and tokenizers
+determine the actual count.
 The percentage can reduce the amount of recent history kept. An empty field
 or unknown window uses `trigger_chars`. RAH caches summaries in `storage`
 for reuse and keeps the complete session log. When a provider says a request does not fit,

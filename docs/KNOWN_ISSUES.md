@@ -4,6 +4,41 @@ Open problems that are not fixed yet, with what is known about them, so work
 can continue on another machine. Remove an entry when it is fixed, and say
 in the commit which entry it closes.
 
+## Serial summaries can dominate turn time without appearing in CLI usage
+
+On 2026-12-28 a 420,985-byte history on local Strata Qwen4 triggered 11 sequential
+summary requests at 80%. They took 167.2 s of a 173.9 s turn. The 120 s
+timeout applies to each summary request separately. The CLI `--summary`
+included the full wall time but reported one model request and 2,745
+input tokens. Strata reported 95,211 input tokens across 12 requests.
+Reopening the session reused the saved summary without generating a new
+one. Track summary progress and usage separately from the main response.
+
+## Compaction can omit the end of a tool result
+
+On 2026-12-28 a local Strata Qwen4 run executed one Python command that
+wrote 60,000 bytes to each stream. The shell preview preserved the first
+and last codes from both streams. With the same history and question,
+the model recalled all four codes at 80% and at a 60,000-byte trigger.
+Neither triggered a summary. Forcing one with a 5,000-byte trigger left
+only the first stderr code in the summary request and the answer.
+An 8,780-byte `fs.read` result also lost its tail code when summarized
+at a 7,000-byte trigger. The session retained both complete results.
+`context-compact` takes the first 1,500 characters of the rendered result,
+which can discard even the tail preserved by the shell preview.
+
+## Estimated overflow can shorten even a fresh, small file read
+
+In a ten-turn Strata test on 2026-12-28, declaring a 10,000-token window
+with an 80% trigger and auto-edit permissions forced frequent compaction.
+The assembled request exceeded the estimated budget. Overflow handling
+kept a quarter of the tool output budget, leaving only `SCAN` or `SCA`
+from 16-byte and 15-byte reads. The model read twice in each case and
+still missed the value. Both full values remained in the session.
+With the detected 262,144-token window and the same prior conversation
+records, both answers included the correct value. One still repeated
+the read even though the first result reached the model intact.
+
 ## Long local sessions can slow down when history starts sliding
 
 On 2026-12-14, the 0.45.55 Windows build completed 64 consecutive read-only
@@ -72,6 +107,17 @@ The three turns that dropped history still took 7.68–7.82 seconds.
 The [40-item default](plans/2026-12-14-review-reliability.md#comparing-20-and-40-item-steps)
 reduced the number of cuts to two on this workload. Each still took about
 7.7 seconds. Track these separately from misses with unchanged history.
+
+On 2026-12-28 the read-only `live_sustained_reads` probe compared
+`40ebbfd` with the smaller tool catalog on local Strata Qwen4 (MTP off,
+code offset 1513, step 40). With 32 history items both runs made 14 correct
+reads. At turns 9 and 12, the model reused zero tokens in both runs.
+First-request input fell from 4,131 and 4,137 tokens to 1,787 and 1,793.
+The slowest turn fell from 4.94 s to 2.76 s. Median turn time rose from
+1.32 s to 1.39 s. These prompts name `fs.read` on every turn. General
+requests can still need the full catalog, and tasks using deferred tools
+can require another selection round. Measure cache reuse and tool calls
+alongside elapsed time when comparing workloads.
 
 ## Local Qwen4 can use a superseded value when continuing with next
 

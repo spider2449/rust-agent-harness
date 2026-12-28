@@ -47,6 +47,13 @@ const WIDE: Window = Window {
 };
 
 #[test]
+fn history_token_and_byte_overrides_are_mutually_exclusive() {
+    assert!(parse_config(&json!({"max_history_tokens": 0})).is_err());
+    assert!(parse_config(&json!({"max_history_tokens": 4096, "max_chars": 200_000})).is_err());
+    assert!(parse_config(&json!({"max_history_tokens": 4096, "max_items": 64})).is_ok());
+}
+
+#[test]
 fn a_wide_window_without_settings_changes_nothing() {
     let items = vec![user("a"), call("1"), result("1"), assistant("b"), user("c")];
     assert_eq!(shape(request(items.clone()), None, None, WIDE).items, items);

@@ -291,18 +291,25 @@ function assistantForm() {
   system.rows = 8;
   system.value = config.system || "";
   system.placeholder = "Instructions the model gets before every conversation, for example: Answer in Traditional Chinese. Be concise.";
-  const maxItems = numberInput(config.max_items, "200");
-  const maxChars = numberInput(config.max_chars, "200000");
+  const maxItems = numberInput(config.max_items, "Automatic");
+  const historyTokens = numberInput(config.max_history_tokens, "Model context window");
+  historyTokens.id = "assistant-history-tokens";
+  const maxChars = numberInput(config.max_chars, "Automatic");
   form.append(
     field("System prompt", system),
     advanced(
-      field("History: messages kept", maxItems, "Older messages are left out of model requests; the session keeps them."),
-      field("History: characters kept", maxChars),
+      field("History limit (estimated tokens)", historyTokens, "Leave blank to use the model context window. The current turn stays intact."),
+      field("History item limit", maxItems, "Includes messages, tool calls and results. Leave blank for automatic sizing."),
+      field("Legacy history limit (bytes)", maxChars, "Use this only when the token limit is blank."),
     ),
     saveButton("Save assistant", async () => {
       const next = { ...config };
       put(next, "system", system.value.trim());
       put(next, "max_items", numberOrEmpty(maxItems));
+      if (historyTokens.value && maxChars.value) {
+        throw new Error("Choose either tokens or bytes for the history limit.");
+      }
+      put(next, "max_history_tokens", numberOrEmpty(historyTokens));
       put(next, "max_chars", numberOrEmpty(maxChars));
       await savePlugin("assistant", plugin, plugin.kind, next, "Assistant");
     }),

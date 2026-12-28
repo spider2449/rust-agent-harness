@@ -10,7 +10,9 @@
 //!   workspace root (the `sandbox` service's), today's date and, when
 //!   `shell.exec` is offered, how it runs programs, to the system prompt on
 //!   every request. The text is facts only; it grants nothing.
-//! - A sliding window keeps recent history within `max_items` and `max_chars`.
+//! - A sliding window uses model capacity unless `max_items`, `max_history_tokens` or `max_chars`
+//!   overrides the corresponding limit. Unknown capacities use 200 items
+//!   and 200,000 bytes.
 //!   After trimming, `window_step_items` groups omissions to keep the prompt
 //!   prefix stable for longer. The window only starts at a user message, so
 //!   a tool call is never separated from its result, and the current turn is
@@ -32,8 +34,9 @@
 //! - After a context overflow, a smaller history window and shorter tool
 //!   results make room for the retry. Tool calls and result IDs stay
 //!   paired, and the complete results stay in the session log.
-//! - `tool_catalog_bytes`: Above this catalog size, the model selects full
-//!   tool schemas with `tools.select`. Zero disables selection.
+//! - `tool_catalog_bytes`: Offer schemas on demand above this size, and
+//!   for named read lookups when that saves at least half the catalog.
+//!   Zero disables selection.
 //! - `tool_preload`: User keywords mapped to optional read-only tool schemas.
 //! - `continuation_aliases`: Equivalent field spellings for `continuation_hint`.
 //! - Global and project memory, injected after the system prompt within
@@ -57,7 +60,12 @@ use std::{
 };
 
 use rah_api::{
-    Plugin, PluginError, PluginId, PluginManifest, Scope, async_trait,
+    CancellationToken, KernelHandle, Plugin, PluginError, PluginId, PluginManifest, Scope,
+    async_trait,
+    history::{
+        ContextCapacity, HISTORY_WINDOW, HISTORY_WINDOW_SERVICE, HistoryBudget, HistoryLimits,
+        HistoryWindow, ITEM_FRAMING_TOKENS, item_bytes as size,
+    },
     hooks::{ModelBeforeRequest, ModelOverflow},
     model::json_bytes,
     sandbox::SANDBOX,
@@ -97,7 +105,7 @@ const TRUNCATED_RESULT: &str =
     "[Tool output shortened for context overflow. A result is already recorded for this call.]";
 /// What one image counts for in `max_chars`: roughly what a model is
 /// charged for an image, not the size of its data.
-pub const IMAGE_CHARS: usize = 4_000;
+pub use rah_api::history::IMAGE_BYTES as IMAGE_CHARS;
 const DEFAULT_MAX_MEMORY_BYTES: u64 = 16 * 1024;
 // Select project notes while the request still has the original turn history.
 const MEMORY_PRIORITY: i32 = 20;
@@ -125,7 +133,8 @@ pub struct ContextPlugin {
 impl ContextPlugin {
     pub fn new(id: impl Into<PluginId>) -> Self {
         Self {
-            manifest: PluginManifest::new(id, env!("CARGO_PKG_VERSION")).provides([TOOLS_SERVICE]),
+            manifest: PluginManifest::new(id, env!("CARGO_PKG_VERSION"))
+                .provides([TOOLS_SERVICE, HISTORY_WINDOW_SERVICE]),
         }
     }
 }
@@ -141,6 +150,7 @@ pub struct ContextConfig {
     #[serde(default)]
     pub continuation_aliases: ContinuationAliases,
     pub max_items: Option<usize>,
+    pub max_history_tokens: Option<std::num::NonZeroUsize>,
     pub window_step_items: Option<usize>,
     pub max_chars: Option<usize>,
     pub earlier_result_bytes: Option<usize>,
@@ -156,6 +166,17 @@ pub struct ContextConfig {
 
 const BOTH_SYSTEM_PROMPTS: &str = "set either `system` or `system_file`, not both";
 
+fn parse_config(value: &Value) -> Result<ContextConfig, PluginError> {
+    let config: ContextConfig = rah_api::config::parse(value)?;
+    if config.system.is_some() && config.system_file.is_some() {
+        return Err(BOTH_SYSTEM_PROMPTS.into());
+    }
+    if config.max_history_tokens.is_some() && config.max_chars.is_some() {
+        return Err("set either `max_history_tokens` or `max_chars`, not both".into());
+    }
+    Ok(config)
+}
+
 #[async_trait]
 impl Plugin for ContextPlugin {
     fn manifest(&self) -> &PluginManifest {
@@ -163,19 +184,20 @@ impl Plugin for ContextPlugin {
     }
 
     fn check_config(&self, config: &serde_json::Value) -> Result<(), PluginError> {
-        let config: ContextConfig = rah_api::config::parse(config)?;
-        if config.system.is_some() && config.system_file.is_some() {
-            return Err(BOTH_SYSTEM_PROMPTS.into());
-        }
-        Ok(())
+        parse_config(config).map(drop)
     }
 
     async fn apply(&self, scope: &mut Scope) -> Result<(), PluginError> {
-        let config: ContextConfig = rah_api::config::parse(scope.config())?;
-        let window = Window {
-            max_items: config.max_items.unwrap_or(DEFAULT_MAX_ITEMS).max(1),
-            max_chars: config.max_chars.unwrap_or(DEFAULT_MAX_CHARS).max(1),
-        };
+        let config = parse_config(scope.config())?;
+        let history = Arc::new(History {
+            kernel: scope.kernel(),
+            stop: scope.spawner().cancellation(),
+            capacity: ContextCapacity::default(),
+            max_items: config.max_items,
+            max_history_tokens: config.max_history_tokens.map(|n| n.get()),
+            max_chars: config.max_chars,
+        });
+        scope.provide(HISTORY_WINDOW, history.clone())?;
         let step = config.window_step_items.unwrap_or(DEFAULT_WINDOW_STEP);
         let memory = memory::Memory::new(
             config.memory_file,
@@ -197,7 +219,7 @@ impl Plugin for ContextPlugin {
         let environment = config.environment.unwrap_or(true);
         let aliases = config.continuation_hint.unwrap_or(false).then(|| {
             continuation::register(scope);
-            config.continuation_aliases
+            Arc::new(config.continuation_aliases)
         });
         let kernel = scope.kernel();
         let tool_catalog_bytes = config.tool_catalog_bytes.unwrap_or_default();
@@ -256,6 +278,7 @@ impl Plugin for ContextPlugin {
                 },
             );
         }
+        let normal = history.clone();
         scope.hook_waterfall::<ModelBeforeRequest, _, _>(0, move |request| {
             let system = if environment {
                 let workspace = kernel.get(SANDBOX).and_then(|sandbox| sandbox.root());
@@ -273,14 +296,32 @@ impl Plugin for ContextPlugin {
             } else {
                 system.clone()
             };
-            let mut shaped = shape_with_step(request, system.as_deref(), None, window, step);
-            if let Some(aliases) = &aliases {
-                continuation::after_trim(&mut shaped.items, aliases);
+            let history = normal.clone();
+            let aliases = aliases.clone();
+            async move {
+                let window = history.window(&request).await;
+                let mut shaped = shape_with_step(request, system.as_deref(), None, window, step);
+                if let Some(aliases) = &aliases {
+                    continuation::after_trim(&mut shaped.items, aliases);
+                }
+                shaped
             }
-            std::future::ready(shaped)
         });
-        scope.hook_waterfall::<ModelOverflow, _, _>(0, move |request| async move {
-            shrink_for_overflow(request, window)
+        scope.hook_waterfall::<ModelOverflow, _, _>(0, move |request| {
+            let history = history.clone();
+            async move {
+                let window = history.window(&request).await;
+                shrink_for_overflow(
+                    request,
+                    Window {
+                        max_items: window.max_items,
+                        max_chars: match window.budget {
+                            HistoryBudget::Bytes(bytes) => bytes,
+                            HistoryBudget::Tokens(_) => OVERFLOW_HISTORY_BYTES,
+                        },
+                    },
+                )
+            }
         });
         let mut tools = memory.map_or_else(Vec::new, memory::Memory::tools);
         if tool_catalog_bytes > 0 {
@@ -366,6 +407,68 @@ pub fn utc_date(time: SystemTime) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+struct History {
+    kernel: KernelHandle,
+    stop: CancellationToken,
+    capacity: ContextCapacity,
+    max_items: Option<usize>,
+    max_history_tokens: Option<usize>,
+    max_chars: Option<usize>,
+}
+
+impl History {
+    fn resolve(&self, capacity_tokens: Option<u64>) -> HistoryLimits {
+        let tokens = self
+            .max_history_tokens
+            .or_else(|| capacity_tokens.map(|n| usize::try_from(n).unwrap_or(usize::MAX)));
+        let budget = match (self.max_chars, tokens) {
+            (Some(bytes), _) => HistoryBudget::Bytes(bytes.max(1)),
+            (None, Some(tokens)) => HistoryBudget::Tokens(tokens),
+            (None, None) => HistoryBudget::Bytes(DEFAULT_MAX_CHARS),
+        };
+        HistoryLimits {
+            max_items: self
+                .max_items
+                .or_else(|| tokens.map(|n| n / ITEM_FRAMING_TOKENS))
+                .unwrap_or(DEFAULT_MAX_ITEMS)
+                .max(1),
+            budget,
+            capacity_tokens,
+        }
+    }
+
+    async fn window(&self, request: &ModelRequest) -> HistoryLimits {
+        // No discovery is needed when nothing can be evicted.
+        if self.max_history_tokens.is_some()
+            || (self.max_items.is_some() && self.max_chars.is_some())
+            || !request
+                .items
+                .iter()
+                .skip_while(|i| matches!(i, ContextItem::System { .. }))
+                .skip(1)
+                .any(|i| matches!(i, ContextItem::User { .. }))
+        {
+            return self.resolve(None);
+        }
+        self.resolve(
+            self.capacity
+                .tokens(&self.kernel, request, &self.stop)
+                .await,
+        )
+    }
+}
+
+#[async_trait]
+impl HistoryWindow for History {
+    async fn limits(&self, request: &ModelRequest) -> HistoryLimits {
+        let capacity_tokens = self
+            .capacity
+            .tokens(&self.kernel, request, &self.stop)
+            .await;
+        self.resolve(capacity_tokens)
+    }
+}
+
 /// History limits.
 #[derive(Clone, Copy, Debug)]
 pub struct Window {
@@ -373,22 +476,13 @@ pub struct Window {
     pub max_chars: usize,
 }
 
-fn size(item: &ContextItem) -> usize {
-    match item {
-        ContextItem::System { text }
-        | ContextItem::User { text }
-        | ContextItem::UserGuidance { text }
-        | ContextItem::Assistant { text } => text.len(),
-        ContextItem::ToolCall { arguments, .. } => json_bytes(arguments).unwrap_or_default(),
-        ContextItem::ToolResult { output, .. } => output
-            .content
-            .iter()
-            .map(|content| match content {
-                ToolContent::Text(text) => text.len(),
-                ToolContent::Json(value) => json_bytes(value).unwrap_or_default(),
-                ToolContent::Image(_) => IMAGE_CHARS,
-            })
-            .sum(),
+impl From<Window> for HistoryLimits {
+    fn from(window: Window) -> Self {
+        Self {
+            max_items: window.max_items,
+            budget: HistoryBudget::Bytes(window.max_chars),
+            capacity_tokens: None,
+        }
     }
 }
 
@@ -669,7 +763,7 @@ fn stepped_start(
     history: &[ContextItem],
     start: usize,
     last_user: usize,
-    window: Window,
+    window: HistoryLimits,
     step: usize,
 ) -> usize {
     if start == 0 || start >= last_user {
@@ -701,9 +795,9 @@ fn stepped_start(
         if offset <= (history.len() - start).div_ceil(4)
             && history[start..start + offset]
                 .iter()
-                .map(size)
+                .map(|item| window.budget.cost(item))
                 .sum::<usize>()
-                <= window.max_chars / 10
+                <= window.budget.limit() / 10
         {
             return start + offset;
         }
@@ -716,9 +810,10 @@ fn shape_with_step(
     mut request: ModelRequest,
     system: Option<&str>,
     notes: Option<&str>,
-    window: Window,
+    window: impl Into<HistoryLimits>,
     step: usize,
 ) -> ModelRequest {
+    let window = window.into();
     let split = request
         .items
         .iter()
@@ -729,27 +824,12 @@ fn shape_with_step(
     remove_repeated_tool_json(&mut history);
     earlier_images_as_text(&mut history);
 
-    // Walk back from the newest item while within both limits.
-    let (mut chars, mut start) = (0usize, history.len());
-    for (index, item) in history.iter().enumerate().rev().take(window.max_items) {
-        let bytes = size(item);
-        if chars.saturating_add(bytes) > window.max_chars {
-            break;
-        }
-        chars += bytes;
-        start = index;
-    }
-    // Start at a user message, and never after the last one.
-    let is_user = |item: &ContextItem| matches!(item, ContextItem::User { .. });
-    let last_user = history.iter().rposition(is_user);
-    start = history[start..]
+    let mut start = window.first_retained(&history);
+    if let Some(last_user) = history
         .iter()
-        .position(is_user)
-        .map(|offset| start + offset)
-        .or(last_user)
-        .unwrap_or(start);
-    if let Some(last_user) = last_user {
-        start = stepped_start(&history, start.min(last_user), last_user, window, step);
+        .rposition(|item| matches!(item, ContextItem::User { .. }))
+    {
+        start = stepped_start(&history, start, last_user, window, step);
     }
     limit_paginated_items(&mut history[start..]);
 

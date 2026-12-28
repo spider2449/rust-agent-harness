@@ -6,6 +6,7 @@ mod common;
 
 use common::{TempDir, headless, kernel, new_session, turn};
 use rah_api::{
+    history::{HISTORY_WINDOW, HistoryBudget},
     hooks::ModelBeforeRequest,
     sandbox::SANDBOX,
     session::{SESSION, rebuild_context},
@@ -15,6 +16,165 @@ use rah_api::{
 use rah_cli::PluginSpec;
 use rah_protocol::{ContextItem, ModelRequest};
 use serde_json::json;
+
+fn user_message(text: &str) -> ContextItem {
+    ContextItem::User { text: text.into() }
+}
+
+#[tokio::test]
+async fn a_large_model_keeps_history_past_both_fallback_limits() {
+    let dir = TempDir::new("compact-large-window");
+    let mut distribution = headless(&dir);
+    distribution.enable("compact").unwrap();
+    assert!(distribution.set_config("context-compact", "trigger_percent", json!(80)));
+    assert!(distribution.set_config("model-mock", "context_window_tokens", json!(262_144)));
+    let kernel = kernel(&distribution).await;
+    let handle = kernel.handle();
+    let mut items = vec![
+        user_message("remember this"),
+        user_message(&"x".repeat(207_000)),
+    ];
+    items.extend((0..213).map(|_| user_message("next")));
+    let request = ModelRequest {
+        items: items.clone(),
+        ..Default::default()
+    };
+    let shaped = handle
+        .waterfall::<ModelBeforeRequest>(request.clone())
+        .await
+        .unwrap();
+    assert!(shaped.items.ends_with(&items));
+    let window = handle.get(HISTORY_WINDOW).unwrap();
+    let limits = window.limits(&request).await;
+    assert_eq!(limits.budget, HistoryBudget::Tokens(262_144));
+    assert!(limits.max_items > 215);
+    // A different model cannot borrow the default model's capacity.
+    let other = window
+        .limits(&ModelRequest {
+            model: Some("other".into()),
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(
+        (other.max_items, other.budget),
+        (200, HistoryBudget::Bytes(200_000))
+    );
+    kernel
+        .update_config(&"model-mock".into(), json!({"context_window_tokens": 8192}))
+        .await
+        .unwrap();
+    assert_eq!(
+        window.limits(&request).await.budget,
+        HistoryBudget::Tokens(8192)
+    );
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn each_manual_window_limit_triggers_a_summary_before_history_is_lost() {
+    let dir = TempDir::new("compact-window-override");
+    let mut distribution = headless(&dir);
+    distribution.enable("compact").unwrap();
+    assert!(distribution.set_config("model-mock", "context_window_tokens", json!(262_144)));
+    assert!(distribution.set_config("context-compact", "trigger_percent", json!(80)));
+    let kernel = kernel(&distribution).await;
+    let handle = kernel.handle();
+    for (config, old) in [
+        (json!({"max_items": 3}), "item limit"),
+        (json!({"max_chars": 10}), "byte limit"),
+        (
+            json!({"max_history_tokens": 41, "max_items": 15}),
+            "token limit",
+        ),
+    ] {
+        kernel
+            .update_config(&"context-default".into(), config)
+            .await
+            .unwrap();
+        let items = vec![
+            user_message(old),
+            ContextItem::Assistant { text: "ok".into() },
+            user_message("next"),
+            ContextItem::Assistant { text: "ok".into() },
+            user_message("now"),
+        ];
+        let request = ModelRequest {
+            items: items.clone(),
+            ..Default::default()
+        };
+        let limits = handle.get(HISTORY_WINDOW).unwrap().limits(&request).await;
+        match old {
+            "item limit" => assert_eq!(limits.budget, HistoryBudget::Tokens(262_144)),
+            "token limit" => assert_eq!(limits.budget, HistoryBudget::Tokens(41)),
+            _ => {
+                assert!(limits.max_items > 200);
+                assert_eq!(limits.budget, HistoryBudget::Bytes(10));
+            }
+        }
+        for _ in 0..2 {
+            let shaped = handle
+                .waterfall::<ModelBeforeRequest>(request.clone())
+                .await
+                .unwrap();
+            assert!(shaped.items.ends_with(&items[2..]));
+            assert!(
+                shaped
+                    .items
+                    .iter()
+                    .any(|i| matches!(i, ContextItem::System { text }
+                if text.starts_with("Summary of the 2 ") && text.contains(old)))
+            );
+            assert!(
+                !shaped
+                    .items
+                    .iter()
+                    .any(|i| matches!(i, ContextItem::System { text }
+                if text.contains("items are omitted")))
+            );
+        }
+    }
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unknown_capacity_summarizes_before_the_fallback_item_limit() {
+    let dir = TempDir::new("compact-fallback-window");
+    let mut distribution = headless(&dir);
+    distribution.enable("compact").unwrap();
+    let kernel = kernel(&distribution).await;
+    let handle = kernel.handle();
+    let mut items = vec![user_message("first")];
+    items.extend((0..200).map(|_| user_message("more")));
+    let request = ModelRequest {
+        items: items.clone(),
+        ..Default::default()
+    };
+    let shaped = handle
+        .waterfall::<ModelBeforeRequest>(request.clone())
+        .await
+        .unwrap();
+    assert!(shaped.items.ends_with(&items[1..]));
+    assert!(
+        shaped
+            .items
+            .iter()
+            .any(|i| matches!(i, ContextItem::System { text }
+        if text.starts_with("Summary of the 1 ") && text.contains("first")))
+    );
+    kernel.unmount(&"context-compact".into()).await.unwrap();
+    let trimmed = handle
+        .waterfall::<ModelBeforeRequest>(request)
+        .await
+        .unwrap();
+    assert!(
+        trimmed
+            .items
+            .iter()
+            .any(|i| matches!(i, ContextItem::System { text }
+        if text.contains("items are omitted")))
+    );
+    kernel.shutdown().await.unwrap();
+}
 
 #[tokio::test]
 async fn named_tool_restriction_is_checked_before_summarizing_old_turns() {

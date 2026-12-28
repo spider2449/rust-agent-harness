@@ -12,7 +12,8 @@ pub async fn fixture(replies: Vec<String>) -> (String, Arc<Mutex<Vec<(String, Va
     let requests = Arc::new(Mutex::new(Vec::new()));
     let captured = requests.clone();
     tokio::spawn(async move {
-        for body in replies {
+        let mut replies = replies.into_iter().peekable();
+        while replies.peek().is_some() {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut bytes = Vec::new();
             let end = loop {
@@ -24,6 +25,16 @@ pub async fn fixture(replies: Vec<String>) -> (String, Arc<Mutex<Vec<(String, Va
                 }
             };
             let head = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
+            // Context discovery is independent of the scripted completions.
+            if head.starts_with("get /v1/models ") {
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                continue;
+            }
+            let body = replies.next().unwrap();
             let length = head
                 .lines()
                 .find_map(|l| {
