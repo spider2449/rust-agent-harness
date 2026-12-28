@@ -82,7 +82,7 @@ diagnostics for TypeScript, JavaScript, Python, C++, C and Rust.
 To vary history length without changing the live prompts, use the same model
 and port as above. Run one case at a time. Start with exact trimming and
 repeat with `RAH_SOAK_WINDOW_STEP` set to `20`. Use `RAH_SOAK_MAX_ITEMS=200`
-and `RAH_SOAK_TURNS=64` to exercise the default window.
+and `RAH_SOAK_TURNS=64` to exercise the 200-item fallback window explicitly.
 
 ```powershell
 $env:RAH_SOAK_TURNS = "16"
@@ -98,6 +98,22 @@ The text interval starts at the request emitting the first visible text
 and ends at its first text delta. Both intervals are in milliseconds.
 The item count describes the final shaped request, including system notes.
 Neither interval isolates device time.
+
+To compare cache reuse at different effort levels on a local server that
+supports them, keep the model, turn count, code offset and window fixed.
+Run the probe once with `$env:RAH_SOAK_EFFORT = "low"` and again with
+`$env:RAH_SOAK_EFFORT = "none"`. Remove the override with
+`Remove-Item Env:RAH_SOAK_EFFORT` to use the provider default. The option
+affects only `live_sustained_reads`.
+
+`extends_previous=true` means that the model identifier and tool definitions
+were unchanged and the new RAH request strictly extended the previous list
+of context items. Repeated requests and changed tool catalogs do not qualify.
+Compare `cached` with `previous_reasoning`, the preceding response's reasoning
+signal. The probe does not capture reasoning text. For these extensions,
+`with_cached_tokens` counts positive provider reports and
+`missing_cache_count` counts absent reports separately. This comparison
+cannot determine whether two server-rendered prompts share a token prefix.
 
 On 2026-12-14 the 16-turn runs on local Strata all returned the correct
 code with exactly one read per turn. For the same eight requests after

@@ -1361,6 +1361,15 @@ loopback, so it never crosses the network in clear text. Reasoning is not sent
 back in later requests, so a thinking model that requires it between tool
 calls may reject the request.
 
+For local Strata Qwen4, a follow-up can be much faster when the server can
+reuse the previous answer as part of the next prompt. In a
+[local comparison](KNOWN_ISSUES.md#strata-qwen4-can-reread-an-entire-prompt-after-a-reasoning-response),
+requests following a reasoning response often lost that reuse. For repeated
+lookups, you can try **Settings → Model → Effort → none** on a supporting
+server. Check answer quality on your own tasks and restore your previous
+effort for tasks that need it. Changing effort can itself invalidate a
+cached prefix. RAH does not change effort to obtain cache hits.
+
 For llama.cpp or another server/template supporting
 `chat_template_kwargs.enable_thinking`, `model-chat-completions` accepts the
 optional boolean `enable_thinking`. Leave it unset to use the server's default.

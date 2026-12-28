@@ -23,6 +23,33 @@ prefix and tool definitions. Strata reported zero cached tokens and took
 summary. These are single observations. Check repeated-turn latency as
 well as the first response when choosing a history limit.
 
+## Strata Qwen4 can reread an entire prompt after a reasoning response
+
+On 2026-12-28 the local Strata Q4 Lite profile (MTP off) reported zero
+cached tokens when the same completed request was submitted again. A new
+user turn that included the previous visible answer could reuse the prompt.
+Marking a shared prefix with `strata_prefix` did not help the identical
+request or the changed final question in the 469- and 3,460-token probes.
+
+On the 420,985-byte fixture above, `effort = "none"` took 79.41 s for
+the first turn. The follow-up after restarting the CLI took 0.92 s.
+Strata reported 90,417 cached tokens out of 90,448, matching the server's
+own timings. Both effort settings recalled all five facts and the corrected
+route. These are single samples, with the same conversation and slightly
+different workspace paths. The count endpoint was enabled in both runs.
+
+Across six CLI turns per setting, including three fresh file reads, seven
+requests extended the previous messages with unchanged tool definitions.
+With `none` all seven had cache hits. With `low` each followed a reasoning
+response and none had a hit. A separate five-turn read probe with `low`
+reported eight hits in nine extensions. Its only miss followed the only
+response with a reasoning signal. The Qwen4 template can include reasoning
+in the rendered history. RAH retains visible answers and tool records and
+does not persist or replay reasoning. The server's exact reuse criteria
+remain unverified. Compare both latency and quality before changing effort.
+
+See the [reproduction steps](plans/2026-12-14-review-reliability.md#history-window-comparison).
+
 ## Compaction can omit the end of a tool result
 
 On 2026-12-28 a local Strata Qwen4 run executed one Python command that

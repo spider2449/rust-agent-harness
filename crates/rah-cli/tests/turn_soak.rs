@@ -163,6 +163,8 @@ struct RequestSample {
     items: usize,
     shared_items: usize,
     tools_changed: Option<bool>,
+    extends_previous: bool,
+    reasoning: bool,
     usage: ModelUsage,
 }
 
@@ -176,16 +178,28 @@ impl Timing {
 
     fn record(&mut self, request: &ModelRequest) {
         let previous = self.previous.as_ref();
+        let shared_items = previous.map_or(0, |p| {
+            p.items
+                .iter()
+                .zip(&request.items)
+                .take_while(|(a, b)| a == b)
+                .count()
+        });
+        let tools_changed = previous.map(|p| p.tools != request.tools);
         self.requests.push(RequestSample {
             items: request.items.len(),
-            shared_items: previous.map_or(0, |p| {
-                p.items
-                    .iter()
-                    .zip(&request.items)
-                    .take_while(|(a, b)| a == b)
-                    .count()
+            shared_items,
+            tools_changed,
+            // Neutral items cannot tell us what the server rendered. Keep
+            // this observation independent of the provider's usage report.
+            extends_previous: previous.is_some_and(|p| {
+                shared_items > 0
+                    && shared_items == p.items.len()
+                    && shared_items < request.items.len()
+                    && tools_changed == Some(false)
+                    && request.model == p.model
             }),
-            tools_changed: previous.map(|p| p.tools != request.tools),
+            reasoning: false,
             usage: ModelUsage::default(),
         });
         self.previous = Some(request.clone());
@@ -220,6 +234,9 @@ impl rah_api::Plugin for Probe {
                 AgentEvent::ModelRequestStarted { .. } => t.model = Some(Instant::now()),
                 AgentEvent::ModelUsage { usage, .. } => {
                     t.requests.last_mut().unwrap().usage = usage
+                }
+                AgentEvent::ModelReasoningStarted { .. } => {
+                    t.requests.last_mut().unwrap().reasoning = true;
                 }
                 // Tool arguments are only available once the provider finishes
                 // parsing the response and the loop persists the call.
@@ -368,6 +385,8 @@ async fn live_history_recall() {
     let mut failures = Vec::new();
     for (step, first) in [(40, 11), (20, 6)] {
         let (mut distribution, model) = live_distribution(&dir);
+        // The expected first visible records below assume a 200-item window.
+        assert!(distribution.set_config("context-default", "max_items", json!(200)));
         if step == 20 {
             assert!(distribution.set_config("context-default", "window_step_items", json!(step)));
         }
@@ -407,11 +426,67 @@ async fn live_history_recall() {
     assert!(failures.is_empty(), "recall failures: {failures:?}");
 }
 
+#[test]
+fn prefix_comparison_distinguishes_retries_edits_and_turn_extensions() {
+    use rah_protocol::{ContextItem, PermissionLevel, ToolDefinition, ToolName};
+    let mut timing = Timing::default();
+    let mut request = ModelRequest {
+        items: vec![ContextItem::User {
+            text: "first".into(),
+        }],
+        ..Default::default()
+    };
+    timing.record(&request);
+    timing.record(&request);
+    assert!(timing.requests.iter().all(|r| !r.extends_previous));
+    timing.next_turn();
+    request.items.push(ContextItem::Assistant {
+        text: "answer".into(),
+    });
+    timing.record(&request);
+    request.items.push(ContextItem::User {
+        text: "next".into(),
+    });
+    request.tools.push(ToolDefinition {
+        name: ToolName::new("read"),
+        description: "read".into(),
+        input_schema: json!({}),
+        permission: PermissionLevel::Read,
+    });
+    timing.record(&request);
+    request.items[0] = ContextItem::User {
+        text: "changed".into(),
+    };
+    request.items.push(ContextItem::Assistant {
+        text: "second".into(),
+    });
+    timing.record(&request);
+    request.model = Some("other".into());
+    request.items.push(ContextItem::User {
+        text: "more".into(),
+    });
+    timing.record(&request);
+    assert_eq!(
+        timing
+            .requests
+            .iter()
+            .map(|r| r.extends_previous)
+            .collect::<Vec<_>>(),
+        [true, false, false, false]
+    );
+}
+
 #[tokio::test]
 #[ignore = "live read-only turns, requires RAH_SMALL_MODEL and RAH_SMALL_MODEL_PORT on loopback"]
 async fn live_sustained_reads() {
     let dir = TempDir::new("live-soak");
     let (mut distribution, model) = live_distribution(&dir);
+    let effort = std::env::var("RAH_SOAK_EFFORT")
+        .ok()
+        .filter(|s| !s.is_empty());
+    if let Some(level) = &effort {
+        assert!(distribution.set_config("model-chat-completions", "effort", json!(level)));
+    }
     if let Ok(items) = std::env::var("RAH_SOAK_MAX_ITEMS") {
         assert!(distribution.set_config(
             "context-default",
@@ -434,13 +509,15 @@ async fn live_sustained_reads() {
     let mut calls = 0;
     let mut correct = 0;
     let mut exact = 0;
+    let (mut extensions, mut hits, mut unknown) = (0, 0, 0);
+    let mut previous_reasoning = None;
     let started = Instant::now();
-    // Four model context items per round cross the default 200-item window.
+    // Four model context items per round cross a 200-item window at turn 51.
     let turns = std::env::var("RAH_SOAK_TURNS").map_or(64, |v| v.parse::<usize>().unwrap());
     assert!((2..=256).contains(&turns));
     // Change the synthetic answers without changing file names or prompts.
     let offset = std::env::var("RAH_SOAK_CODE_OFFSET").map_or(0, |v| v.parse::<u32>().unwrap());
-    eprintln!("code_offset={offset}");
+    eprintln!("code_offset={offset} effort={effort:?}");
     for index in 0..turns {
         let file = format!("record-{index:02}.txt");
         let sequence = offset.wrapping_add(index as u32 + 1);
@@ -482,8 +559,16 @@ async fn live_sustained_reads() {
             t.first_text_ms
         );
         for (i, sample) in t.requests.iter().enumerate() {
+            if sample.extends_previous {
+                extensions += 1;
+                match sample.usage.cached_input_tokens {
+                    Some(0) => {}
+                    Some(_) => hits += 1,
+                    None => unknown += 1,
+                }
+            }
             eprintln!(
-                "round={} request={} items={} shared_items={} tools_changed={:?} input={:?} cached={:?} output={:?}",
+                "round={} request={} items={} shared_items={} tools_changed={:?} input={:?} cached={:?} output={:?} extends_previous={} reasoning={} previous_reasoning={previous_reasoning:?}",
                 index + 1,
                 i + 1,
                 sample.items,
@@ -491,13 +576,18 @@ async fn live_sustained_reads() {
                 sample.tools_changed,
                 sample.usage.input_tokens,
                 sample.usage.cached_input_tokens,
-                sample.usage.output_tokens
+                sample.usage.output_tokens,
+                sample.extends_previous,
+                sample.reasoning
             );
+            // The next prompt includes this response's visible output.
+            previous_reasoning = Some(sample.reasoning);
         }
     }
     check_log(&handle, &id, turns, calls).await;
     host.shutdown().await.unwrap();
     timings.sort_unstable();
+    eprintln!("extensions={extensions} with_cached_tokens={hits} missing_cache_count={unknown}");
     eprintln!(
         "model={model} turns={turns} correct={correct} exact_calls={exact} calls={calls} total={:?} p50_ms={} p95_ms={} max_ms={}",
         started.elapsed(),
