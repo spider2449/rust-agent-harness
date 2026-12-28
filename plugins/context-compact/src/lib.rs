@@ -50,7 +50,7 @@ use rah_api::{
     async_trait,
     history::{
         ContextCapacity, HISTORY_WINDOW, HistoryBudget, HistoryLimits, ITEM_FRAMING_TOKENS,
-        estimated_tokens,
+        estimated_tokens, provider_confirms_fit,
     },
     hooks::{ModelBeforeRequest, ModelOverflow},
     model::{MODEL, json_bytes},
@@ -354,7 +354,9 @@ impl Compactor {
             return request;
         };
         let before = estimated_input_tokens(&request.items, &request);
-        if before <= budget {
+        if before <= budget
+            || provider_confirms_fit(&self.kernel, &request, budget, &self.stop).await
+        {
             return request;
         }
         // The existing recovery hooks retain the current user input and tool
@@ -399,7 +401,13 @@ impl Compactor {
     ) -> ModelRequest {
         let split = leading_system(&request.items);
         let history = &request.items[split..];
-        let minimum = window.map_or(0, |w| w.first_retained(history));
+        let minimum = match window {
+            Some(w) => {
+                w.checked_start(&self.kernel, &request, history, &self.stop)
+                    .await
+            }
+            None => 0,
+        };
         let costs: Vec<_> = history.iter().map(|item| trigger.cost(item)).collect();
         let over_trigger = |summary: Option<&Summary>| {
             let covered = summary.map_or(0, |s| s.items);
@@ -417,6 +425,15 @@ impl Compactor {
             summary.map_or(0, |s| s.items) < minimum || over_trigger(summary)
         };
         if !needs_more(None) {
+            return request;
+        }
+        // The whole prompt includes tools and leading system items. Do not
+        // let a provider count bypass an independent history window cut.
+        if minimum == 0
+            && matches!(trigger, HistoryBudget::Tokens(_))
+            && let Some(budget) = self.percent_budget(window)
+            && provider_confirms_fit(&self.kernel, &request, budget, &self.stop).await
+        {
             return request;
         }
         let hashes = prefix_hashes(history);

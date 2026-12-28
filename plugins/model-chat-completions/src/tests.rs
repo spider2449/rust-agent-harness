@@ -184,6 +184,7 @@ fn settings(server: &Server, model: Option<&str>) -> Settings {
         model: model.map(str::to_owned),
         max_tokens: None,
         context_window_tokens: None,
+        strata_count_tokens: true,
         temperature: None,
         enable_thinking: None,
         effort: None,
@@ -833,6 +834,178 @@ async fn failures_are_typed_and_carry_no_secrets() {
     }
 }
 
+fn strata_catalog() -> Reply {
+    Reply::Json(
+        200,
+        json!({"data":[{"id":"local","owned_by":"strata","meta":{"n_ctx":8192}}]}),
+    )
+}
+
+#[tokio::test]
+async fn strata_counts_the_selected_model_and_preserves_tool_pairs_and_aliases() {
+    let server = Server::new(vec![
+        strata_catalog(),
+        Reply::Json(200, json!({"input_tokens": 137})),
+        Reply::Json(200, json!({"input_tokens": 149})),
+    ])
+    .await;
+    let mut config = settings(&server, Some("local"));
+    config.effort = Some("low".into());
+    let model = model(config);
+    assert_eq!(
+        model
+            .status(CancellationToken::new())
+            .await
+            .detected_context_window_tokens,
+        Some(8192)
+    );
+    let mut input = request(
+        vec![
+            ContextItem::System {
+                text: "system".into(),
+            },
+            ContextItem::User {
+                text: "read".into(),
+            },
+            ContextItem::Assistant {
+                text: "checking".into(),
+            },
+            ContextItem::ToolCall {
+                call_id: "c1".into(),
+                name: ToolName::new("fs.read"),
+                arguments: json!({"path":"a"}),
+            },
+            ContextItem::ToolResult {
+                call_id: "c1".into(),
+                output: rah_protocol::ToolOutput {
+                    content: vec![rah_protocol::ToolContent::Text("contents".into())],
+                    is_error: false,
+                },
+            },
+        ],
+        vec![tool("fs.read")],
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            model
+                .count_input_tokens(&input, CancellationToken::new())
+                .await,
+            Some(137)
+        );
+    }
+    input.items.extend(user("follow up"));
+    assert_eq!(
+        model
+            .count_input_tokens(&input, CancellationToken::new())
+            .await,
+        Some(149)
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    let (head, body) = &requests[1];
+    assert!(head.starts_with("POST /v1/messages/count_tokens "));
+    assert_eq!(body["model"], "local");
+    assert_eq!(body["output_config"]["effort"], "low");
+    assert_eq!(body["tools"][0]["name"], "fs_read");
+    assert_eq!(
+        body["tools"][0]["input_schema"],
+        input.tools[0].input_schema
+    );
+    assert_eq!(
+        body["messages"][2]["content"],
+        json!([
+            {"type":"text","text":"checking"},
+            {"type":"tool_use","id":"c1","name":"fs_read","input":{"path":"a"}}
+        ])
+    );
+    assert_eq!(
+        body["messages"][3]["content"],
+        json!([{
+            "type":"tool_result","tool_use_id":"c1","content":"contents"
+        }])
+    );
+    assert!(body.get("stream").is_none());
+}
+
+#[tokio::test]
+async fn counting_is_local_optional_and_scoped_to_the_advertised_model() {
+    let server = Server::new(vec![Reply::Json(
+        200,
+        json!({"data":[
+            {"id":"elsewhere","owned_by":"strata"}, {"id":"local","owned_by":"other"}
+        ]}),
+    )])
+    .await;
+    let mut input = request(user("sensitive"), vec![]);
+    for change in ["disabled", "remote", "override", "cancelled", "other"] {
+        let mut config = settings(&server, Some("local"));
+        config.loopback = change != "remote";
+        config.strata_count_tokens = change != "disabled";
+        input.model = (change == "override").then(|| "elsewhere".into());
+        let cancel = CancellationToken::new();
+        if change == "cancelled" {
+            cancel.cancel();
+        }
+        assert_eq!(model(config).count_input_tokens(&input, cancel).await, None);
+    }
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].0.starts_with("GET /v1/models "));
+}
+
+#[tokio::test]
+async fn unusable_counts_back_off_and_leave_completions_available() {
+    for failure in [
+        Reply::Json(503, json!({})),
+        Reply::Json(200, json!({"input_tokens":0})),
+        Reply::Json(200, json!({"input_tokens":"invalid"})),
+        Reply::Json(200, json!({"input_tokens":123,"padding":"x".repeat(5000)})),
+    ] {
+        let server = Server::new(vec![
+            strata_catalog(),
+            failure,
+            Reply::Sse(text_reply("ok")),
+        ])
+        .await;
+        let mut config = settings(&server, Some("local"));
+        config.context_window_tokens = std::num::NonZeroU32::new(10000);
+        let model = model(config);
+        let input = request(user("test"), vec![]);
+        for _ in 0..2 {
+            assert_eq!(
+                model
+                    .count_input_tokens(&input, CancellationToken::new())
+                    .await,
+                None
+            );
+        }
+        collect(&model, input).await.unwrap();
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].0.starts_with("POST /v1/chat/completions "));
+    }
+}
+
+#[tokio::test]
+async fn stalled_count_is_bounded_and_not_retried() {
+    let server = Server::new(vec![strata_catalog(), Reply::Hold]).await;
+    let model = model(settings(&server, Some("local")));
+    let input = request(user("test"), vec![]);
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        for _ in 0..2 {
+            assert_eq!(
+                model
+                    .count_input_tokens(&input, CancellationToken::new())
+                    .await,
+                None
+            );
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.requests().len(), 2);
+}
+
 #[tokio::test]
 async fn llamacpp_chat_uses_the_selected_models_runtime_capacity() {
     let server = Server::new(vec![
@@ -970,6 +1143,7 @@ async fn an_unreachable_server_is_a_transport_error() {
         model: Some("m".into()),
         max_tokens: None,
         context_window_tokens: None,
+        strata_count_tokens: true,
         temperature: None,
         enable_thinking: None,
         effort: None,
@@ -1169,6 +1343,7 @@ async fn health_reports_reachable_unauthorized_and_down_servers() {
         model: None,
         max_tokens: None,
         context_window_tokens: None,
+        strata_count_tokens: true,
         temperature: None,
         enable_thinking: None,
         effort: None,

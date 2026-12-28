@@ -39,6 +39,18 @@ pub trait ModelProvider: Send + Sync {
         None
     }
 
+    /// Optional preflight count for a request that would otherwise be
+    /// shortened. A provider can consult its own local counting endpoint
+    /// without generating a completion. Return None on failure or when
+    /// unsupported. The actual completion's usage remains authoritative.
+    async fn count_input_tokens(
+        &self,
+        _request: &ModelRequest,
+        _cancel: CancellationToken,
+    ) -> Option<usize> {
+        None
+    }
+
     /// Opens one streamed model request. The stream ends after
     /// `ModelEvent::Completed` or an error, and stops promptly once `cancel`
     /// fires. Provider wire formats stay inside the implementing plugin.

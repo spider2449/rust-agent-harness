@@ -1197,6 +1197,25 @@ and including message framing and call metadata. The percentage check also
 counts system text and the selected tool definitions. A final check can
 shorten large results before sending. Provider templates and tokenizers
 determine the actual count.
+
+For local Strata, RAH can check an estimated token excess before shortening
+history, summarizing it or reducing the assembled prompt. This is automatic
+for a loopback Chat Completions base URL with the `llamacpp` provider or a
+custom provider when the selected model's exact ID in `/models` has
+`owned_by = "strata"`. A manually configured capacity can still require a
+catalog lookup to identify the server. To disable these extra requests,
+set `strata_count_tokens = false` under `[model_options]`.
+
+The check posts the candidate messages, including tool results, and offered
+tool definitions to `<base_url>/messages/count_tokens`. A request can be
+checked again after system text or tool definitions change. RAH reuses up
+to four recent counts and skips counting when the estimate already fits.
+If the count fits the token budget, RAH can keep the input. Explicit item
+and byte limits still apply. The counter uses the Messages format, so it
+can differ from Chat Completions usage. An invalid reply, timeout (1.5 s)
+or unavailable counter leaves the estimate in effect. Failed probes back
+off for 60 seconds. Normal provider overflow recovery remains available.
+
 The percentage can reduce the amount of recent history kept. An empty field
 or unknown window uses `trigger_chars`. RAH caches summaries in `storage`
 for reuse and keeps the complete session log. When a provider says a request does not fit,

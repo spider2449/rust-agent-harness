@@ -174,7 +174,10 @@ Implemented:
   start through `sandbox`, ADR 0048);
   `context-compact` (enabled by default in user configurations: summarizes
   history beyond a size limit with the model and consults the optional
-  `history-window` service before a window cut. Summaries are cached by
+  `history-window` service before a window cut. Both hooks can use
+  `ModelProvider::count_input_tokens` to check a proposed token cut.
+  Counting is optional and provider-specific formats stay with the provider.
+  Summaries are cached by
   the history prefix they cover, and kept in `storage` when it is mounted);
   `storage-fs` (the `storage` service as one file per entry under
   `storage` in the data directory, mounted by every preset; `rah` resolves

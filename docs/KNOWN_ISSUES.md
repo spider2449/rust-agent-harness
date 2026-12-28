@@ -14,6 +14,15 @@ input tokens. Strata reported 95,211 input tokens across 12 requests.
 Reopening the session reused the saved summary without generating a new
 one. Track summary progress and usage separately from the main response.
 
+With local Strata token counting enabled on the same 420,985-byte fixture,
+the complete prompt fit the 80% budget. Strata counted and processed
+90,391 tokens. The turn took 86.1 s without a summary and recalled all
+five facts. After a CLI restart the next request included the same message
+prefix and tool definitions. Strata reported zero cached tokens and took
+81.2 s for the turn, compared with 3.8 s when the CLI reused a saved
+summary. These are single observations. Check repeated-turn latency as
+well as the first response when choosing a history limit.
+
 ## Compaction can omit the end of a tool result
 
 On 2026-12-28 a local Strata Qwen4 run executed one Python command that

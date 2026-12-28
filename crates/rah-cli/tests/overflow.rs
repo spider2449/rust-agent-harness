@@ -30,6 +30,8 @@ const DIAGNOSTIC_BYTES: usize = 40_000;
 /// A model whose window holds `window` characters of conversation.
 struct SmallWindow {
     window: usize,
+    count: AtomicU32,
+    count_requests: AtomicU32,
     overflow_during_generation: bool,
     sizes: Mutex<Vec<usize>>,
     side_history_counts: Mutex<Vec<usize>>,
@@ -60,6 +62,12 @@ fn chars(request: &ModelRequest) -> usize {
 
 #[async_trait]
 impl ModelProvider for SmallWindow {
+    async fn count_input_tokens(&self, _: &ModelRequest, _: CancellationToken) -> Option<usize> {
+        self.count_requests.fetch_add(1, Ordering::Relaxed);
+        let tokens = self.count.load(Ordering::Relaxed);
+        (tokens > 0).then_some(tokens as usize)
+    }
+
     fn configured_context_window_tokens(&self) -> Option<std::num::NonZeroU32> {
         std::num::NonZeroU32::new(self.window.min(128_000) as u32)
     }
@@ -148,6 +156,8 @@ async fn setup(
     kernel.unmount(&"model-mock".into()).await.unwrap();
     let model = Arc::new(SmallWindow {
         window,
+        count: AtomicU32::new(0),
+        count_requests: AtomicU32::new(0),
         overflow_during_generation,
         sizes: Mutex::new(Vec::new()),
         side_history_counts: Mutex::new(Vec::new()),
@@ -370,6 +380,83 @@ async fn assert_logged_result(
             if matches!(output.content.as_slice(), [ToolContent::Text(text)] if text.len() == bytes)
     )));
     assert!(matches!(context.last(), Some(ContextItem::Assistant { text }) if text == "ok"));
+}
+
+#[tokio::test]
+async fn provider_count_can_avoid_an_estimated_cut_but_cannot_override_explicit_limits() {
+    let (kernel, _dir, model) = setup("count-before-cut", true, false, 4000).await;
+    kernel
+        .update_config(
+            &"context-compact".into(),
+            json!({
+                "trigger_percent":80, "chunk_chars": 2000, "keep_chars":100
+            }),
+        )
+        .await
+        .unwrap();
+    let shape = |bytes: usize| {
+        let handle = kernel.handle();
+        async move {
+            handle
+                .waterfall::<ModelBeforeRequest>(ModelRequest {
+                    items: vec![
+                        ContextItem::User {
+                            text: "x".repeat(bytes),
+                        },
+                        ContextItem::Assistant { text: "OK".into() },
+                        ContextItem::User {
+                            text: "next".into(),
+                        },
+                    ],
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .items
+        }
+    };
+    let summary = |item: &ContextItem| matches!(item, ContextItem::System { text } if text.starts_with("Summary of the "));
+    assert_eq!(shape(50).await.len(), 3);
+    assert_eq!(model.count_requests.load(Ordering::Relaxed), 0);
+    model.count.store(3200, Ordering::Relaxed);
+    let partial = kernel
+        .handle()
+        .waterfall::<ModelBeforeRequest>(ModelRequest {
+            items: vec![
+                ContextItem::Assistant {
+                    text: "partial turn".into(),
+                },
+                ContextItem::User {
+                    text: "next".into(),
+                },
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        !partial
+            .items
+            .iter()
+            .any(|item| matches!(item, ContextItem::Assistant { .. }))
+    );
+    assert_eq!(model.count_requests.load(Ordering::Relaxed), 0);
+    model.sizes.lock().unwrap().clear();
+    let full = shape(9000).await;
+    assert!(matches!(&full[0], ContextItem::User {text} if text.len() == 9000));
+    assert!(model.sizes.lock().unwrap().is_empty());
+    model.count.store(3201, Ordering::Relaxed);
+    assert!(shape(9000).await.iter().any(summary));
+
+    model.count.store(1, Ordering::Relaxed);
+    for config in [json!({"max_items":1}), json!({"max_chars":30})] {
+        kernel
+            .update_config(&"context-default".into(), config)
+            .await
+            .unwrap();
+        assert!(shape(100).await.iter().any(summary));
+    }
+    kernel.shutdown().await.unwrap();
 }
 
 #[tokio::test]

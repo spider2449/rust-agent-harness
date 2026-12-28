@@ -260,6 +260,10 @@ pub fn fallback(kind: &str) -> Help {
         ],
         "model-chat-completions" => &[
             (
+                "strata_count_tokens",
+                "Verify estimated token limits with a local Strata server before shortening a request. Set false to disable.",
+            ),
+            (
                 "provider",
                 "Known server that fills in defaults: `deepseek` or `llamacpp`.",
             ),

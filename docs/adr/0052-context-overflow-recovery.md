@@ -54,7 +54,9 @@ command surface the frontends do not share.
    and asks for the rest to be about half, whatever `trigger_chars` says. If
    the summary fails, this hook leaves the request unchanged. When percentage
    compaction is enabled and the assembled request exceeds its estimated
-   budget, the plugin also runs the recovery hooks once before sending.
+   budget, the plugin also runs the recovery hooks once before sending
+   unless the provider's optional input count confirms the request fits.
+   A provider overflow error still triggers recovery regardless of that count.
 4. **Not adopted:** an `auto` switch (mounting the plugin is the switch), a
    token `buffer` (there is no token count; usage reported by providers
    arrives after the request), and `manual` compaction (a frontend command,

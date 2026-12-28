@@ -254,6 +254,15 @@ configuration; its messages and metadata are untrusted:
 
 ## `context-compact`
 
+Before a token-based history cut or compaction, the Chat Completions
+provider can send the candidate prompt to the same loopback Strata server's
+`messages/count_tokens` endpoint. This can include older messages and tool
+results that the final request omits. The check uses the configured base URL
+and authentication, rejects redirects and never follows a URL from model
+metadata. Set `strata_count_tokens = false` in model options to disable it.
+The in-memory count cache keeps request fingerprints and counts. A count
+cannot authorize tools or override explicit history item or byte limits.
+
 `context-compact` sends old conversation history, including tool output, to
 the mounted `model` service and puts the reply into later requests as one
 system item. The summary is model output derived from untrusted content, so

@@ -51,6 +51,28 @@ impl HistoryBudget {
 }
 
 impl HistoryLimits {
+    /// Check the proposed token cut against the provider. A full prompt
+    /// that fits the history allowance has room for all of its history.
+    pub async fn checked_start(
+        self,
+        kernel: &KernelHandle,
+        request: &ModelRequest,
+        history: &[ContextItem],
+        stop: &CancellationToken,
+    ) -> usize {
+        let start = self.first_retained(history);
+        if start > 0
+            && history.len() <= self.max_items
+            // A count must not restore a partial turn at the start of a log.
+            && matches!(history.first(), Some(ContextItem::User { .. }))
+            && let HistoryBudget::Tokens(tokens) = self.budget
+            && provider_confirms_fit(kernel, request, tokens, stop).await
+        {
+            return 0;
+        }
+        start
+    }
+
     /// Exact start before grouping omissions. Both hooks must agree on the
     /// user boundary, including when the current turn alone exceeds a limit.
     pub fn first_retained(self, history: &[ContextItem]) -> usize {
@@ -75,6 +97,27 @@ impl HistoryLimits {
 
 pub const IMAGE_BYTES: usize = 4_000;
 pub const ITEM_FRAMING_TOKENS: usize = 12;
+
+/// Confirm that a conservative estimate would cause an unnecessary cut.
+/// Only token-based limits use this check. Never relax the item or byte caps.
+pub async fn provider_confirms_fit(
+    kernel: &KernelHandle,
+    request: &ModelRequest,
+    budget: usize,
+    stop: &CancellationToken,
+) -> bool {
+    let Some(model) = kernel.get(MODEL) else {
+        return false;
+    };
+    let cancel = stop.child_token();
+    let _guard = cancel.clone().drop_guard();
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => false,
+        result = tokio::time::timeout(Duration::from_secs(2), model.count_input_tokens(request, cancel)) =>
+            matches!(result, Ok(Some(tokens)) if tokens > 0 && tokens <= budget),
+    }
+}
 
 pub fn item_bytes(item: &ContextItem) -> usize {
     match item {

@@ -16,6 +16,8 @@ use crate::{
     wire::{self, MAX_BYTES, Response, ToolNames, Update},
 };
 
+mod strata;
+
 const MAX_CHUNKS: usize = 65_536;
 const DISCOVERY_LIMIT: usize = 256 * 1024;
 // The props response can include the entire chat template.
@@ -25,6 +27,7 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 /// Request settings that do not depend on the conversation.
 pub(crate) struct Settings {
     pub context_window_tokens: Option<std::num::NonZeroU32>,
+    pub strata_count_tokens: bool,
     /// `<base_url>`, without a trailing slash.
     pub base_url: String,
     /// The model to ask; `None` uses the one model the server serves.
@@ -52,6 +55,7 @@ pub struct ChatCompletionsModel {
     discovered: Mutex<Option<String>>,
     /// Last llama.cpp model and its optional runtime capacity.
     capacity: Mutex<Option<(String, Option<u64>)>>,
+    counter: strata::Counter,
 }
 
 impl ChatCompletionsModel {
@@ -77,6 +81,7 @@ impl ChatCompletionsModel {
             settings,
             discovered: Mutex::new(None),
             capacity: Mutex::new(None),
+            counter: strata::Counter::default(),
         })
     }
 
@@ -213,6 +218,7 @@ impl ChatCompletionsModel {
             None => default_model(models, self.settings.llamacpp),
         });
         let model = target.or_else(|| selected.and_then(model_id))?;
+        self.counter.observe(model, selected).await;
         let reported = selected
             .and_then(|item| item["meta"]["n_ctx"].as_u64())
             .filter(|n| *n > 0);
@@ -282,6 +288,7 @@ impl ChatCompletionsModel {
     async fn forget_discovery(&self) {
         *self.discovered.lock().await = None;
         *self.capacity.lock().await = None;
+        self.counter.clear().await;
     }
 
     fn body(&self, model: String, request: &ModelRequest, names: &ToolNames) -> Result<Value, E> {
@@ -347,6 +354,14 @@ fn default_model(models: &[Value], llamacpp: bool) -> Option<&Value> {
 
 #[async_trait]
 impl ModelProvider for ChatCompletionsModel {
+    async fn count_input_tokens(
+        &self,
+        request: &ModelRequest,
+        cancel: CancellationToken,
+    ) -> Option<usize> {
+        self.counter.count(self, request, cancel).await
+    }
+
     fn reasoning_effort(&self) -> Option<&str> {
         Some(self.settings.effort.as_deref().unwrap_or("default"))
     }

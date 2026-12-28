@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Verify potential token-based history cuts and compaction with local
+  Strata's input counter. Keep the original estimate if counting fails.
+  Set `strata_count_tokens = false` under `[model_options]` to opt out.
 - Size conversation history from the model's token window, allow a separate
   `max_history_tokens` override, and summarize old turns before a history
   limit would drop them when compaction is enabled. Existing `max_chars`

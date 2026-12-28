@@ -34,6 +34,8 @@
 //! for compatible servers such as llama.cpp. Unset leaves the server default.
 //! Disabling thinking can reduce latency and answer quality; support depends
 //! on the server and model template.
+//! `strata_count_tokens = false` disables the optional preflight count for
+//! a local Strata model when a token budget would shorten a request.
 //! `effort` sends the selected `reasoning_effort` and takes precedence over
 //! `enable_thinking`. Supported levels depend on the server and model.
 //!
@@ -203,6 +205,7 @@ struct Config {
     api_key_env: Option<String>,
     max_tokens: Option<u32>,
     context_window_tokens: Option<std::num::NonZeroU32>,
+    strata_count_tokens: Option<bool>,
     temperature: Option<f64>,
     enable_thinking: Option<bool>,
     effort: Option<String>,
@@ -263,6 +266,7 @@ impl Config {
             model,
             max_tokens: self.max_tokens,
             context_window_tokens: self.context_window_tokens,
+            strata_count_tokens: self.strata_count_tokens.unwrap_or(true),
             temperature: self.temperature,
             enable_thinking: self.enable_thinking,
             effort,

@@ -300,7 +300,18 @@ impl Plugin for ContextPlugin {
             let aliases = aliases.clone();
             async move {
                 let window = history.window(&request).await;
-                let mut shaped = shape_with_step(request, system.as_deref(), None, window, step);
+                let mut request = request;
+                let split = prepare_history(&mut request);
+                let start = window
+                    .checked_start(
+                        &history.kernel,
+                        &request,
+                        &request.items[split..],
+                        &history.stop,
+                    )
+                    .await;
+                let mut shaped =
+                    finish_shape(request, system.as_deref(), None, window, step, split, start);
                 if let Some(aliases) = &aliases {
                     continuation::after_trim(&mut shaped.items, aliases);
                 }
@@ -814,17 +825,34 @@ fn shape_with_step(
     step: usize,
 ) -> ModelRequest {
     let window = window.into();
+    let split = prepare_history(&mut request);
+    let start = window.first_retained(&request.items[split..]);
+    finish_shape(request, system, notes, window, step, split, start)
+}
+
+fn prepare_history(request: &mut ModelRequest) -> usize {
     let split = request
         .items
         .iter()
-        .position(|item| !matches!(item, ContextItem::System { .. }))
-        .unwrap_or(request.items.len());
+        .take_while(|item| matches!(item, ContextItem::System { .. }))
+        .count();
+    let history = &mut request.items[split..];
+    remove_repeated_tool_json(history);
+    earlier_images_as_text(history);
+    split
+}
+
+fn finish_shape(
+    mut request: ModelRequest,
+    system: Option<&str>,
+    notes: Option<&str>,
+    window: HistoryLimits,
+    step: usize,
+    split: usize,
+    mut start: usize,
+) -> ModelRequest {
     let mut history = request.items.split_off(split);
     let mut leading = std::mem::take(&mut request.items);
-    remove_repeated_tool_json(&mut history);
-    earlier_images_as_text(&mut history);
-
-    let mut start = window.first_retained(&history);
     if let Some(last_user) = history
         .iter()
         .rposition(|item| matches!(item, ContextItem::User { .. }))
