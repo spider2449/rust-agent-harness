@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## v0.46.0 (2026-12-28)
+
+- Jump to the latest message or streaming output in Web and Desktop with
+  the down arrow that appears when you scroll up.
+- Edit UTF-8 files in Workspace with per-tab drafts and checks for external
+  changes. Saving refreshes the Git status in the file tree and source control.
+- Reopen the most recent session with an available project on startup and
+  respect an explicit workspace root.
+- Sync saved themes across windows, warn when saving fails and improve
+  syntax highlighting contrast in Light and Sepia.
 - Verify potential token-based history cuts and compaction with local
   Strata's input counter. Keep the original estimate if counting fails.
   Set `strata_count_tokens = false` under `[model_options]` to opt out.

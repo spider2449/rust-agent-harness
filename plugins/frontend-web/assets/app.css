@@ -514,6 +514,15 @@ button.danger { color: var(--bad); border-color: var(--bad); }
 .notice-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .notice button.icon { border: none; color: inherit; flex: none; }
 .transcript { flex: 1; list-style: none; margin: 0; padding: 1.428571rem var(--conversation-gutter); overflow-y: auto; display: flex; flex-direction: column; gap: 0.857143rem; }
+.message-scroll-actions { position: relative; flex: none; }
+#scroll-to-bottom {
+  position: absolute; bottom: 0.857143rem; left: 50%; transform: translateX(-50%);
+  width: 2.571429rem; height: 2.571429rem; padding: 0; border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--text) 14%, var(--line)); background: var(--panel); color: var(--text);
+  box-shadow: 0 0.142857rem 0.571429rem rgb(0 0 0 / 16%);
+}
+#scroll-to-bottom .action-icon { width: 1.428571rem; height: 1.428571rem; stroke-width: 2; }
+#scroll-to-bottom:hover { border-color: var(--accent); color: var(--accent); background: var(--user); }
 .entry { padding: 0.857143rem 1rem; border-radius: 0.857143rem; background: var(--panel); border: 1px solid var(--line); position: relative; }
 .entry.collapsed > :not(.meta) { display: none; }
 .entry.user {

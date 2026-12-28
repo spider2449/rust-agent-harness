@@ -71,6 +71,7 @@ const ACTION_ICONS = {
   "right": "m10 6 6 6-6 6",
   "up": "m6 14 6-6 6 6",
   "down": "m6 10 6 6 6-6",
+  "arrow-down": "M12 4v16m-7-7 7 7 7-7",
   "edit": "m15 4 5 5M4 20l5-1L21 7l-5-5L4 14v6Z",
   "fork": "M6 3v12a5 5 0 0 0 5 5h7M6 9h7a5 5 0 0 0 5-5V3m-3 14 3 3-3 3",
   "wrap": "M3 5h18M3 10h14a4 4 0 0 1 0 8h-5m3-3-3 3 3 3M3 15h4",
@@ -612,9 +613,7 @@ async function openSession(id) {
     // old session's edit and fork actions before changing the session ID.
     $("transcript").replaceChildren();
     collapsedEntries.clear();
-    messageNavigationEntries = [];
-    $("message-anchors").replaceChildren();
-    $("message-nav").hidden = true;
+    renderMessageNavigation();
   }
   state.current = id;
   renderTurnControls();
@@ -824,8 +823,45 @@ function entryNode(record) {
 }
 
 // The navigation uses recorded user messages only, never model-generated HTML.
-let messageNavigationFrame = null;
 let messageNavigationEntries = [];
+
+function atMessageBottom(pane, height = pane.clientHeight) {
+  // scrollTop can be fractional even though both heights are integers.
+  return pane.scrollHeight - height - pane.scrollTop <= 1;
+}
+
+function updateScrollButton() {
+  $("scroll-to-bottom").hidden = atMessageBottom($("transcript")) && atMessageBottom($("live"));
+}
+
+function setupMessageScroll() {
+  const list = $("transcript");
+  const live = $("live");
+  $("scroll-to-bottom").addEventListener("click", () => {
+    list.scrollTop = list.scrollHeight;
+    live.scrollTop = live.scrollHeight;
+    updateMessageNavigation();
+  });
+  for (const pane of [list, live]) {
+    // Check against the previous height. A growing reply can shrink the
+    // transcript before the browser delivers the last scroll event.
+    let height = pane.clientHeight;
+    new ResizeObserver(() => {
+      if (atMessageBottom(pane, height)) pane.scrollTop = pane.scrollHeight;
+      height = pane.clientHeight;
+      updateScrollButton();
+    }).observe(pane);
+  }
+  live.addEventListener("scroll", updateScrollButton, { passive: true });
+  let messageNavigationFrame = null;
+  list.addEventListener("scroll", () => {
+    if (messageNavigationFrame !== null) return;
+    messageNavigationFrame = requestAnimationFrame(() => {
+      messageNavigationFrame = null;
+      updateMessageNavigation();
+    });
+  }, { passive: true });
+}
 
 function renderMessageNavigation() {
   const host = $("message-anchors");
@@ -853,10 +889,13 @@ function renderMessageNavigation() {
     return { entry, button };
   });
   $("message-nav").hidden = !messageNavigationEntries.length;
+  const list = $("transcript");
+  list.scrollTop = list.scrollHeight;
   updateMessageNavigation();
 }
 
 function updateMessageNavigation(preferred = null) {
+  updateScrollButton();
   if (!messageNavigationEntries.length) return;
   const list = $("transcript");
   const top = list.getBoundingClientRect().top + 24;
@@ -865,7 +904,7 @@ function updateMessageNavigation(preferred = null) {
     if (item.entry.getBoundingClientRect().top > top) break;
     current = item;
   }
-  if (list.scrollHeight > list.clientHeight && list.scrollTop + list.clientHeight >= list.scrollHeight - 2) {
+  if (list.scrollHeight > list.clientHeight && atMessageBottom(list)) {
     current = messageNavigationEntries[messageNavigationEntries.length - 1];
   }
   if (preferred) current = messageNavigationEntries.find((item) => item.entry === preferred) || current;
@@ -925,7 +964,6 @@ async function loadTranscript() {
       : metaButton("regenerate", "Answer the last message again in a new branch; this session is kept", () => resend(last.seq, last.entry.input));
     answer.querySelector(".meta").insertBefore(button, answer.querySelector(".meta .fork"));
   }
-  list.scrollTop = list.scrollHeight;
   renderMessageNavigation();
 }
 
@@ -1137,7 +1175,7 @@ function busyEvent(event) {
 function showLive(text) {
   const live = $("live");
   // Follow the output unless the user scrolled up to read.
-  const following = live.hidden || live.scrollHeight - live.scrollTop - live.clientHeight < 24;
+  const following = live.hidden || atMessageBottom(live);
   // Append only the new fragment instead of copying the entire response.
   if (live.lastChild) live.lastChild.appendData(text);
   else live.append(document.createTextNode(text));
@@ -4800,13 +4838,7 @@ async function start() {
       messageNavigationEntries[index + direction]?.button.click();
     });
   }
-  $("transcript").addEventListener("scroll", () => {
-    if (messageNavigationFrame !== null) return;
-    messageNavigationFrame = requestAnimationFrame(() => {
-      messageNavigationFrame = null;
-      updateMessageNavigation();
-    });
-  }, { passive: true });
+  setupMessageScroll();
   $("status-root").addEventListener("click", () => openWorkspacePicker().catch(report));
   $("status-effort").addEventListener("click", () => openEffortPicker().catch(report));
   $("effort-cancel").addEventListener("click", () => $("effort-dialog").close());

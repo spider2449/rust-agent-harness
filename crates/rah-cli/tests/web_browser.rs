@@ -2990,7 +2990,16 @@ async fn startup_is_empty_or_opens_the_most_recent_session_with_its_project() {
     page.call("Page.navigate", json!({"url": "about:blank"}))
         .await;
     web._kernel.shutdown().await.unwrap();
-    std::fs::rename(&project, web.dir.0.join("moved")).unwrap();
+    // Windows can still hold the project directory briefly after shutdown.
+    // Only retry a sharing violation while moving this test fixture.
+    let moved = web.dir.0.join("moved");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while let Err(error) = std::fs::rename(&project, &moved) {
+        if !cfg!(windows) || error.raw_os_error() != Some(32) || Instant::now() >= deadline {
+            panic!("could not move the test project: {error}");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     let web = start_in(web.dir, |_, _| {}).await;
     page.call("Page.navigate", json!({ "url": web.url })).await;
     page.wait(
@@ -5165,6 +5174,7 @@ async fn user_message_navigation_tracks_scroll_and_session_changes() {
     )
     .await;
     assert_eq!(page.eval("byId('message-nav').hidden").await, true);
+    assert_eq!(page.eval("byId('scroll-to-bottom').hidden").await, true);
     let original = page.eval("state.current").await;
     for index in 1..=4 {
         let topic = [
@@ -5194,6 +5204,7 @@ async fn user_message_navigation_tracks_scroll_and_session_changes() {
             .await,
         true
     );
+    assert_eq!(page.eval("byId('scroll-to-bottom').hidden").await, true);
     page.eval("byId('message-anchors').firstChild.focus(); true")
         .await;
     page.call("Input.dispatchKeyEvent", json!({"type":"keyDown", "key":"Enter", "code":"Enter", "windowsVirtualKeyCode":13, "text":"\r"})).await;
@@ -5243,7 +5254,7 @@ async fn user_message_navigation_tracks_scroll_and_session_changes() {
     page.eval("byId('transcript').scrollTop = 0; true").await;
     page.wait(
         "manual scroll updates selection",
-        "byId('message-anchors').firstChild.getAttribute('aria-current') === 'location'",
+        "byId('message-anchors').firstChild.getAttribute('aria-current') === 'location' && shown(byId('scroll-to-bottom'))",
     )
     .await;
     page.screenshot("message-navigation-desktop").await;
@@ -5253,12 +5264,53 @@ async fn user_message_navigation_tracks_scroll_and_session_changes() {
     page.eval("document.documentElement.dataset.theme = 'light'; true")
         .await;
 
+    page.eval(
+        "window.atEnd = id => {
+           const pane = byId(id);
+           return pane.scrollHeight - pane.scrollTop - pane.clientHeight < 2;
+         };
+         byId('scroll-to-bottom').click(); true",
+    )
+    .await;
+    page.wait(
+        "jump reaches the end of the last reply and updates navigation",
+        "byId('scroll-to-bottom').hidden && atEnd('transcript') &&
+         byId('message-anchors').lastChild.hasAttribute('aria-current')",
+    )
+    .await;
+
+    // The streaming pane scrolls independently of the recorded messages.
+    page.eval("showLive('line\\n'.repeat(200)); true").await;
+    page.wait(
+        "growing output keeps the transcript at the bottom",
+        "byId('scroll-to-bottom').hidden && atEnd('transcript') && atEnd('live')",
+    )
+    .await;
+    page.eval("byId('live').scrollTop -= 10; true").await;
+    page.wait("reading earlier output", "shown(byId('scroll-to-bottom'))")
+        .await;
+    assert_eq!(
+        page.eval("const reading = byId('live').scrollTop; showLive('more\\n'); byId('live').scrollTop === reading").await,
+        true
+    );
+    page.eval("byId('scroll-to-bottom').click(); showLive('latest\\n'); true")
+        .await;
+    page.wait(
+        "jump resumes following live output",
+        "byId('scroll-to-bottom').hidden && atEnd('live')",
+    )
+    .await;
+    page.eval("setRunning(false); byId('transcript').scrollTop = 0; true")
+        .await;
+    page.wait("jump reappears", "shown(byId('scroll-to-bottom'))")
+        .await;
+
     page.call(
         "Emulation.setDeviceMetricsOverride",
         json!({"width":480,"height":800,"deviceScaleFactor":1,"mobile":false}),
     )
     .await;
-    page.eval("hideSide(); true").await;
+    page.eval("hideSide(); setLeftOpen(false); true").await;
     page.wait("navigation is visible on a narrow screen", "byId('message-nav').getBoundingClientRect().height > 0 && byId('message-anchors').clientWidth > 0").await;
     assert_eq!(
         page.eval("byId('message-anchors').scrollWidth > byId('message-anchors').clientWidth")
@@ -5270,14 +5322,36 @@ async fn user_message_navigation_tracks_scroll_and_session_changes() {
             .await,
         true
     );
+    assert_eq!(
+        page.eval(
+            "(() => {
+               const button = byId('scroll-to-bottom');
+               const rect = button.getBoundingClientRect();
+               const list = byId('transcript').getBoundingClientRect();
+               const x = rect.left + rect.width / 2;
+               return Math.abs(x - (list.left + list.width / 2)) < 1 && rect.bottom <= list.bottom &&
+                      document.elementFromPoint(x, rect.top + rect.height / 2) === button;
+             })()"
+        )
+        .await,
+        true
+    );
+    page.eval("byId('transcript').scrollTop = byId('transcript').scrollHeight; true")
+        .await;
+    page.wait(
+        "scrolling to the end hides the arrow",
+        "byId('scroll-to-bottom').hidden",
+    )
+    .await;
     page.eval("byId('message-anchors').lastChild.focus(); byId('message-anchors').lastChild.click(); true").await;
     page.wait("last summary visible on a narrow screen", "byId('message-anchors').lastChild.getBoundingClientRect().right <= byId('message-anchors').getBoundingClientRect().right + 1").await;
     assert_eq!(page.eval("byId('message-nav').getBoundingClientRect().height <= 35 && document.querySelector('.message-anchor-text').getBoundingClientRect().height <= 18").await, true);
     page.screenshot("message-navigation-narrow").await;
-    page.eval("byId('new-session').click(); true").await;
+    page.eval("setLeftOpen(true); byId('new-session').click(); true")
+        .await;
     page.wait(
         "new session clears navigation",
-        "byId('message-nav').hidden && !byId('input').disabled",
+        "byId('message-nav').hidden && byId('scroll-to-bottom').hidden && !byId('input').disabled",
     )
     .await;
     page.eval(&format!("openSession({original}).then(() => true)"))
