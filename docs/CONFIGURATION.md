@@ -434,6 +434,25 @@ use = "sandbox-os"
 config = { writable = ["/home/me/.cargo/registry"], network = false }
 ```
 
+## Reading files and diffs
+
+Use `fs.grep` with a file `path` and a specific pattern for a single setting.
+For tracked files, `repo.search` in text mode searches for a literal string.
+Both show up to 300 characters of a long line around the first match. An
+ellipsis marks each clipped edge. A match longer than the excerpt is itself
+shortened. A clipped `repo.search` match also has `text_truncated = true`.
+The top-level `truncated` flag describes the result set.
+
+`fs.read` and `repo.diff` accept optional positive integers `start_line`
+(first line is 1) and `line_count` (default through the end). For example,
+`{"path":"settings.toml","start_line":25,"line_count":5}` reads lines 25–29.
+A start past the end returns empty text. File line endings are preserved.
+The configured `tools-builtin.max_bytes` file size limit still applies.
+
+For `repo.diff`, use `path` to focus on one file. Line numbers refer to
+the resulting diff, including headers. Git's capture limit still applies.
+The [model preview](#history-window) is a separate limit.
+
 ## Editing a configured JSON integer
 
 Mount `tools-json-edit` explicitly to expose `json.set-integer` for one
@@ -559,6 +578,9 @@ sends a built-in agent prompt and appends the operating system, workspace,
 date and how `shell.exec` runs programs
 ([ADR 0065](adr/0065-built-in-agent-prompt-and-environment.md));
 `system = ""` sends none and `environment = false` leaves the facts out.
+The built-in prompt asks for fresh reads when the user requests a file,
+targeted searches for individual values and batched independent read-only
+lookups. Each tool call still passes through the normal policy checks.
 
 ### History window
 
@@ -574,6 +596,12 @@ omitted bytes and preserves the exit code or termination warning. Positive
 values below 512 use 512 bytes. Set `shell_output_bytes = 0` to disable these
 previews. The session retains the output captured by the sandbox.
 
+`diff_output_bytes` limits each large `repo.diff` preview in the model
+request to 8,192 bytes by default. The preview keeps the start and end
+and marks the gap. Request a smaller [range](#reading-files-and-diffs)
+to see omitted lines. Positive values below 512 use 512 bytes. Zero
+disables this preview. The session retains the original tool result.
+
 Tool results from before the previous turn are also shortened to
 `earlier_result_bytes` (1,000) each, keeping whole lines from the start
 and the end with a note of how much was omitted between them. Changing old
@@ -581,7 +609,7 @@ context makes the provider process everything after it again, so RAH waits
 until this removes at least 40,000 bytes and then shortens whole turns together.
 This rule skips user and assistant messages, tool arguments, loaded skills
 and the current and previous turns. Set `earlier_result_bytes = 0` to disable
-it. Both rules run before `context-compact` measures the history.
+it. These previews run before `context-compact` measures the history.
 
 Once history needs trimming, `window_step_items` (default 40) groups the
 oldest items so consecutive requests can reuse the same beginning. For
@@ -590,9 +618,11 @@ complete turns together, then grows again for nine turns. This reduces
 how often a provider must process a new prefix. Set `window_step_items = 20`
 to drop five such turns at a time and keep more history after each cut.
 
-The step is capped at a quarter of `max_items`. Cuts fall on user messages.
+The step is capped at a quarter of `max_items` plus the first turn's size
+if that turn fits within a quarter of the window. The first evicted turn
+already fell outside the exact window. Cuts fall on user messages.
 RAH keeps the last preceding turn if it fits. If grouping would discard
-more than a quarter of the items that fit or more than 10% of the byte
+more than a quarter of the items that fit (rounded up) or more than 10% of the byte
 budget in extra history, RAH halves the step until a group fits or uses
 the exact window. Set `window_step_items = 1` in the plugin configuration to
 keep every complete turn that fits. Zero also disables grouping. Retries

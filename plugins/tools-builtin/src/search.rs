@@ -8,7 +8,8 @@
 //! limit cut it short.
 
 use std::{
-    fs::FileType,
+    fs::DirEntry,
+    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -23,8 +24,6 @@ use serde_json::{Value, json};
 
 use crate::{glob::Glob, resolve, string_field, text_output};
 
-/// Longest line `fs.grep` returns, in characters.
-const MAX_LINE_CHARS: usize = 300;
 /// How many leading bytes `fs.grep` checks for NUL to detect binary files.
 const BINARY_SNIFF_BYTES: usize = 8000;
 /// Deepest `fs.list` walk.
@@ -75,27 +74,43 @@ impl Workspace {
             .unwrap_or_default()
     }
 
-    async fn kind(&self, name: &str, path: &Path, file_type: FileType) -> Kind {
-        if file_type.is_symlink() {
+    fn kind(&self, name: &str, entry: &DirEntry) -> std::io::Result<Kind> {
+        let file_type = entry.file_type()?;
+        Ok(if file_type.is_symlink() {
             Kind::Link
         } else if file_type.is_dir() {
             Kind::Dir {
                 skipped: self.skip_dirs.iter().any(|skip| skip == name),
             }
         } else if file_type.is_file() {
-            let len = tokio::fs::symlink_metadata(path)
-                .await
-                .map(|metadata| metadata.len())
-                .unwrap_or(0);
+            // Windows already returned the size in the directory listing.
+            let len = entry.metadata()?.len();
             Kind::File { len }
         } else {
             Kind::Other
-        }
+        })
+    }
+
+    // One blocking job per walk, instead of one handoff for each directory
+    // entry. Dropping the calling future stops the job at the next entry.
+    async fn walk(
+        self: &Arc<Self>,
+        start: &Path,
+        max_depth: usize,
+        hidden: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Walk, ToolError> {
+        let workspace = self.clone();
+        let start = start.to_owned();
+        blocking_search(cancel, move |cancel| {
+            workspace.walk_sync(&start, max_depth, hidden, cancel)
+        })
+        .await
     }
 
     /// Walks `start` (a canonical directory inside the root) in pre-order,
     /// descending `max_depth` levels at most.
-    async fn walk(
+    fn walk_sync(
         &self,
         start: &Path,
         max_depth: usize,
@@ -104,8 +119,7 @@ impl Workspace {
     ) -> Result<Walk, ToolError> {
         let mut entries = Vec::new();
         let mut pending: Vec<(PathBuf, Kind, usize)> = Vec::new();
-        self.push_children(start, 1, hidden, &mut pending, true)
-            .await?;
+        self.push_children(start, 1, hidden, &mut pending, cancel)?;
         while let Some((path, kind, depth)) = pending.pop() {
             if cancel.is_cancelled() {
                 return Err(ToolError::Cancelled);
@@ -117,8 +131,7 @@ impl Workspace {
                 });
             }
             if matches!(kind, Kind::Dir { skipped: false }) && depth < max_depth {
-                self.push_children(&path, depth + 1, hidden, &mut pending, false)
-                    .await?;
+                self.push_children(&path, depth + 1, hidden, &mut pending, cancel)?;
             }
             let sub = path.strip_prefix(start).map(slash_path).unwrap_or_default();
             entries.push(Entry {
@@ -136,37 +149,37 @@ impl Workspace {
 
     /// Pushes the children of `dir` so that they pop in name order. An
     /// unreadable directory below the start is left out.
-    async fn push_children(
+    fn push_children(
         &self,
         dir: &Path,
         depth: usize,
         hidden: bool,
         pending: &mut Vec<(PathBuf, Kind, usize)>,
-        is_start: bool,
+        cancel: &CancellationToken,
     ) -> Result<(), ToolError> {
-        let mut reader = match tokio::fs::read_dir(dir).await {
+        let reader = match std::fs::read_dir(dir) {
             Ok(reader) => reader,
-            Err(error) if is_start => return Err(ToolError::Execution(error.to_string())),
+            Err(error) if depth == 1 => return Err(ToolError::Execution(error.to_string())),
             Err(_) => return Ok(()),
         };
         let mut children = Vec::new();
-        loop {
-            let child = match reader.next_entry().await {
-                Ok(Some(child)) => child,
-                Ok(None) => break,
-                Err(error) if is_start => return Err(ToolError::Execution(error.to_string())),
+        for child in reader {
+            if cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            let child = match child {
+                Ok(child) => child,
+                Err(error) if depth == 1 => return Err(ToolError::Execution(error.to_string())),
                 Err(_) => break,
             };
             let name = child.file_name().to_string_lossy().into_owned();
             if !hidden && name.starts_with('.') {
                 continue;
             }
-            let Ok(file_type) = child.file_type().await else {
+            let Ok(kind) = self.kind(&name, &child) else {
                 continue;
             };
-            let path = child.path();
-            let kind = self.kind(&name, &path, file_type).await;
-            children.push((name, path, kind));
+            children.push((name, child.path(), kind));
         }
         children.sort_by(|a, b| b.0.cmp(&a.0));
         pending.extend(
@@ -199,6 +212,17 @@ impl Workspace {
             None
         }
     }
+}
+
+async fn blocking_search<T: Send + 'static>(
+    cancel: &CancellationToken,
+    search: impl FnOnce(&CancellationToken) -> Result<T, ToolError> + Send + 'static,
+) -> Result<T, ToolError> {
+    let stop = cancel.child_token();
+    let _guard = stop.clone().drop_guard();
+    tokio::task::spawn_blocking(move || search(&stop))
+        .await
+        .map_err(|error| ToolError::Execution(error.to_string()))?
 }
 
 fn optional_string(input: &Value, field: &str) -> Result<Option<String>, ToolError> {
@@ -390,7 +414,7 @@ impl Tool for FsGrep {
             description: "Searches UTF-8 text files in the workspace for a regular \
                           expression (Rust `regex` syntax) and returns \
                           `path:line: text` for each matching line. Binary and very \
-                          large files are skipped."
+                          large files are skipped. For a single value, set path to the named file. Long lines show an excerpt around the match."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -452,26 +476,55 @@ impl Tool for FsGrep {
             )));
         };
 
+        let workspace = workspace.clone();
+        blocking_search(&cx.cancel, move |cancel| {
+            workspace.grep(walk, regex, glob, cancel)
+        })
+        .await
+    }
+}
+
+impl Workspace {
+    fn grep(
+        &self,
+        walk: Walk,
+        regex: regex::Regex,
+        glob: Option<Glob>,
+        cancel: &CancellationToken,
+    ) -> Result<ToolOutput, ToolError> {
         let mut lines = Vec::new();
         let mut results_truncated = false;
         let (mut large, mut binary) = (0usize, 0usize);
+        let mut bytes = Vec::new();
         'files: for entry in &walk.entries {
+            if cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
             let Kind::File { len } = entry.kind else {
                 continue;
             };
             if glob.as_ref().is_some_and(|glob| !glob.matches(&entry.sub)) {
                 continue;
             }
-            if cx.cancel.is_cancelled() {
-                return Err(ToolError::Cancelled);
-            }
-            if len > workspace.max_bytes {
+            if len > self.max_bytes {
                 large += 1;
                 continue;
             }
-            let Ok(bytes) = tokio::fs::read(&entry.path).await else {
+            bytes.clear();
+            let Ok(file) = std::fs::File::open(&entry.path) else {
                 continue;
             };
+            if file
+                .take(self.max_bytes.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                continue;
+            }
+            if bytes.len() as u64 > self.max_bytes {
+                large += 1;
+                continue;
+            }
             let sniff = &bytes[..bytes.len().min(BINARY_SNIFF_BYTES)];
             let text = match std::str::from_utf8(&bytes) {
                 Ok(text) if !sniff.contains(&0) => text,
@@ -481,21 +534,22 @@ impl Tool for FsGrep {
                 }
             };
             for (index, line) in text.lines().enumerate() {
-                if regex.is_match(line) {
-                    if lines.len() == workspace.max_results {
+                if let Some(found) = regex.find(line) {
+                    if lines.len() == self.max_results {
                         results_truncated = true;
                         break 'files;
                     }
-                    lines.push(format!("{}:{}: {}", entry.rel, index + 1, clip(line)));
+                    let excerpt = rah_api::tools::text::search_excerpt(line, found.range());
+                    lines.push(format!("{}:{}: {excerpt}", entry.rel, index + 1));
                 }
             }
         }
         let mut notes: Vec<String> = Vec::new();
-        notes.extend(workspace.cut_note(walk.truncated, results_truncated));
+        notes.extend(self.cut_note(walk.truncated, results_truncated));
         if large > 0 {
             notes.push(format!(
                 "[skipped {large} file(s) over {} bytes]",
-                workspace.max_bytes
+                self.max_bytes
             ));
         }
         if binary > 0 {
@@ -503,14 +557,6 @@ impl Tool for FsGrep {
         }
         let note = (!notes.is_empty()).then(|| notes.join("\n"));
         Ok(finish(lines, "No matches.", note))
-    }
-}
-
-fn clip(line: &str) -> String {
-    let line = line.trim_end_matches('\r');
-    match line.char_indices().nth(MAX_LINE_CHARS) {
-        Some((cut, _)) => format!("{}…", &line[..cut]),
-        None => line.to_owned(),
     }
 }
 

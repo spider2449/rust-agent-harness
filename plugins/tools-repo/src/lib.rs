@@ -24,7 +24,9 @@
 mod discovery;
 mod git;
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow, collections::BTreeMap, num::NonZeroUsize, path::PathBuf, sync::Arc, time::Duration,
+};
 
 use rah_api::{
     Plugin, PluginError, PluginId, PluginManifest, Scope, async_trait,
@@ -42,8 +44,6 @@ use crate::{
 
 /// Longest accepted repository-relative path or search query, in bytes.
 pub const MAX_PATH_BYTES: usize = 1024;
-/// Longest line text returned by a text search.
-const MAX_LINE_CHARS: usize = 300;
 
 pub struct RepoToolsPlugin {
     manifest: PluginManifest,
@@ -279,12 +279,14 @@ impl Tool for RepoDiff {
             "repo.diff",
             "Shows the unstaged diff (worktree versus index), or with {\"staged\": true} the \
              staged diff (index versus HEAD). Optionally limited to one repository-relative \
-             `path`. Large diffs are truncated.",
+             `path`. Prefer a specific path for a single file. Use line ranges to inspect large diffs.",
             json!({
                 "type": "object",
                 "properties": {
                     "staged": { "type": "boolean" },
-                    "path": path_schema("Optional file or directory, relative to the repository, using `/`.")
+                    "path": path_schema("Optional file or directory, relative to the repository, using `/`."),
+                    "start_line": { "type": "integer", "minimum": 1, "description": "First line in the diff output (default 1)." },
+                    "line_count": { "type": "integer", "minimum": 1, "description": "Number of diff lines to read." }
                 },
                 "additionalProperties": false
             }),
@@ -298,6 +300,8 @@ impl Tool for RepoDiff {
             #[serde(default)]
             staged: bool,
             path: Option<String>,
+            start_line: Option<NonZeroUsize>,
+            line_count: Option<NonZeroUsize>,
         }
         let input: Input = parse(input)?;
         if let Some(path) = &input.path {
@@ -315,8 +319,11 @@ impl Tool for RepoDiff {
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         if text.is_empty() {
             text = "no differences".into();
-        } else if output.truncated {
-            text.push_str("\n[diff truncated]");
+        } else {
+            text = rah_api::tools::text::select_lines(text, input.start_line, input.line_count);
+            if output.truncated {
+                text.push_str("\n[diff truncated]");
+            }
         }
         Ok(ToolOutput {
             content: vec![ToolContent::Text(text)],
@@ -551,24 +558,32 @@ impl Tool for RepoSearch {
                 // Exit code 1 means no match.
                 let output = self.0.run_discovery(&args, &[0, 1], cx.cancel).await?;
                 let text = String::from_utf8_lossy(&output.stdout);
-                let mut lines: Vec<&str> = text.lines().collect();
-                if output.truncated {
-                    lines.pop();
-                }
-                let matches: Vec<Value> = lines
-                    .iter()
-                    .filter_map(|line| {
-                        let mut fields = line.splitn(3, '\0');
-                        let path = fields.next()?;
-                        let number: u64 = fields.next()?.parse().ok()?;
-                        let content: String = fields.next()?.chars().take(MAX_LINE_CHARS).collect();
-                        Some(json!({ "path": path, "line": number, "text": content }))
-                    })
-                    .collect();
-                let truncated = output.truncated || matches.len() > limit;
+                let complete = if output.truncated {
+                    text.rsplit_once('\n').map_or("", |(complete, _)| complete)
+                } else {
+                    &text
+                };
+                let mut matches = complete.lines().filter_map(|line| {
+                    let mut fields = line.splitn(3, '\0');
+                    let path = fields.next()?;
+                    let number: u64 = fields.next()?.parse().ok()?;
+                    let content = fields.next()?;
+                    let first = content.find(&input.query)?;
+                    let excerpt = rah_api::tools::text::search_excerpt(
+                        content,
+                        first..first + input.query.len(),
+                    );
+                    let mut hit = json!({ "path": path, "line": number, "text": excerpt });
+                    if matches!(excerpt, Cow::Owned(_)) {
+                        hit["text_truncated"] = json!(true);
+                    }
+                    Some(hit)
+                });
+                let retained: Vec<_> = matches.by_ref().take(limit).collect();
+                let truncated = output.truncated || matches.next().is_some();
                 Ok(json_output(json!({
                     "mode": "text",
-                    "matches": matches.into_iter().take(limit).collect::<Vec<_>>(),
+                    "matches": retained,
                     "truncated": truncated,
                 })))
             }

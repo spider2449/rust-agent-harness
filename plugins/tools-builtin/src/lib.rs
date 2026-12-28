@@ -11,6 +11,7 @@
 //! (default `.git`, `target`, `node_modules`) are listed but not searched.
 
 use std::{
+    num::NonZeroUsize,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -177,10 +178,14 @@ impl Tool for FsRead {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: ToolName::new("fs.read"),
-            description: "Reads a UTF-8 text file relative to the workspace root.".into(),
+            description: "Read a workspace UTF-8 file or a range of lines. For a requested reread, call this tool again in the current turn.".into(),
             input_schema: json!({
                 "type": "object",
-                "properties": { "path": { "type": "string" } },
+                "properties": {
+                    "path": { "type": "string" },
+                    "start_line": { "type": "integer", "minimum": 1, "description": "First line to read (default 1)." },
+                    "line_count": { "type": "integer", "minimum": 1, "description": "Number of lines to read (default through EOF)." }
+                },
                 "required": ["path"],
                 "additionalProperties": false
             }),
@@ -189,7 +194,16 @@ impl Tool for FsRead {
     }
 
     async fn call(&self, input: Value, _cx: ToolContext) -> Result<ToolOutput, ToolError> {
-        let requested = string_field(&input, "path")?;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Input {
+            path: String,
+            start_line: Option<NonZeroUsize>,
+            line_count: Option<NonZeroUsize>,
+        }
+        let input: Input = serde_json::from_value(input)
+            .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
+        let requested = input.path;
         let path = resolve(&self.root, &requested).await?;
         let metadata = tokio::fs::metadata(&path)
             .await
@@ -210,7 +224,11 @@ impl Tool for FsRead {
             .map_err(|error| ToolError::Execution(error.to_string()))?;
         let text = String::from_utf8(bytes)
             .map_err(|_| ToolError::Execution(format!("`{requested}` is not UTF-8 text")))?;
-        Ok(text_output(text))
+        Ok(text_output(rah_api::tools::text::select_lines(
+            text,
+            input.start_line,
+            input.line_count,
+        )))
     }
 }
 
@@ -293,6 +311,45 @@ mod tests {
             .await
             .unwrap();
         assert!(!output.is_error);
+    }
+
+    #[tokio::test]
+    async fn line_ranges_preserve_line_endings_and_read_the_current_file() {
+        let (_dir, tool) = workspace("ranges");
+        let path = tool.root.join("sub/a.txt");
+        let read = |args| tool.call(args, cx());
+        std::fs::write(&path, "a\r\n林\r\n\nz").unwrap();
+        for (args, expected) in [
+            (
+                json!({"path":"sub/a.txt","start_line":2,"line_count":2}),
+                "林\r\n\n",
+            ),
+            (json!({"path":"sub/a.txt","line_count":1}), "a\r\n"),
+            (json!({"path":"sub/a.txt","start_line":4}), "z"),
+            (json!({"path":"sub/a.txt","start_line":5}), ""),
+        ] {
+            assert_eq!(
+                read(args).await.unwrap().content,
+                vec![ToolContent::Text(expected.into())]
+            );
+        }
+        for args in [
+            json!({"path":"sub/a.txt","start_line":0}),
+            json!({"path":"sub/a.txt","line_count":0}),
+            json!({"path":"sub/a.txt","line_count":-1}),
+            json!({"path":"../secret.txt","line_count":1}),
+        ] {
+            assert!(matches!(read(args).await, Err(ToolError::InvalidInput(_))));
+        }
+        assert!(matches!(
+            read(json!({"path":"big.txt","line_count":1})).await,
+            Err(ToolError::Execution(_))
+        ));
+        std::fs::write(path, "new\nchanged").unwrap();
+        let result = read(json!({"path":"sub/a.txt","start_line":2}))
+            .await
+            .unwrap();
+        assert_eq!(result.content, vec![ToolContent::Text("changed".into())]);
     }
 
     #[tokio::test]

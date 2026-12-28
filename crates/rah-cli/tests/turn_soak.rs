@@ -260,6 +260,14 @@ async fn grouped_history_preserves_the_previous_request_between_cuts() {
 }
 
 #[tokio::test]
+async fn small_windows_group_short_tool_turns_with_the_default_step() {
+    let dir = TempDir::new("soak-prefix-small-default");
+    let mut distribution = isolated(&dir);
+    assert!(distribution.set_config("context-default", "max_items", json!(32)));
+    check_prefixes(&distribution, 14, &[(9, 4), (12, 7)]).await;
+}
+
+#[tokio::test]
 async fn default_history_changes_prefix_twice_in_64_short_tool_turns() {
     let dir = TempDir::new("soak-prefix-default");
     check_prefixes(&isolated(&dir), 64, &[(51, 11), (61, 21)]).await;

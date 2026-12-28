@@ -101,6 +101,10 @@ pub fn fallback(kind: &str) -> Help {
                 "Model preview size for each shell.exec stream or termination error, including the current turn (4096 bytes, minimum 512). Zero disables this preview. The session keeps the captured output.",
             ),
             (
+                "diff_output_bytes",
+                "Model preview size for repo.diff (8192 bytes, minimum 512). Zero disables previews. The session keeps the captured diff.",
+            ),
+            (
                 "memory_dir",
                 "Project memory directory, one file per workspace. The default global file is global.md in this directory.",
             ),

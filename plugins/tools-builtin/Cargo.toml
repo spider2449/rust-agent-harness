@@ -11,7 +11,7 @@ rah-protocol = { path = "../../crates/rah-protocol" }
 regex = "1"
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["fs"] }
+tokio = { workspace = true, features = ["fs", "rt"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["fs", "macros", "rt"] }

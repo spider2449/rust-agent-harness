@@ -187,6 +187,31 @@ async fn fs_grep_reports_matching_lines_and_skipped_files() {
 }
 
 #[tokio::test]
+async fn grep_centers_long_lines_on_the_actual_regex_match() {
+    let (_dir, mut workspace) = fixture("grep-excerpt", 500, 20_000);
+    Arc::get_mut(&mut workspace).unwrap().max_bytes = 8192;
+    let line = format!(
+        "{}LONG_PIN=VIOLET-951{}\r\n",
+        "葉".repeat(310),
+        "x".repeat(600)
+    );
+    write(&workspace.root, "long.txt", line.as_bytes());
+    let output = text(
+        &FsGrep(workspace),
+        json!({
+            "path":"long.txt","pattern":"long_pin=[a-z]+-[0-9]+","ignore_case":true
+        }),
+    )
+    .await;
+    assert!(
+        output.starts_with("long.txt:1: …") && output.ends_with('…'),
+        "{output}"
+    );
+    assert!(output.contains("LONG_PIN=VIOLET-951"));
+    assert!(output.chars().count() < 330);
+}
+
+#[tokio::test]
 async fn searches_say_when_a_limit_cut_them_short() {
     let (_dir, workspace) = fixture("limits", 1, 20_000);
     let grep = FsGrep(workspace.clone());

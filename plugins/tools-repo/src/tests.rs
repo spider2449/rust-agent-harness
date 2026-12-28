@@ -288,6 +288,63 @@ async fn list_shows_a_tree_up_to_depth_in_one_call() {
 }
 
 #[tokio::test]
+async fn diff_ranges_use_diff_line_numbers_and_validate_before_running_git() {
+    let repo = Repo::new("diff-range");
+    let (env, tools) = repo.tools(json!({}));
+    for args in [json!({"start_line":0}), json!({"line_count":-1})] {
+        assert!(matches!(
+            call(&tools, "repo.diff", args).await,
+            Err(ToolError::InvalidInput(_))
+        ));
+    }
+    assert_eq!(env.runs.load(Ordering::SeqCst), 0);
+    for staged in [true, false] {
+        let full = call(&tools, "repo.diff", json!({"staged":staged}))
+            .await
+            .unwrap();
+        let partial = call(
+            &tools,
+            "repo.diff",
+            json!({"staged":staged,"start_line":2,"line_count":3}),
+        )
+        .await
+        .unwrap();
+        let expected: String = full
+            .as_str()
+            .unwrap()
+            .split_inclusive('\n')
+            .skip(1)
+            .take(3)
+            .collect();
+        assert_eq!(partial, expected);
+    }
+}
+
+#[tokio::test]
+async fn search_marks_clipped_lines_independently_of_result_count() {
+    let repo = Repo::new("long-hit");
+    repo.write(
+        "src/lib.rs",
+        &format!("{}LONG_PIN=VIOLET-951\n", "樹".repeat(774)),
+    );
+    let (_, tools) = repo.tools(json!({}));
+    let result = call(
+        &tools,
+        "repo.search",
+        json!({"mode":"text","query":"LONG_PIN"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["truncated"], false);
+    let hit = &result["matches"][0];
+    assert_eq!(hit["line"], 1);
+    assert_eq!(hit["text_truncated"], true);
+    let text = hit["text"].as_str().unwrap();
+    assert!(text.starts_with('…') && text.ends_with("LONG_PIN=VIOLET-951"));
+    assert!(text.chars().count() <= 302);
+}
+
+#[tokio::test]
 async fn search_finds_paths_and_literal_text() {
     let repo = Repo::new("search");
     let (_, tools) = repo.tools(json!({}));

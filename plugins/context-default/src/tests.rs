@@ -303,7 +303,8 @@ fn stepped_windows_keep_large_results_and_the_last_complete_turn() {
         );
     }
     let stepped = shape_with_step(request(history.clone()), None, None, window, usize::MAX);
-    assert_eq!(&stepped.items[1..], &history[8..]);
+    // Two items already fell out. At most eight more can be omitted.
+    assert_eq!(&stepped.items[1..], &history[10..]);
     history[3] = assistant(&"x".repeat(120));
     let heavy = shape_with_step(
         request(history.clone()),
@@ -548,6 +549,43 @@ async fn with_context(config: Value, items: Vec<ContextItem>) -> Vec<ContextItem
         .unwrap();
     kernel.shutdown().await.unwrap();
     shaped.items
+}
+
+#[tokio::test]
+async fn diff_preview_preserves_both_ends_and_only_changes_matching_results() {
+    let large = format!(
+        "diff --git a/a b/a\n{}+final line\n",
+        "+中間\n".repeat(2000)
+    );
+    let items = vec![
+        user("inspect changes"),
+        ContextItem::ToolCall {
+            call_id: "d".into(),
+            name: ToolName::new("repo.diff"),
+            arguments: json!({}),
+        },
+        call("x"),
+        text_result("d", &large, false),
+        text_result("x", &large, false),
+        call("d"),
+        text_result("d", &large, false),
+    ];
+    let config = json!({"system":"","environment":false,"shell_output_bytes":0,"earlier_result_bytes":0,"diff_output_bytes":1024});
+    let shaped = with_context(config.clone(), items.clone()).await;
+    assert_eq!(shaped[..3], items[..3]);
+    assert_eq!(shaped[4..], items[4..]);
+    let ContextItem::ToolResult { output, .. } = &shaped[3] else {
+        panic!("missing diff")
+    };
+    let [ToolContent::Text(preview)] = output.content.as_slice() else {
+        panic!("missing preview")
+    };
+    assert!(preview.len() <= 1024);
+    assert!(preview.starts_with("diff --git") && preview.ends_with("+final line\n"));
+    assert!(preview.contains("diff bytes omitted") && preview.contains("start_line"));
+    assert_eq!(with_context(config, shaped.clone()).await, shaped);
+    let disabled = json!({"system":"","environment":false,"diff_output_bytes":0});
+    assert_eq!(with_context(disabled, items.clone()).await, items);
 }
 
 #[tokio::test]

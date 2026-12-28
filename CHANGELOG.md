@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Keep the first match visible in long `fs.grep` and `repo.search` lines.
+  Batch directory scans and file searches on blocking workers.
+- Read specific lines with `start_line` and `line_count` in `fs.read` and
+  `repo.diff`. Keep large diffs in the session and send the model an
+  8 KiB preview by default (`diff_output_bytes`).
+- Guide models to reread files when asked, focus searches on the requested
+  file and group independent reads. Reduce history cuts in small windows.
 - Give one-shot programs on Windows an empty stdin pipe. This prevents
   Python 3.14 from entering its interactive reader and flooding stderr with
   console errors when started without a script.

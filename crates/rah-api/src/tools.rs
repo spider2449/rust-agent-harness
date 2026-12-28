@@ -21,6 +21,8 @@ use crate::hooks::{
     ToolInputRepair, ToolRequestContext,
 };
 
+pub mod text;
+
 /// Service name tool providers declare in their manifest's `provides`.
 pub const TOOLS_SERVICE: &str = "tools";
 
