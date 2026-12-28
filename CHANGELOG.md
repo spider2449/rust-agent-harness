@@ -2,11 +2,18 @@
 
 ## Unreleased
 
+- Give one-shot programs on Windows an empty stdin pipe. This prevents
+  Python 3.14 from entering its interactive reader and flooding stderr with
+  console errors when started without a script.
+- Preview large `shell.exec` logs in model requests from the first call.
+  `context-default` keeps the start and end of each stream or termination
+  error within `shell_output_bytes` (4096). Zero disables previews. The
+  sandbox output limit and saved session stay unchanged.
 - Shorten large tool output from before the previous turn to
   `earlier_result_bytes` (1000) in `context-default` once that saves 40,000
-  bytes. Grouping keeps the prompt prefix reusable between cuts. The current
-  and previous turns, loaded skills and the saved session stay complete. Set
-  it to `0` for the previous behavior.
+  bytes. Grouping keeps the prompt prefix reusable between cuts. This rule
+  skips the current and previous turns and loaded skills. Set it to `0`
+  to disable it.
 - Rework the Web and Desktop layout: the header now holds the session title
   and actions, tool records and record buttons are more compact, and the
   message box is a single surface. The open file fills the space of a folded

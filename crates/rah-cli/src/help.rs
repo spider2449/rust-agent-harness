@@ -94,7 +94,11 @@ pub fn fallback(kind: &str) -> Help {
             ),
             (
                 "earlier_result_bytes",
-                "Shorten each tool result from before the previous turn to this size (1000), once that saves 40,000 bytes. The current and previous turns, loaded skills and the saved session stay complete. Zero keeps full results.",
+                "Shorten older tool results to this size (1000) once that saves 40,000 bytes. Skips the current and previous turns and loaded skills. Zero disables this rule.",
+            ),
+            (
+                "shell_output_bytes",
+                "Model preview size for each shell.exec stream or termination error, including the current turn (4096 bytes, minimum 512). Zero disables this preview. The session keeps the captured output.",
             ),
             (
                 "memory_dir",

@@ -94,6 +94,7 @@ fn tool_advertises_installed_and_allowed_bundled_programs() {
 async fn passes_a_validated_spec_and_reports_the_exit_code() {
     let env = FakeEnv::new(exited(0));
     let shell = tool(&env, json!({ "max_output_bytes": 100 }));
+    assert!(shell.definition().description.contains("exceeds 100 bytes"));
     let output = shell
         .call(
             json!({ "program": "git", "args": ["status", "--short"], "cwd": "sub", "timeout_ms": 500 }),

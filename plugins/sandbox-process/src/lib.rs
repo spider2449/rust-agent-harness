@@ -8,7 +8,7 @@
 //! - a fixed program and argument vector, never a shell string;
 //! - a working directory inside the configured root;
 //! - a cleared environment, refilled only from `inherit_env` and the spec;
-//! - null stdin, bounded stdout and stderr, and a timeout capped by
+//! - empty stdin, bounded stdout and stderr, and a timeout capped by
 //!   `max_timeout_ms`;
 //! - termination of the process tree (a Job Object on Windows, a process
 //!   group on Unix) on timeout, output overflow, cancellation, unmount of
@@ -55,13 +55,6 @@ use tokio::process::Command;
 
 use os::Confinement;
 use process::Process;
-
-/// What a started program reads as standard input.
-#[derive(Clone, Copy)]
-enum Stdin {
-    Null,
-    Piped,
-}
 
 /// Variables copied from the RAH process environment by default. The home
 /// directory variables let programs find the user's own configuration (Git
@@ -271,7 +264,7 @@ impl ProcessEnv {
         args: &[String],
         cwd: PathBuf,
         env: &BTreeMap<String, String>,
-        stdin: Stdin,
+        stdin: Stdio,
     ) -> Result<Process, ExecError> {
         let failed = |error: std::io::Error| ExecError::Spawn {
             program: program.to_owned(),
@@ -280,15 +273,12 @@ impl ProcessEnv {
         #[cfg(windows)]
         if let Some(confinement) = &self.confinement {
             return confinement
-                .spawn(program, args, &cwd, &self.base_env, env, stdin)
+                .spawn(program, args, &cwd, &self.base_env, env)
                 .await
                 .map_err(failed);
         }
         let mut command = self.command(program, args, cwd, env);
-        command.stdin(match stdin {
-            Stdin::Null => Stdio::null(),
-            Stdin::Piped => Stdio::piped(),
-        });
+        command.stdin(stdin);
         command.spawn().map(Process::from_tokio).map_err(failed)
     }
 
@@ -356,9 +346,19 @@ impl ExecEnv for ProcessEnv {
         if cancel.is_cancelled() || self.stop.is_cancelled() {
             return Err(ExecError::InvalidSpec("cancelled before start".into()));
         }
-        let child = self
-            .start(&spec.program, &spec.args, cwd, &spec.env, Stdin::Null)
+        // The Windows C runtime treats NUL as a terminal. Python can enter
+        // its interactive reader and repeatedly fail to query the console.
+        // Both Windows launchers use a pipe. Close the writer for immediate
+        // EOF on run, keeping it open only for long-running spawn callers.
+        let stdin = if cfg!(windows) {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        };
+        let mut child = self
+            .start(&spec.program, &spec.args, cwd, &spec.env, stdin)
             .await?;
+        drop(child.stdin.take());
         supervise::supervise(child, &spec, &cancel, &self.stop).await
     }
 
@@ -381,7 +381,7 @@ impl ExecEnv for ProcessEnv {
             ));
         }
         let child = self
-            .start(&spec.program, &spec.args, cwd, &spec.env, Stdin::Piped)
+            .start(&spec.program, &spec.args, cwd, &spec.env, Stdio::piped())
             .await?;
         spawn::start(child, spec.stderr_bytes, spawner, self.stop.child_token())
     }

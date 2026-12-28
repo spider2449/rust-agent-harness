@@ -524,6 +524,117 @@ fn text_result(id: &str, text: &str, is_error: bool) -> ContextItem {
     }
 }
 
+fn shell_call(id: &str) -> ContextItem {
+    ContextItem::ToolCall {
+        call_id: id.into(),
+        name: ToolName::new(SHELL_TOOL),
+        arguments: json!({"program": "python", "args": ["task.py"]}),
+    }
+}
+
+async fn with_context(config: Value, items: Vec<ContextItem>) -> Vec<ContextItem> {
+    let kernel = Kernel::new();
+    kernel
+        .mount(
+            Arc::new(ContextPlugin::new("context")),
+            MountOptions::with_config(config),
+        )
+        .await
+        .unwrap();
+    let shaped = kernel
+        .handle()
+        .waterfall::<ModelBeforeRequest>(request(items))
+        .await
+        .unwrap();
+    kernel.shutdown().await.unwrap();
+    shaped.items
+}
+
+#[tokio::test]
+async fn verbose_shell_streams_are_bounded_on_the_first_request_and_followups() {
+    let result = ContextItem::ToolResult {
+        call_id: "1".into(),
+        output: ToolOutput {
+            content: vec![ToolContent::Json(json!({
+                "stdout": format!("start\n{}\nfinish", "漢".repeat(20_000)),
+                "stderr": format!("warning{}failure", "\0".repeat(3_000)),
+                "exit_code": 7,
+            }))],
+            is_error: true,
+        },
+    };
+    let mut items = vec![user("run"), shell_call("1"), result.clone()];
+    let config = json!({"system": "", "environment": false, "earlier_result_bytes": 0});
+    let shaped = with_context(config.clone(), items.clone()).await;
+    assert_eq!(shaped[..2], items[..2]);
+    let ContextItem::ToolResult { output, call_id } = &shaped[2] else {
+        panic!("missing shell result");
+    };
+    assert_eq!(call_id, "1");
+    assert!(output.is_error);
+    let [ToolContent::Json(value)] = output.content.as_slice() else {
+        panic!("lost structured shell result");
+    };
+    assert_eq!(value["exit_code"], 7);
+    for (field, first, last) in [
+        ("stdout", "start", "finish"),
+        ("stderr", "warning", "failure"),
+    ] {
+        let stream = value[field].as_str().unwrap();
+        assert!(stream.starts_with(first) && stream.ends_with(last));
+        assert!(stream.contains("omitted"));
+        assert!(json_bytes(stream).unwrap() <= 4096);
+    }
+    items.extend([
+        user("next"),
+        call("1"),
+        result,
+        shell_call("2"),
+        text_result("2", "ok", false),
+    ]);
+    let next = with_context(config, items.clone()).await;
+    assert_eq!(next[..3], shaped);
+    assert_eq!(next[3..], items[3..]);
+    let disabled = json!({"system": "", "environment": false, "shell_output_bytes": 0});
+    assert_eq!(with_context(disabled, items.clone()).await, items);
+}
+
+#[tokio::test]
+async fn shell_errors_keep_both_the_uncertainty_warning_and_the_termination_reason() {
+    let error = ToolOutput {
+        content: vec![ToolContent::Text(format!(
+            "execution failed: the process was terminated (output limit exceeded). Partial output: {}end",
+            "ｘ".repeat(20_000)
+        ))],
+        is_error: true,
+    };
+    let original = rah_api::session::model_tool_output(&error, rah_protocol::ToolEffect::Uncertain);
+    let items = vec![
+        user("run"),
+        call("other"),
+        shell_call("py"),
+        text_result("other", "same batch", false),
+        ContextItem::ToolResult {
+            call_id: "py".into(),
+            output: original.clone(),
+        },
+    ];
+    let config = json!({"system": "", "environment": false, "shell_output_bytes": 1024});
+    let shaped = with_context(config, items.clone()).await;
+    assert_eq!(shaped[..4], items[..4]);
+    let ContextItem::ToolResult { output, .. } = &shaped[4] else {
+        panic!("missing result");
+    };
+    assert!(output.is_error);
+    assert_eq!(output.content[0], original.content[0]);
+    let ToolContent::Text(text) = &output.content[1] else {
+        panic!("missing termination message");
+    };
+    assert!(text.len() <= 1024);
+    assert!(text.contains("output limit exceeded") && text.contains("omitted"));
+    assert!(text.ends_with("end"));
+}
+
 #[test]
 fn only_large_results_before_the_previous_turn_are_shortened() {
     let large = "\u{6f22}".repeat(1_000);

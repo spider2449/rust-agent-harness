@@ -125,7 +125,8 @@ there is no filesystem or network isolation. It guarantees:
   directory so programs such as Git find the user's own configuration;
   credentials and other variables are not passed), any names in
   `inherit_env_extra`, and the caller's spec;
-- null stdin, per-stream output limits and a timeout capped by the plugin;
+- empty stdin (a pipe with its writer closed on Windows), per-stream
+  output limits and a timeout capped by the plugin;
 - termination of the process tree (a kill-on-close Job Object on Windows, a
   process group on Unix) on timeout, output overflow, cancellation, unmount
   of the plugin or a dropped call. Descendants still holding the output pipes

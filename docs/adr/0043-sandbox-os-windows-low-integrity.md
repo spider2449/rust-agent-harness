@@ -77,13 +77,19 @@ process with another token, and its process-attribute support
    the program suspended, attached to a pseudo console. Only its three
    standard handles are inherited (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`). The
    handles are named pipes (one instance, created first, remote clients
-   rejected) served through tokio, and `NUL` as stdin for `run`. The program
+   rejected) served through tokio. The program
    joins the kill-on-close Job Object before it is resumed, so unlike
    `sandbox-process` no descendant can escape before the assignment. The
    exit is observed with a thread-pool wait (`RegisterWaitForSingleObject`).
    Supervision (timeout, output limits, cancellation, unmount, orphaned
    descendants) is the code `sandbox-process` uses, now over a small process
    abstraction that both kinds of child implement.
+
+   *(Amended 2026-12-28.)* For `run`, both Windows launchers close the
+   stdin pipe's writer as soon as the child starts. Reads still return EOF.
+   With the former `NUL` handle, the bundled Python 3.14 reported a terminal
+   and repeatedly failed while querying the console when given no script.
+   `spawn` keeps the writer for the caller as before.
 
    *(Amended 2026-10-15.)* The console is a pseudo console that the plugin
    creates for each program (`CreatePseudoConsole`,

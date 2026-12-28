@@ -389,6 +389,13 @@ one program with an argument vector (no shell syntax), with a timeout,
 bounded output and process-tree termination. `features = ["shell=git,cargo"]`
 limits the programs; `remove = ["tools-shell"]` turns it off.
 
+The `tools-shell` setting `max_output_bytes` defaults to 65,536 bytes per
+stream. Exceeding it on either stdout or stderr stops the program and records
+its effects as uncertain. For verbose Python scripts, print a summary or
+write detailed logs to a workspace file. Check what the program already
+did before trying again. The [model preview](#history-window) has a separate
+limit and does not change when the program stops.
+
 Commands you always approve can be listed in the policy (ADR 0050). A rule
 matches the program and arguments exactly; a last `"*"` accepts any further
 arguments, so prefer exact rules:
@@ -559,15 +566,22 @@ date and how `shell.exec` runs programs
 estimated bytes) of recent history. It always keeps the current turn, even
 when that turn alone exceeds a limit. The complete session stays on disk.
 
-Tool results from before the previous turn are shortened to `earlier_result_bytes`
-(1,000) each: whole lines from the start and the end, with a note of how much
-was omitted between them. Changing old
+For `shell.exec`, `context-default` limits each stdout and stderr preview to
+`shell_output_bytes` (4,096 bytes each, including JSON escaping), starting
+with the first model request after the call. A termination error with partial
+output gets one text preview. RAH keeps the beginning and end, marks the
+omitted bytes and preserves the exit code or termination warning. Positive
+values below 512 use 512 bytes. Set `shell_output_bytes = 0` to disable these
+previews. The session retains the output captured by the sandbox.
+
+Tool results from before the previous turn are also shortened to
+`earlier_result_bytes` (1,000) each, keeping whole lines from the start
+and the end with a note of how much was omitted between them. Changing old
 context makes the provider process everything after it again, so RAH waits
-until this removes at least 40,000 bytes and then shortens whole turns together. User and
-assistant messages, tool arguments, loaded skills and everything in the
-current and previous turns are sent as they are, subject to the limits above. This happens
-before `context-compact` measures the history, so large old results no longer
-trigger a summary on their own. Set it to `0` to send earlier results in full.
+until this removes at least 40,000 bytes and then shortens whole turns together.
+This rule skips user and assistant messages, tool arguments, loaded skills
+and the current and previous turns. Set `earlier_result_bytes = 0` to disable
+it. Both rules run before `context-compact` measures the history.
 
 Once history needs trimming, `window_step_items` (default 40) groups the
 oldest items so consecutive requests can reuse the same beginning. For

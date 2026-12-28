@@ -77,6 +77,46 @@ fn helper_sleep() {
     std::thread::sleep(Duration::from_secs(30));
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "helper program"]
+fn helper_stdin() {
+    use std::{io::Read, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+
+    let mut input = std::io::stdin();
+    // NUL also reads as EOF, but the Windows C runtime treats it as a tty.
+    // SAFETY: stdin owns its handle throughout the query.
+    let kind = unsafe { GetFileType(input.as_raw_handle()) };
+    assert_eq!(kind, FILE_TYPE_PIPE);
+    assert_eq!(input.read(&mut [0]).unwrap(), 0);
+}
+
+#[cfg(windows)]
+async fn check_empty_stdin(sandbox: &dyn ExecEnv) {
+    let output = sandbox
+        .run(
+            helper("helper_stdin", Duration::from_secs(10)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.termination, None);
+    assert_eq!(
+        output.exit_code,
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn run_has_noninteractive_stdin() {
+    let dir = TempDir::new("stdin");
+    check_empty_stdin(&env(&dir)).await;
+}
+
 #[test]
 #[ignore = "helper program"]
 fn helper_flood() {
@@ -876,6 +916,13 @@ mod os {
         use tokio::io::AsyncWriteExt;
 
         use super::*;
+
+        #[tokio::test]
+        async fn run_has_noninteractive_stdin() {
+            let dir = TempDir::new("os-stdin");
+            let (_kernel, sandbox) = mounted(base(&dir)).await;
+            check_empty_stdin(sandbox.as_ref()).await;
+        }
 
         #[tokio::test]
         async fn the_network_must_be_acknowledged() {

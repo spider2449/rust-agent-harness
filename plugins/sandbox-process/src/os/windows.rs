@@ -92,7 +92,7 @@ use windows_sys::Win32::{
 
 use super::{create_temp_dir, resolve};
 use crate::{
-    ProcessEnv, Stdin, canonical_root, inherited_env, max_timeout,
+    ProcessEnv, canonical_root, inherited_env, max_timeout,
     process::{Process, Reader, Writer},
 };
 
@@ -475,7 +475,6 @@ impl Confinement {
         cwd: &Path,
         base_env: &BTreeMap<OsString, OsString>,
         env: &BTreeMap<String, String>,
-        stdin: Stdin,
     ) -> io::Result<Process> {
         let env = merged_env(base_env, env);
         let path = env
@@ -489,13 +488,7 @@ impl Confinement {
 
         let (stdout, stdout_child) = self.pipe(true).await?;
         let (stderr, stderr_child) = self.pipe(true).await?;
-        let (stdin, stdin_child) = match stdin {
-            Stdin::Null => (None, open_null()?),
-            Stdin::Piped => {
-                let (server, child) = self.pipe(false).await?;
-                (Some(Box::new(server) as Writer), child)
-            }
-        };
+        let (stdin, stdin_child) = self.pipe(false).await?;
         let handles = [
             stdin_child.as_raw_handle(),
             stdout_child.as_raw_handle(),
@@ -514,7 +507,7 @@ impl Confinement {
         drop((stdin_child, stdout_child, stderr_child));
         Ok(Process::native(
             child,
-            stdin,
+            Some(Box::new(stdin) as Writer),
             Box::new(PipeReader(stdout)) as Reader,
             Box::new(PipeReader(stderr)) as Reader,
         ))
@@ -879,15 +872,6 @@ fn append_arg(line: &mut Vec<u16>, arg: &str) {
         line.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes));
         line.push(u16::from(b'"'));
     }
-}
-
-fn open_null() -> io::Result<OwnedHandle> {
-    open(
-        OsStr::new("NUL"),
-        GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        true,
-    )
 }
 
 fn open(name: &OsStr, access: u32, share: u32, inheritable: bool) -> io::Result<OwnedHandle> {

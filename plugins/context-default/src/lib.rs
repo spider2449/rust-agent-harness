@@ -22,8 +22,10 @@
 //! - `earlier_result_bytes`: Tool results from before the previous turn are
 //!   shortened to this size, in groups of at least 40,000 bytes to keep the
 //!   prompt prefix stable, before compaction measures the history. The
-//!   current and previous turns and loaded skills stay whole, as does the
-//!   session log. Zero disables it.
+//!   current and previous turns and loaded skills are exempt from this rule.
+//! - `shell_output_bytes`: Preview each large `shell.exec` stream or error
+//!   even in the current turn (4096 bytes). Both limits apply only to model
+//!   requests and can be disabled independently by setting them to zero.
 //! - Large paginated results retain a bounded prefix of their items, with
 //!   newer pages given priority. The session log keeps the complete pages.
 //! - After a context overflow, a smaller history window and shorter tool
@@ -75,9 +77,10 @@ const DEFAULT_MAX_ITEMS: usize = 200;
 const DEFAULT_WINDOW_STEP: usize = 40;
 const DEFAULT_MAX_CHARS: usize = 200_000;
 const DEFAULT_EARLIER_RESULT_BYTES: usize = 1_000;
+const DEFAULT_SHELL_OUTPUT_BYTES: usize = 4096;
 // After hooks that read saved results (todo 25, continuation 24, selection 12),
 // before compaction (10) measures and summarizes the history.
-const EARLIER_RESULTS_PRIORITY: i32 = 11;
+const RESULT_PREVIEW_PRIORITY: i32 = 11;
 /// Shorten earlier results only when this many bytes go at once.
 const EARLIER_RESULTS_STEP: usize = 40_000;
 const EARLIER_RESULT: &str = "bytes of earlier tool output omitted here. If they are needed, look them up again with a read-only tool. Do not repeat an action to see its output.]";
@@ -135,6 +138,7 @@ pub struct ContextConfig {
     pub window_step_items: Option<usize>,
     pub max_chars: Option<usize>,
     pub earlier_result_bytes: Option<usize>,
+    pub shell_output_bytes: Option<usize>,
     pub memory_file: Option<PathBuf>,
     pub memory_dir: Option<PathBuf>,
     pub max_memory_bytes: Option<u64>,
@@ -205,17 +209,25 @@ impl Plugin for ContextPlugin {
         let earlier_result_bytes = config
             .earlier_result_bytes
             .unwrap_or(DEFAULT_EARLIER_RESULT_BYTES);
-        if earlier_result_bytes > 0 {
+        let shell_output_bytes = config
+            .shell_output_bytes
+            .unwrap_or(DEFAULT_SHELL_OUTPUT_BYTES);
+        if earlier_result_bytes > 0 || shell_output_bytes > 0 {
             scope.hook_waterfall::<ModelBeforeRequest, _, _>(
-                EARLIER_RESULTS_PRIORITY,
+                RESULT_PREVIEW_PRIORITY,
                 move |mut request| {
-                    remove_repeated_tool_json(&mut request.items);
-                    earlier_images_as_text(&mut request.items);
-                    shorten_earlier_results(
-                        &mut request.items,
-                        earlier_result_bytes,
-                        EARLIER_RESULTS_STEP,
-                    );
+                    if shell_output_bytes > 0 {
+                        preview_shell_output(&mut request.items, shell_output_bytes);
+                    }
+                    if earlier_result_bytes > 0 {
+                        remove_repeated_tool_json(&mut request.items);
+                        earlier_images_as_text(&mut request.items);
+                        shorten_earlier_results(
+                            &mut request.items,
+                            earlier_result_bytes,
+                            EARLIER_RESULTS_STEP,
+                        );
+                    }
                     std::future::ready(request)
                 },
             );
@@ -393,6 +405,64 @@ fn earlier_images_as_text(history: &mut [ContextItem]) {
     }
 }
 
+/// Match by ID because a batch can list several calls before their results.
+/// Keep exit codes, error flags and the separate uncertain-effect warning.
+fn preview_shell_output(items: &mut [ContextItem], limit: usize) {
+    let mut pending = HashSet::new();
+    for item in items {
+        match item {
+            ContextItem::ToolCall { call_id, name, .. } if name.as_str() == SHELL_TOOL => {
+                pending.insert(call_id.as_str());
+            }
+            ContextItem::ToolResult { call_id, output } if pending.remove(call_id.as_str()) => {
+                for content in &mut output.content {
+                    match content {
+                        ToolContent::Json(value) => {
+                            for stream in ["stdout", "stderr"] {
+                                if let Some(Value::String(text)) = value.get_mut(stream) {
+                                    preview_stream(text, limit, true);
+                                }
+                            }
+                        }
+                        // Termination errors include partial output as text.
+                        ToolContent::Text(text) => preview_stream(text, limit, false),
+                        ToolContent::Image(_) => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn preview_stream(text: &mut String, limit: usize, json: bool) {
+    // Even very small settings must leave room for the reason and warning.
+    let limit = limit.max(512);
+    let size = |s: &str| {
+        if json {
+            json_bytes(s).unwrap_or(usize::MAX)
+        } else {
+            s.len()
+        }
+    };
+    if text.len() <= limit && size(text) <= limit {
+        return;
+    }
+    // Escaped control characters can take six times as much space in the
+    // model's JSON. Measure only bounded slices and shrink until they fit.
+    let mut half = (limit - 64) / 2;
+    loop {
+        let (head, tail) = preview_ends(text, half.min(text.len() / 2));
+        let omitted = text.len() - head.len() - tail.len();
+        let preview = format!("{head}\n[{omitted} bytes of shell output omitted]\n{tail}");
+        if half == 0 || size(&preview) <= limit {
+            *text = preview;
+            return;
+        }
+        half /= 2;
+    }
+}
+
 /// Keep a short preview of large tool results from before the previous turn,
 /// which follow-up questions refer to. Changing an old item makes providers
 /// process everything after it again, so results are shortened in groups of
@@ -455,7 +525,14 @@ fn preview_tool_result(output: &mut ToolOutput, max_bytes: usize) {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let half = max_bytes / 2;
+    let (head, tail) = preview_ends(&text, max_bytes / 2);
+    let omitted = text.len() - head.len() - tail.len();
+    output.content = vec![ToolContent::Text(format!(
+        "{head}\n[{omitted} {EARLIER_RESULT}\n{tail}"
+    ))];
+}
+
+fn preview_ends(text: &str, half: usize) -> (&str, &str) {
     let head = &text[..text.floor_char_boundary(half)];
     let head = head.rfind('\n').map_or(head, |end| &head[..end]);
     let tail = &text[text.ceil_char_boundary(text.len().saturating_sub(half))..];
@@ -463,10 +540,7 @@ fn preview_tool_result(output: &mut ToolOutput, max_bytes: usize) {
         Some(end) => &tail[end + 1..],
         None => tail,
     };
-    let omitted = text.len() - head.len() - tail.len();
-    output.content = vec![ToolContent::Text(format!(
-        "{head}\n[{omitted} {EARLIER_RESULT}\n{tail}"
-    ))];
+    (head, tail)
 }
 
 /// Some tools return a JSON value alongside an equivalent text representation.
@@ -739,6 +813,7 @@ impl ContextPlugin {
   "window_step_items": 40,
   "max_chars": 200000,
   "earlier_result_bytes": 1000,
+  "shell_output_bytes": 4096,
   "tool_catalog_bytes": 24000,
   "tool_preload": {},
   "memory_dir": "memory",

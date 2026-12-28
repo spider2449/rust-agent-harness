@@ -11,7 +11,8 @@
 //! - `allow_programs`: when set, only these exact program strings may run.
 //! - `default_timeout_ms` (30 s) and `max_timeout_ms` (5 min): the model may
 //!   choose a timeout up to the maximum, which must also fit the sandbox's.
-//! - `max_output_bytes`: retained bytes per stream (64 KiB).
+//! - `max_output_bytes`: exceeding this many bytes on either stream stops
+//!   the program (64 KiB by default).
 //!
 //! Effects: a program that exits on its own reports `completed` (a non-zero
 //! exit code is an error result). A program the sandbox had to terminate
@@ -141,7 +142,9 @@ impl ShellExec {
              stdout and stderr. Use it whenever the user asks to run a command, for \
              example `git pull` as {{\"program\": \"git\", \"args\": [\"pull\"]}}. \
              {programs}{runtime_hint}There is no shell: pipes, redirection, globbing and `&&` are not \
-             interpreted, so run one program per call.",
+             interpreted, so run one program per call. The program stops if stdout or stderr \
+             exceeds {limit} bytes. Summarize verbose logs in the program.",
+            limit = self.max_output_bytes,
             runtime_hint = self.runtime_hint
         )
     }
@@ -335,7 +338,7 @@ impl ShellToolsPlugin {
         ),
         (
             "max_output_bytes",
-            "Bytes kept from each of stdout and stderr (default 65536).",
+            "Stop the program if stdout or stderr exceeds this many bytes (default 65536).",
         ),
     ];
 }
