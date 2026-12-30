@@ -4029,15 +4029,20 @@ async fn settings_change_the_model_assistant_tools_and_loop_in_the_browser() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_context_limit_is_visible_before_the_first_turn() {
-    check_context_limit_before_the_first_turn("llamacpp", "endpoint").await;
+    check_context_limit_before_the_first_turn("llamacpp", None).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn compatible_model_context_limit_is_visible_before_the_first_turn() {
-    check_context_limit_before_the_first_turn("openai-compatible", "base_url").await;
+    check_context_limit_before_the_first_turn("openai-compatible", Some("llamacpp")).await;
 }
 
-async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &str) {
+#[tokio::test(flavor = "multi_thread")]
+async fn basalt_context_limit_is_visible_before_the_first_turn() {
+    check_context_limit_before_the_first_turn("openai-compatible", None).await;
+}
+
+async fn check_context_limit_before_the_first_turn(model: &str, chat_provider: Option<&str>) {
     let Some(program) = std::env::var_os("RAH_TEST_BROWSER") else {
         eprintln!("skipped: set RAH_TEST_BROWSER to a Chromium-based browser to run this test");
         return;
@@ -4046,7 +4051,8 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let mut fixture = tokio::task::JoinSet::new();
-    let compatible = endpoint_key == "base_url";
+    let compatible = model == "openai-compatible";
+    let basalt = compatible && chat_provider.is_none();
     let runtime_capacity = Arc::new(AtomicU32::new(32_768));
     let reported_capacity = runtime_capacity.clone();
     fixture.spawn(async move {
@@ -4056,6 +4062,10 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
             socket.read_line(&mut request).await.unwrap();
             let body = match request.split_whitespace().nth(1) {
                 Some("/health") => r#"{"status":"ok"}"#.to_owned(),
+                Some("/v1/models") if basalt => json!({"data":[
+                    {"id":"idle","owned_by":"basalt","status":{"value":"unloaded"},"meta":{"n_ctx":131072}},
+                    {"id":"fixture","owned_by":"basalt","status":{"value":"loaded"},"context_length":reported_capacity.load(Ordering::Relaxed)}
+                ]}).to_string(),
                 Some("/v1/models") if compatible => json!({"data":[
                     {"id":"on-disk","owned_by":"llamacpp","status":{"value":"unloaded"},"context_length":131072},
                     {"id":"fixture","owned_by":"llamacpp","status":{"value":"loaded"}}
@@ -4080,15 +4090,14 @@ async fn check_context_limit_before_the_first_turn(model: &str, endpoint_key: &s
             socket.write_all(response.as_bytes()).await.unwrap();
         }
     });
-    let endpoint = if compatible {
-        format!("{endpoint}/v1")
-    } else {
-        endpoint
-    };
     let web = start_with("web-browser-context-limit", |distribution, _| {
-        let mut options = json!({(endpoint_key): endpoint});
-        if compatible {
-            options["provider"] = json!("llamacpp");
+        let mut options = if compatible {
+            json!({"base_url": format!("{endpoint}/v1")})
+        } else {
+            json!({"endpoint": endpoint})
+        };
+        if let Some(provider) = chat_provider {
+            options["provider"] = json!(provider);
         }
         distribution
             .set_model(model, options.as_object().unwrap())

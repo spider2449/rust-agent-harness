@@ -132,6 +132,14 @@ Chat Completions also uses the capacity and the affected request's token counts
 to distinguish context exhaustion during generation from a reply that reached
 `max_tokens`.
 
+For Basalt, choose **OpenAI-compatible → Other server** and enter the API
+base URL ending in `/v1`. Leave **Context window (tokens)** blank. RAH reads
+`meta.n_ctx` or `context_length` from the selected entry in `/v1/models`.
+The local `llamacpp` Responses provider also supports this discovery.
+If Basalt lists several models, RAH can select the only loaded model that
+isn't parked in RAM. If several qualify, enter the desired model ID in
+**Model**. The `/api-monitor` page lists requests and isn't an API base URL.
+
 ### `permissions`
 
 Every tool declares a permission level, and the `policy-authority` plugin

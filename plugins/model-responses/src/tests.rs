@@ -462,6 +462,46 @@ async fn llamacpp_reports_the_selected_models_runtime_context_capacity() {
 }
 
 #[tokio::test]
+async fn basalt_status_and_responses_use_the_same_loaded_model_and_limit() {
+    let health = json!({"status":"ok", "service":"basalt", "model":"idle", "max_context":131072});
+    let catalog = json!({"data":[
+        {"id":"idle", "owned_by":"basalt", "status":{"value":"unloaded"}, "meta":{"n_ctx":131072}},
+        {"id":"parked", "owned_by":"basalt", "status":{"value":"loaded"}, "parked_mib":8000, "context_length":8192},
+        {"id":"active", "owned_by":"basalt", "status":{"value":"loaded"}, "context_length":32768}
+    ]});
+    let server = Server::new(vec![
+        Reply::Json(200, health.clone()),
+        Reply::Json(200, catalog),
+        Reply::Sse(frames(&text_events("hi"))),
+        Reply::Json(200, health),
+        Reply::Json(200, json!({"data":[
+            {"id":"idle", "owned_by":"basalt", "status":{"value":"loaded"}, "meta":{"n_ctx":0}},
+            {"id":"active", "owned_by":"basalt", "status":{"value":"unloaded"}, "context_length":32768}
+        ]})),
+        Reply::Sse(frames(&text_events("again"))),
+    ])
+    .await;
+    let model =
+        ResponsesModel::llamacpp(server.origin.clone(), String::new(), LlamaConfig::default())
+            .unwrap();
+    let status = model.status(CancellationToken::new()).await;
+    assert_eq!(status.health, ModelHealth::Reachable);
+    assert_eq!(status.detected_context_window_tokens, Some(32768));
+    let events = collect(&model, request(user("hi"))).await.unwrap();
+    assert!(events.iter().any(|event| matches!(
+        event, ModelEvent::Usage { usage } if usage.context_window_tokens == Some(32768)
+    )));
+    assert_eq!(server.requests()[2].1["model"], "active");
+    let status = model.status(CancellationToken::new()).await;
+    assert_eq!(status.detected_context_window_tokens, Some(131072));
+    let events = collect(&model, request(user("again"))).await.unwrap();
+    assert!(events.iter().any(|event| matches!(
+        event, ModelEvent::Usage { usage } if usage.context_window_tokens == Some(131072)
+    )));
+    assert_eq!(server.requests()[5].1["model"], "idle");
+}
+
+#[tokio::test]
 async fn a_configured_llama_capacity_overrides_discovery_even_without_usage_counts() {
     for discovered in [Some(8192), None] {
         let server = Server::new(vec![

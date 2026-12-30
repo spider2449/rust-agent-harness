@@ -38,10 +38,27 @@ enum Flavor {
 #[derive(Clone)]
 struct Served {
     id: String,
+    /// Basalt lists inactive models too. Other servers omit this distinction.
+    basalt_active: Option<bool>,
     /// Whether `/v1/models` lists image input for it.
     images: bool,
     context_window_tokens: Option<u64>,
     checked_props: bool,
+}
+
+fn selected_index(served: &[Served], model: Option<&str>) -> Option<usize> {
+    if let Some(id) = model {
+        return served.iter().position(|entry| entry.id == id);
+    }
+    if served.len() == 1 {
+        return Some(0);
+    }
+    let mut active = served
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.basalt_active == Some(true));
+    let (index, _) = active.next()?;
+    active.next().is_none().then_some(index)
 }
 
 /// A Responses API model. Credentials are never exposed through Debug,
@@ -188,6 +205,7 @@ impl ResponsesModel {
         match &self.flavor {
             Flavor::OpenAi { model } => Ok(Served {
                 id: requested.unwrap_or_else(|| model.clone()),
+                basalt_active: None,
                 images: true,
                 context_window_tokens: None,
                 checked_props: false,
@@ -202,12 +220,10 @@ impl ResponsesModel {
                     *cache = Some(self.discover(origin).await?);
                 }
                 let served = cache.as_deref_mut().unwrap_or_default();
-                let found = match requested.or_else(|| model.clone()) {
-                    Some(model) => served.iter_mut().find(|served| served.id == model),
-                    None if served.len() == 1 => served.first_mut(),
-                    None => None,
-                };
-                let found = found.ok_or(E::ModelUnavailable)?;
+                let target = requested.as_deref().or(model.as_deref());
+                let found = selected_index(served, target)
+                    .and_then(|index| served.get_mut(index))
+                    .ok_or(E::ModelUnavailable)?;
                 if self.configured_capacity.is_none()
                     && found.context_window_tokens.is_none()
                     && !found.checked_props
@@ -287,11 +303,24 @@ impl ResponsesModel {
                     .as_array()
                     .is_some_and(|modalities| modalities.iter().any(|m| m == "image"));
                 if !models.iter().any(|m| m.id == id) {
+                    let basalt = item["owned_by"] == "basalt";
+                    let mut capacity = item["meta"]["n_ctx"].as_u64().filter(|n| *n > 0);
+                    if basalt && capacity.is_none() {
+                        capacity = item["context_length"].as_u64().filter(|n| *n > 0);
+                    }
+                    // Basalt's health response describes only the displayed model.
+                    if capacity.is_none() && health["service"] == "basalt" && health["model"] == id
+                    {
+                        capacity = health["max_context"].as_u64().filter(|n| *n > 0);
+                    }
                     models.push(Served {
                         id: id.to_owned(),
+                        basalt_active: basalt.then(|| {
+                            item["status"]["value"] == "loaded" && item["parked_mib"].is_null()
+                        }),
                         images,
                         checked_props: false,
-                        context_window_tokens: item["meta"]["n_ctx"].as_u64().filter(|n| *n > 0),
+                        context_window_tokens: capacity,
                     });
                 }
             }
@@ -317,38 +346,38 @@ impl ResponsesModel {
     }
 
     async fn probe_status(&self, detect_capacity: bool) -> (ModelHealth, Option<u64>) {
-        let Flavor::LlamaCpp { origin, model, .. } = &self.flavor else {
+        let Flavor::LlamaCpp {
+            origin,
+            model,
+            served: cache,
+        } = &self.flavor
+        else {
             return (ModelHealth::Unknown, None);
         };
         let served = match self.discover(origin).await {
             Ok(served) => served,
             Err(error) => return (ModelHealth::Unavailable(error.to_string()), None),
         };
-        let selected = match model {
-            Some(model) => match served.iter().find(|served| &served.id == model) {
-                Some(selected) => selected,
-                None => {
+        // Keep requests in sync with Basalt when a model is swapped or its
+        // limit becomes available after loading.
+        if served.iter().all(|entry| entry.basalt_active.is_some())
+            && let Ok(mut cached) = cache.try_lock()
+        {
+            *cached = Some(served.clone());
+        }
+        let Some(selected) = selected_index(&served, model.as_deref()).and_then(|i| served.get(i))
+        else {
+            let reason = match model {
+                Some(model) => {
                     let ids: Vec<&str> = served.iter().map(|served| served.id.as_str()).collect();
-                    return (
-                        ModelHealth::Unavailable(format!(
-                            "the server does not serve `{model}`; it serves {}",
-                            ids.join(", ")
-                        )),
-                        None,
-                    );
+                    format!(
+                        "the server does not serve `{model}`; it serves {}",
+                        ids.join(", ")
+                    )
                 }
-            },
-            None => match served.as_slice() {
-                [selected] => selected,
-                _ => {
-                    return (
-                        ModelHealth::Unavailable(
-                            "the server serves several models; name one in `model`".into(),
-                        ),
-                        None,
-                    );
-                }
-            },
+                None => "the server serves several models; name one in `model`".into(),
+            };
+            return (ModelHealth::Unavailable(reason), None);
         };
         let capacity = if detect_capacity && self.configured_capacity.is_none() {
             match selected.context_window_tokens {

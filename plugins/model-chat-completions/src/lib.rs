@@ -28,7 +28,7 @@
 //! to a loopback address, so it never crosses the network in clear text; a
 //! key with plain HTTP to another host fails the configuration.
 //! Without a configured model, `<base_url>/models` supplies the sole served
-//! model or the only running model reported by a llama.cpp router.
+//! model or the only running model reported by a llama.cpp or Basalt router.
 //!
 //! `enable_thinking`, when set, sends `chat_template_kwargs.enable_thinking`
 //! for compatible servers such as llama.cpp. Unset leaves the server default.

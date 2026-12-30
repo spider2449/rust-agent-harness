@@ -11,8 +11,8 @@
 //!   on the network; a key is sent only over HTTPS or to a loopback address.
 //!   Readiness and served models are checked lazily on the first request, so
 //!   the plugin can start before the server. Without `model`, the sole served
-//!   model is used. The optional key defaults to `RAH_LLAMA_CPP_API_KEY` and
-//!   never falls back to the OpenAI key.
+//!   model or Basalt's only active model is used. The optional key defaults
+//!   to `RAH_LLAMA_CPP_API_KEY` and never falls back to the OpenAI key.
 //!
 //! Both translate neutral context to Responses input, encode tool names to
 //! the provider-safe alphabet and map them back, and validate every streamed

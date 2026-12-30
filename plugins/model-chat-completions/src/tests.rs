@@ -1126,6 +1126,70 @@ async fn compatible_status_uses_runtime_capacity_for_the_configured_model() {
 }
 
 #[tokio::test]
+async fn basalt_uses_the_only_loaded_models_limit_with_or_without_a_status_probe() {
+    let rows = json!([
+        {"id":"idle", "owned_by":"basalt", "status":{"value":"unloaded"}, "meta":{"n_ctx":131072}},
+        {"id":"parked", "owned_by":"basalt", "status":{"value":"loaded"}, "parked_mib":8000, "context_length":8192},
+        {"id":"active", "owned_by":"basalt", "status":{"value":"loaded"}, "meta":{"n_ctx":32768}}
+    ]);
+    let catalog = json!({"object":"list", "data":rows, "models":rows});
+    for probe in [true, false] {
+        let server = Server::new(vec![
+            Reply::Json(200, catalog.clone()),
+            Reply::Sse(text_reply("hi")),
+            Reply::Json(200, json!({"data":[
+                {"id":"idle", "owned_by":"basalt", "status":{"value":"loaded"}, "meta":{"n_ctx":131072}},
+                {"id":"active", "owned_by":"basalt", "status":{"value":"unloaded"}, "meta":{"n_ctx":32768}}
+            ]})),
+            Reply::Sse(text_reply("again")),
+        ]).await;
+        let model = model(settings(&server, None));
+        if probe {
+            let status = model.status(CancellationToken::new()).await;
+            assert_eq!(status.detected_context_window_tokens, Some(32768));
+        }
+        let events = collect(&model, request(user("hi"), vec![])).await.unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event, ModelEvent::Usage { usage } if usage.context_window_tokens == Some(32768)
+        )));
+        assert_eq!(server.requests().last().unwrap().1["model"], "active");
+        let status = model.status(CancellationToken::new()).await;
+        assert_eq!(status.detected_context_window_tokens, Some(131072));
+        collect(&model, request(user("again"), vec![]))
+            .await
+            .unwrap();
+        assert_eq!(server.requests()[3].1["model"], "idle");
+    }
+}
+
+#[tokio::test]
+async fn basalt_context_length_follows_the_configured_model_and_refuses_ambiguous_defaults() {
+    let catalog = json!({"data":[
+        {"id":"a", "owned_by":"basalt", "status":{"value":"loaded"}, "meta":{"n_ctx":8192}},
+        {"id":"b", "owned_by":"basalt", "status":{"value":"loaded"}, "context_length":65536}
+    ]});
+    let server = Server::new(vec![
+        Reply::Json(200, catalog.clone()),
+        Reply::Json(200, catalog),
+        Reply::Sse(text_reply("hi")),
+    ])
+    .await;
+    let ambiguous = model(settings(&server, None));
+    let status = ambiguous.status(CancellationToken::new()).await;
+    assert_eq!(status.detected_context_window_tokens, None);
+    let selected = model(settings(&server, Some("b")));
+    let status = selected.status(CancellationToken::new()).await;
+    assert_eq!(status.detected_context_window_tokens, Some(65536));
+    let events = collect(&selected, request(user("hi"), vec![]))
+        .await
+        .unwrap();
+    assert!(events.iter().any(|event| matches!(
+        event, ModelEvent::Usage { usage } if usage.context_window_tokens == Some(65536)
+    )));
+    assert_eq!(server.requests()[2].1["model"], "b");
+}
+
+#[tokio::test]
 async fn llama_router_status_and_requests_use_the_only_loaded_model() {
     let catalog = json!({"data":[
         {"id":"on-disk", "owned_by":"llamacpp", "status":{"value":"unloaded"}, "context_length":131072},

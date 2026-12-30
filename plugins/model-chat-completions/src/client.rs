@@ -53,7 +53,7 @@ pub struct ChatCompletionsModel {
     /// The served model, discovered lazily when none is configured and
     /// dropped on transport errors.
     discovered: Mutex<Option<String>>,
-    /// Last llama.cpp model and its optional runtime capacity.
+    /// Last model with a reported capacity or a completed /props lookup.
     capacity: Mutex<Option<(String, Option<u64>)>>,
     counter: strata::Counter,
 }
@@ -118,10 +118,12 @@ impl ChatCompletionsModel {
         if models.iter().any(|item| model_id(item).is_none()) {
             return Err(E::Protocol);
         }
-        default_model(models, self.settings.llamacpp)
-            .and_then(model_id)
-            .map(str::to_owned)
-            .ok_or(E::NoModel)
+        let selected = default_model(models, self.settings.llamacpp).ok_or(E::NoModel)?;
+        let model = model_id(selected).ok_or(E::NoModel)?;
+        if let Some(capacity) = catalog_capacity(selected) {
+            self.remember_capacity(model, Some(capacity));
+        }
+        Ok(model.to_owned())
     }
 
     async fn get_json(&self, url: &str, limit: usize) -> Result<Value, E> {
@@ -151,18 +153,24 @@ impl ChatCompletionsModel {
         serde_json::from_slice(&bytes).map_err(|_| E::ChunkJson)
     }
 
+    fn remember_capacity(&self, model: &str, capacity: Option<u64>) {
+        if let Ok(mut cache) = self.capacity.try_lock() {
+            *cache = capacity.map(|tokens| (model.to_owned(), Some(tokens)));
+        }
+    }
+
     async fn context_capacity(&self, model: &str) -> Option<u64> {
         if let Some(capacity) = self.configured_context_window_tokens() {
             return Some(u64::from(capacity.get()));
-        }
-        if !self.settings.llamacpp {
-            return None;
         }
         let mut cache = self.capacity.lock().await;
         if let Some((id, capacity)) = cache.as_ref()
             && id == model
         {
             return *capacity;
+        }
+        if !self.settings.llamacpp {
+            return None;
         }
         let capacity = self.props_capacity(model, false).await;
         *cache = Some((model.to_owned(), capacity));
@@ -201,11 +209,22 @@ impl ChatCompletionsModel {
         let models = catalog
             .as_ref()
             .and_then(|catalog| catalog["data"].as_array());
-        let discovered = self
-            .discovered
-            .try_lock()
-            .ok()
-            .and_then(|model| model.clone());
+        // A Basalt model swap leaves the old id in the catalog. Re-evaluate
+        // automatic selection instead of treating that id as configured.
+        let discovered = self.discovered.try_lock().ok().and_then(|mut cached| {
+            if self.settings.model.is_none()
+                && let Some(rows) = models
+                && !rows.is_empty()
+                && rows
+                    .iter()
+                    .all(|row| row["owned_by"] == "basalt" && model_id(row).is_some())
+            {
+                *cached = default_model(rows, self.settings.llamacpp)
+                    .and_then(model_id)
+                    .map(str::to_owned);
+            }
+            cached.clone()
+        });
         let target = self.settings.model.as_deref().or(discovered.as_deref());
         let selected = models.and_then(|models| match target {
             Some(model) => models.iter().find(|item| item["id"] == model).or_else(|| {
@@ -219,13 +238,12 @@ impl ChatCompletionsModel {
         });
         let model = target.or_else(|| selected.and_then(model_id))?;
         self.counter.observe(model, selected).await;
-        let reported = selected
-            .and_then(|item| item["meta"]["n_ctx"].as_u64())
-            .filter(|n| *n > 0);
+        let reported = selected.and_then(catalog_capacity);
         let capacity = if reported.is_none()
             && (self.settings.llamacpp
                 || selected.is_some_and(|item| {
-                    self.settings.compatible_props || item["owned_by"] == "llamacpp"
+                    self.settings.compatible_props
+                        || matches!(item["owned_by"].as_str(), Some("llamacpp" | "basalt"))
                 })) {
             self.props_capacity(model, true).await
         } else {
@@ -233,12 +251,7 @@ impl ChatCompletionsModel {
         };
         // Every status refresh reads the server. A successful probe can also
         // satisfy the next request without another /props lookup.
-        if self.settings.llamacpp
-            && capacity.is_some()
-            && let Ok(mut cache) = self.capacity.try_lock()
-        {
-            *cache = Some((model.to_owned(), capacity));
-        }
+        self.remember_capacity(model, capacity);
         capacity
     }
 
@@ -331,14 +344,28 @@ fn model_id(item: &Value) -> Option<&str> {
     item["id"].as_str().filter(|id| valid_model_id(id))
 }
 
+fn catalog_capacity(item: &Value) -> Option<u64> {
+    // Basalt also publishes the same limit in its model menu. Other
+    // servers may use context_length for a training limit instead.
+    let runtime = item["meta"]["n_ctx"].as_u64().filter(|n| *n > 0);
+    if runtime.is_none() && item["owned_by"] == "basalt" {
+        return item["context_length"].as_u64().filter(|n| *n > 0);
+    }
+    runtime
+}
+
 fn default_model(models: &[Value], llamacpp: bool) -> Option<&Value> {
     let first = models.first()?;
     let id = model_id(first)?;
     if models.iter().all(|item| model_id(item) == Some(id)) {
         return Some(first);
     }
-    // A llama.cpp router also lists models that have no running instance.
+    // Routers also list models that have no running instance. Basalt's
+    // parked models remain in RAM but are not active chat targets.
     let mut ready = models.iter().filter(|item| {
+        if item["owned_by"] == "basalt" {
+            return item["status"]["value"] == "loaded" && item["parked_mib"].is_null();
+        }
         (llamacpp || item["owned_by"] == "llamacpp")
             && matches!(
                 item["status"]["value"].as_str(),
