@@ -516,6 +516,75 @@ async fn strata_rejected_calls_retry_once_with_the_declared_function_names() {
     }
 }
 
+#[tokio::test]
+async fn strata_rejection_in_a_text_only_round_never_reenables_tools() {
+    use rah_api::retry::{self, RetryPolicy};
+    use rah_protocol::{AgentEvent, ModelRequestId, SessionId};
+
+    let rejected = frames(&[
+        delta(json!({"content":"discard this <tool_call>"})),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+            "strata_rejected_tool_calls":[{"name":"write_file"}]}),
+    ]);
+    for (retries, repeated) in [(0, false), (1, false), (10, true)] {
+        let server = Server::new(vec![
+            Reply::Sse(rejected.clone()),
+            Reply::Sse(if repeated {
+                rejected.clone()
+            } else {
+                text_reply("unfinished")
+            }),
+        ])
+        .await;
+        let notices = Mutex::new(Vec::new());
+        let result = retry::complete(
+            &model(settings(&server, Some("m"))),
+            &Kernel::new().handle(),
+            request(user("report progress"), vec![]),
+            &CancellationToken::new(),
+            &RetryPolicy::new(retries, std::time::Duration::ZERO),
+            (&SessionId::new(), &ModelRequestId::new()),
+            |event| {
+                if let AgentEvent::ModelRetrying {
+                    discard_partial,
+                    delay_ms,
+                    ..
+                } = event
+                {
+                    notices.lock().unwrap().push((discard_partial, delay_ms));
+                }
+            },
+        )
+        .await;
+        if retries == 0 || repeated {
+            assert!(
+                matches!(result, Err(ModelError::Protocol(message)) if message.contains("only a text response"))
+            );
+        } else {
+            assert_eq!(result.unwrap(), ("unfinished".into(), vec![]));
+        }
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1 + usize::from(retries > 0));
+        assert!(requests.iter().all(|(_, body)| body.get("tools").is_none()));
+        let notices = notices.into_inner().unwrap();
+        if retries == 0 {
+            assert!(notices.is_empty());
+            continue;
+        }
+        assert_eq!(notices, [(true, 0)]);
+        let correction = &requests[1].1["messages"][1];
+        assert_eq!(correction["role"], "system");
+        assert!(
+            correction["content"]
+                .as_str()
+                .unwrap()
+                .contains("plain text")
+        );
+        assert!(!requests[1].1.to_string().contains("write_file"));
+        assert!(!requests[1].1.to_string().contains("discard this"));
+    }
+}
+
 fn viewport_selector() -> ToolDefinition {
     let mut selector = tool("tools.select");
     selector.input_schema = json!({"type":"object","properties":{"names":{"type":"array","items":{"type":"string","enum":["blender.capture_viewport", "blender_capture_viewport"]}}}});

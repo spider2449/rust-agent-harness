@@ -1159,6 +1159,11 @@ turns do not trigger a match. The keyword controls which schemas are offered.
 It does not choose the installed application version.
 
 The `tool_preload` table maps each keyword to an ordered list of tool names.
+A key containing a period matches an exact tool name in the current user
+message, follow-up guidance or latest successful selection. For example,
+the presets include `"repo.list" = ["fs.read"]` and `"fs.list" = ["fs.read"]`
+so the model can read a file after listing its directory. Preloaded tools
+do not trigger additional rules.
 Only available definitions marked `read` or `none` qualify. Selected tools
 take priority, and optional schemas must fit the catalog budget. Preloading
 does not run a tool or grant permission. To disable the Blender rule in a
@@ -1235,7 +1240,10 @@ interrupted attempt's partial response. Chat Completions can retry an invalid
 tool-call response once. The correction follows the original messages and
 stays out of the session log. If a rejected name exactly matches a deferred
 catalog tool, the correction shows how to select it using the current catalog.
-The rejected call is discarded. The model must issue a new valid call.
+The rejected call is discarded. The model must issue a new valid call to use
+a tool. When tools are disabled, a rejected call instead gets one request
+for a plain-text answer if retry budget remains. Tools stay disabled. A
+second rejection ends the request.
 
 Both built-in loops stop offering tools after three consecutive rounds that
 only repeat previously seen calls with the same results. They ask the model

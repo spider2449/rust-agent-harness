@@ -229,6 +229,7 @@ async fn both_loops_stop_repeated_tool_results_and_allow_progress() {
     enum Pattern {
         Error,
         Stable,
+        UnsolicitedFinalCall,
         Alternating,
         Batch,
         ChangedArguments,
@@ -365,6 +366,18 @@ async fn both_loops_stop_repeated_tool_results_and_allow_progress() {
                     "stopped after uncertain effect"
                 } else {
                     assert!(has_note("returned the same results for three rounds"));
+                    if matches!(self.pattern, Pattern::UnsolicitedFinalCall)
+                        && !has_note("Tools are disabled")
+                    {
+                        return Ok(Box::pin(futures::stream::iter([
+                            Ok(ModelEvent::ToolCall {
+                                call_id: "blocked".into(),
+                                name: ToolName::new("test.loop_probe"),
+                                arguments: json!({"variant": 1}),
+                            }),
+                            Ok(ModelEvent::Completed),
+                        ])));
+                    }
                     "stopped after repeated results"
                 };
                 ModelEvent::TextDelta { text: text.into() }
@@ -402,6 +415,11 @@ async fn both_loops_stop_repeated_tool_results_and_allow_progress() {
             (Pattern::Error, 4, "stopped after repeated results"),
             (Pattern::Batch, 8, "stopped after repeated results"),
             (Pattern::Stable, 4, "stopped after repeated results"),
+            (
+                Pattern::UnsolicitedFinalCall,
+                4,
+                "stopped after repeated results",
+            ),
             (Pattern::Alternating, 5, "stopped after repeated results"),
             (Pattern::ChangedArguments, 4, "finished with progress"),
             (Pattern::ChangedOutput, 6, "finished with progress"),
@@ -450,6 +468,15 @@ async fn both_loops_stop_repeated_tool_results_and_allow_progress() {
             let events = turn(&handle, &session, "Run the tool and report.").await;
             assert_eq!(answer(&events), expected_answer, "{loop_kind} {pattern:?}");
             assert_eq!(probe.executions.load(Ordering::SeqCst), expected_calls);
+            if matches!(pattern, Pattern::UnsolicitedFinalCall) {
+                assert_eq!(
+                    kinds(&events)
+                        .iter()
+                        .filter(|&&kind| kind == "retry")
+                        .count(),
+                    1
+                );
+            }
             if matches!(pattern, Pattern::RepairedUncertain) {
                 let records = handle.get(SESSION).unwrap().read(&session).await.unwrap();
                 assert!(records.iter().any(|record| matches!(&record.entry,
@@ -607,8 +634,20 @@ async fn a_large_catalog_keeps_earlier_selected_schemas_in_the_same_turn() {
         [
             vec!["tools.select", "skills.load"],
             vec!["tools.select", "echo", "skills.load"],
-            vec!["tools.select", "echo", "repo.list", "skills.load"],
-            vec!["tools.select", "echo", "repo.list", "skills.load"]
+            vec![
+                "tools.select",
+                "echo",
+                "fs.read",
+                "repo.list",
+                "skills.load"
+            ],
+            vec![
+                "tools.select",
+                "echo",
+                "fs.read",
+                "repo.list",
+                "skills.load"
+            ]
         ]
     );
     assert!(events.iter().any(|event| matches!(event, AgentEvent::ToolFinished { output, .. } if output.content == vec![rah_protocol::ToolContent::Text("selected".into())])));

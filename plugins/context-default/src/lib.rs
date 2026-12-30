@@ -37,7 +37,7 @@
 //! - `tool_catalog_bytes`: Offer schemas on demand above this size, and
 //!   for named read lookups when that saves at least half the catalog.
 //!   Zero disables selection.
-//! - `tool_preload`: User keywords mapped to optional read-only tool schemas.
+//! - `tool_preload`: User keywords or exact tool names mapped to optional read-only schemas.
 //! - `continuation_aliases`: Equivalent field spellings for `continuation_hint`.
 //! - Global and project memory, injected after the system prompt within
 //!   `max_memory_bytes`. A new conversation starts with the project's notes;

@@ -90,7 +90,7 @@ pub fn fallback(kind: &str) -> Help {
             ),
             (
                 "tool_preload",
-                "Map keywords in the current user turn to read-only tools that fit the catalog budget.",
+                "Map user keywords or exact dotted tool names from the user or latest selection to read-only tools that fit the catalog budget.",
             ),
             (
                 "max_chars",

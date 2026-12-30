@@ -4,6 +4,21 @@ Open problems that are not fixed yet, with what is known about them, so work
 can continue on another machine. Remove an entry when it is fixed, and say
 in the commit which entry it closes.
 
+## Strata can replace a deferred tool call before RAH sees it
+
+On 2026-12-30, local Strata with MiniCPM-o-5_5 Q4_K_M logged six internal
+retries for `fs_read` after the model selected only `repo_list` and
+`repo_status`. RAH received more directory listings. After three rounds
+of repeated results the loop requested a text answer, and Strata reported
+an undeclared `write_file` call. No write ran.
+
+The presets now offer `fs.read` alongside the listing tools when it fits,
+and the loop can request a text answer once more with tools disabled.
+Other deferred tools can still encounter server-side retries. When the
+server returns a different valid call without the original rejection, RAH
+cannot offer its usual selection example. Naming the required RAH tools
+in the user message makes their available schemas explicit for that turn.
+
 ## Serial summaries can dominate turn time without appearing in CLI usage
 
 On 2026-12-28 a 420,985-byte history on local Strata Qwen4 triggered 11 sequential

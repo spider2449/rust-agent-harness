@@ -269,15 +269,30 @@ where
                 error,
                 ModelError::ToolCallRejected | ModelError::ToolSelectionRequired { .. }
             )
-            && !request.tools.is_empty()
-            && !corrected_tool_call
-            && attempt < policy.retries
         {
+            let answer_only = request.tools.is_empty();
+            if corrected_tool_call || attempt >= policy.retries {
+                return Err(if answer_only {
+                    ModelError::Protocol(
+                        "the model requested a tool when only a text response was allowed. \
+                         No tool from that response ran."
+                            .into(),
+                    )
+                } else {
+                    error
+                });
+            }
             corrected_tool_call = true;
             attempt += 1;
             // Leave the original prompt prefix intact and put the correction
             // next to the failed generation. It never enters the session log.
             let (text, reason) = match error {
+                _ if answer_only => (
+                    "Tools are disabled for this response. Reply in plain text using only the \
+                     information already available. Do not include tool calls or tool markup. \
+                     Report any unfinished work honestly.".into(),
+                    "tools are disabled. Retrying for a text response",
+                ),
                 ModelError::ToolSelectionRequired { guidance } => (guidance,
                     "a catalog tool was not selected; retrying with the selection instructions"),
                 _ => ("The last tool call was rejected. Use a structured tool call with the exact function name from the current definitions. Select catalog tools again before calling them. Use plain text for a final answer.".into(),

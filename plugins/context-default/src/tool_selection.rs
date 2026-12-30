@@ -247,15 +247,17 @@ fn retain_selected(
     } else {
         HashSet::new()
     };
-    keep.insert(TOOL_SELECTION_NAME.into());
-    keep.insert(SKILL_TOOL.into());
     keep.extend(selected.pop().unwrap_or_default());
 
-    // Match ASCII identifiers even next to CJK text. A mention can only
-    // expose an already offered schema, never authorize or run a tool.
+    // Dotted keys are exact tool names. Evaluate them before adding optional
+    // schemas so a preload cannot trigger another preload.
     let preload = rules
         .iter()
         .filter(|(keyword, _)| {
+            if keyword.contains('.') {
+                return keep.contains(keyword.as_str()) && available.contains_key(keyword.as_str());
+            }
+            // Match ASCII identifiers even next to CJK text.
             !keyword.is_empty()
                 && messages.clone().any(|text| {
                     text.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
@@ -271,7 +273,10 @@ fn retain_selected(
                 )
             })
         })
-        .cloned();
+        .cloned()
+        .collect::<Vec<_>>();
+    keep.insert(TOOL_SELECTION_NAME.into());
+    keep.insert(SKILL_TOOL.into());
     let mut optional = selected
         .into_iter()
         .rev()
@@ -451,6 +456,45 @@ mod tests {
         assert_eq!(request.tools[0], unrelated.tools[0]);
         drop_optional(&mut request);
         assert_eq!(request.tools, unrelated.tools);
+    }
+
+    #[test]
+    fn named_tools_preload_only_direct_read_dependencies_that_fit() {
+        let rules = Preloads::from([
+            ("scene.rig".into(), vec!["scene.read".into()]),
+            ("scene.read".into(), vec!["scene.unused".into()]),
+        ]);
+        let mut original = selected_catalog();
+        original.items = vec![ContextItem::User {
+            text: "Use scene.rig".into(),
+        }];
+        let mut required = original.clone();
+        shape(&mut required, 1, &rules);
+        assert_eq!(
+            names(&required),
+            [TOOL_SELECTION_NAME, SKILL_TOOL, "scene.rig"]
+        );
+        let budget =
+            json_bytes(&required.tools).unwrap() + 1 + json_bytes(&original.tools[2]).unwrap();
+        let mut tight = original.clone();
+        shape(&mut tight, budget - 1, &rules);
+        assert_eq!(tight, required);
+        let mut exact = original.clone();
+        shape(&mut exact, budget, &rules);
+        assert!(names(&exact).contains(&"scene.read"));
+        let mut roomy = original.clone();
+        shape(
+            &mut roomy,
+            json_bytes(&original.tools[1..]).unwrap() - 1,
+            &rules,
+        );
+        assert_eq!(roomy, exact);
+        drop_optional(&mut exact);
+        assert_eq!(exact, required);
+
+        original.tools[2].permission = PermissionLevel::Write;
+        shape(&mut original, budget + 100, &rules);
+        assert!(!names(&original).contains(&"scene.read"));
     }
 
     #[test]

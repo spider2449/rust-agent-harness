@@ -63,12 +63,14 @@ discarding its provisional output and any buffered tool calls.
    `ModelError::ToolSelectionRequired` instead. The adapter builds an
    example from the current selector and its declared aliases. It ignores
    suggested matches, arguments and raw markup.
-   When tools are offered and retry budget remains, the loop discards the
-   entire attempt and retries immediately once. It appends a temporary
-   correction to preserve the original prompt prefix. The retry has the
-   same tool definitions and must generate a fresh valid call. A repeated
-   rejection ends the request with an error. All invocations still pass
-   through the tool policy.
+   When retry budget remains, the loop discards the entire attempt and
+   retries immediately once. It appends a temporary correction to preserve
+   the original prompt prefix. The retry keeps the same tool definitions.
+   With tools available, the model must generate a fresh valid call to use
+   one. With no tools available, the correction asks only for plain text,
+   even if the provider suggested selecting a tool. A repeated rejection
+   ends the request with an error. All invocations still pass through the
+   tool policy.
    A missing finish reason on a connection that closes without `[DONE]`
    is a stream interruption. An explicit `[DONE]` without a finish reason
    is a protocol error.
