@@ -297,8 +297,8 @@ impl Tool for EditFiles {
     fn definition(&self) -> ToolDefinition {
         definition(
             "repo.edit-files",
-            "Edits existing files: each edit replaces exactly one occurrence of `old` with `new`. \
-             All edits are checked first; if any fails, no file is changed. Include enough \
+            "Each edit replaces one unique occurrence of `old` with `new` in an existing file. \
+             Every file must change. If any check fails, no files are written. Include enough \
              surrounding text in `old` to make it unique. Use `match_entire_file` to require \
              an exact whole-file match.",
             json!({

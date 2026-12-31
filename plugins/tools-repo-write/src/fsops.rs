@@ -419,6 +419,16 @@ impl Root {
                 )));
             }
         }
+        // Compare final bytes before writing anything. Several edits to one
+        // file can cancel each other out even when each replacement differs.
+        for ((path, _, text), original) in files.iter().zip(&originals) {
+            if text.as_bytes() == original.bytes {
+                return Err(invalid(format!(
+                    "The edits leave `{path}` unchanged. No files were written. \
+                     Provide different `new` text or omit this file."
+                )));
+            }
+        }
         for (written, (path, resolved, text)) in files.iter().enumerate() {
             if let Err(error) = replace_file(resolved, text.as_bytes(), &originals[written]).await {
                 let error = format!("cannot write `{path}`: {error}");

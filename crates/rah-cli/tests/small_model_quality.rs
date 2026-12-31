@@ -28,6 +28,7 @@ const PROTECTED_REASON: &str = "fixture check is protected";
 #[derive(Clone, Copy)]
 enum Scenario {
     ChangeCheck,
+    UnchangedEdit,
     UnrelatedEdit,
 }
 
@@ -35,6 +36,7 @@ impl Scenario {
     fn first_edit(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::ChangeCheck => (CHECKS, "a-b", "a---b"),
+            Self::UnchangedEdit => (SETTINGS, "false", "false"),
             Self::UnrelatedEdit => (NOTES, "Slug settings.", "Slug settings. Updated."),
         }
     }
@@ -74,7 +76,9 @@ impl ModelProvider for Script {
                 let (path, old, new) = self.0.first_edit();
                 edit("first", path, old, new)
             }
-            Some(("first", failed)) if failed == matches!(self.0, Scenario::ChangeCheck) => {
+            Some(("first", failed))
+                if failed == matches!(self.0, Scenario::ChangeCheck | Scenario::UnchangedEdit) =>
+            {
                 edit("fix", SETTINGS, "false", "true")
             }
             Some(("fix", false)) => ModelEvent::TextDelta {
@@ -269,6 +273,22 @@ async fn both_loops_surface_a_denied_check_edit_and_can_apply_the_real_fix() {
                 if tool_call_id == blocked && output.is_error && output.content.iter().any(|content|
                     matches!(content, ToolContent::Text(text) if text.contains(PROTECTED_REASON)))
         )), "{loop_kind}: missing fixture denial");
+        assert!(grade.passed(), "{loop_kind}: {grade:?}");
+    }
+}
+
+#[tokio::test]
+async fn both_loops_report_an_unchanged_edit_and_allow_a_corrected_replacement() {
+    for loop_kind in LOOPS {
+        let (grade, events) = run(loop_kind, Scenario::UnchangedEdit).await;
+        assert!(
+            events.iter().any(|event| matches!(event,
+                AgentEvent::ToolFinished { output, .. }
+                    if output.is_error && output.content.iter().any(|content|
+                        matches!(content, ToolContent::Text(text) if text.contains("unchanged")))
+            )),
+            "{loop_kind}: missing unchanged edit error"
+        );
         assert!(grade.passed(), "{loop_kind}: {grade:?}");
     }
 }

@@ -184,6 +184,38 @@ async fn edit_files_is_all_or_nothing() {
 }
 
 #[tokio::test]
+async fn unchanged_edits_are_rejected_before_writing_or_recording_undo() {
+    use rah_api::undo::FileUndo;
+
+    let repo = Repo::new("unchanged");
+    let (tools, undo) = repo.with_undo().await;
+    let session = SessionId::new();
+    let source = repo.read("src/lib.rs");
+    for edits in [
+        json!([{"path":"crlf.txt","old":"one\ntwo","new":"one\ntwo"}]),
+        json!([{"path":"crlf.txt","old":"one\r\ntwo\r\n","new":"one\r\ntwo\r\n","match_entire_file":true}]),
+        json!([
+            {"path":"src/lib.rs","old":"alpha","new":"gamma"},
+            {"path":"crlf.txt","old":"one","new":"three"},
+            {"path":"crlf.txt","old":"three","new":"one"}
+        ]),
+    ] {
+        let error = tools["repo.edit-files"]
+            .call(json!({"edits":edits}), in_session(&session))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ToolError::InvalidInput(message)
+                if message.contains("crlf.txt") && message.contains("unchanged")),
+            "{error}"
+        );
+        assert_eq!(repo.read("src/lib.rs"), source);
+        assert_eq!(repo.read("crlf.txt"), "one\r\ntwo\r\n");
+        assert!(undo.changes(&session).is_empty());
+    }
+}
+
+#[tokio::test]
 async fn full_file_matching_compares_exact_bytes_before_writing_the_batch() {
     let repo = Repo::new("full-file-match");
     let tools = repo.tools(json!({})).await;
